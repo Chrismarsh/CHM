@@ -2,7 +2,8 @@
 
 #include "PhysConst.hpp"
 #include "units.h"
-#include "submodules/base_step.hpp"
+
+#include <cassert>
 #include <concepts>
 #include <deque>
 #include <optional>
@@ -165,67 +166,92 @@ namespace Glacier
         { t.ice_melt(std::declval<const double>()) } -> std::same_as<void>;
     };
 
-    template<GlacierData data>
-    class Model : public base_step<Model<data>,data>
+    struct Inputs
+    {
+        virtual ~Inputs() = default;
+        units::Milimetres swe{0.0};
+        units::Watts_per_m2 melt_energy{0.0};
+        units::Celsius glacier_temperature{0.0};
+
+        /// Allow user to define the time-of-year to update
+        virtual bool update_now() const = 0;
+    };
+
+    struct Outputs
+    {
+        double glacier_water_equivalent{0.0};
+        double total_depth{0.0};
+        double firn_melt{0.0};
+        double ice_melt{0.0};
+    };
+    /// TODO Remodel Model as owning state and receving Inputs and Params at each "step"
+    class Model
     {
     public:
-        void execute_impl(data& d) const
+        Outputs execute(const Inputs* const inputs, const Params& params) const
         {
-            auto& s = d.get_state();
-            auto SWE = d.swe();
-            units::Milimetres melt_energy_mm_per_dt = Melt::convert_to_mass(d.melt_energy(),p);
+            const auto SWE = inputs.swe;
+            const units::Milimetres melt_energy_mm_per_dt = Melt::convert_to_mass(inputs.melt_energy,params);
 
             using namespace Melt;
-            auto scenario = get_scenario(s,melt_energy_mm_per_dt,SWE);
+            const auto scenario = get_scenario(_state,melt_energy_mm_per_dt,SWE);
 
             std::optional<State> state_copy;
 
             if (scenario == MeltScenario::FirnAndIceMelt)
-                state_copy.emplace(s);
+                state_copy.emplace(_state);
 
-            auto info = compute_melt(scenario,s,melt_energy_mm_per_dt);
-
+            auto info = compute_melt(scenario,_state,melt_energy_mm_per_dt);
+            double firn_melt{};
+            double ice_melt{};
             switch (scenario) {
                 case MeltScenario::NoMelt:
-                    d.firn_melt(0.0);
-                    d.ice_melt(0.0);
+                    assert(!info.has_value());
+                    assert(!state_copy.has_value());
+                    firn_melt = 0.0;
+                    ice_melt = 0.0;
                     break;
                 case MeltScenario::FirnMelt:
-                    d.firn_melt(info->melt.value);
-                    d.ice_melt(0.0);
+                    assert(info.has_value());
+                    assert(!state_copy.has_value());
+                    firn_melt = info->melt.value;
+                    ice_melt = info->melt.value;
                     break;
                 case MeltScenario::IceMelt:
-                    d.ice_melt(info->melt.value);
-                    d.firn_melt(0.0);
+                    assert(info.has_value());
+                    assert(!state_copy.has_value());
+                    ice_melt = info->melt.value;
+                    firn_melt = 0.0;
                     break;
                 case MeltScenario::FirnAndIceMelt:
-                    d.firn_melt(state_copy->firn.water_equivalent().value);
-
-                    d.ice_melt(state_copy->ice.water_equivalent().value
-                        - s.ice.water_equivalent().value);
-
+                    assert(info.has_value());
+                    assert(state_copy.has_value());
+                    firn_melt = state_copy->firn.water_equivalent().value;
+                    ice_melt = state_copy->ice.water_equivalent().value
+                        - _state.ice.water_equivalent().value;
                     break;
                 default:;
-                }
+            }
 
-            if (d.update_now())
+            if (inputs->update_now())
             {
                 using namespace Updates;
 
-                swe_to_firn(p,s.firn,SWE);
+                swe_to_firn(params,_state.firn,SWE);
 
-                firn_to_ice(p,s.firn,s.ice);
+                firn_to_ice(params,_state.firn,_state.ice);
             }
 
-            d.glacier_water_equivalent(s.total_water_equiv().value);
-            d.total_depth(s.total_depth().value);
-        };
-
-        Params& get_params()
-        {
-            return p;
+            double glacier_water_equivalent = _state.total_water_equiv().value;
+            double total_depth = _state.total_depth().value;
+            return Outputs{
+                .glacier_water_equivalent = glacier_water_equivalent,
+                .total_depth = total_depth,
+                .firn_melt = firn_melt,
+                .ice_melt = ice_melt,
+            };
         };
     private:
-        Params p;
+        State& _state;
     };
 };
