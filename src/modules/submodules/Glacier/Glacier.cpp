@@ -344,7 +344,7 @@ namespace Glacier
 			throw std::logic_error(err);
 		};
 
-		std::optional<MeltInfo> compute_melt(MeltScenario scenario,State& s,const units::Milimetres melt_mass_max)
+		std::optional<MeltInfo> compute_melt(const MeltScenario scenario,State& s,const units::Milimetres melt_mass_max)
 		{
 			std::optional<MeltInfo> info;
 			switch(scenario)
@@ -423,5 +423,68 @@ namespace Glacier
 		}
 
 		return sum;
-	};
+	}
+
+        Model::Model(const State& state) : _state(state) {}
+        Outputs Model::step(const Inputs* const inputs, const Params& params)
+        {
+            auto SWE = inputs->swe;
+            const units::Milimetres melt_energy_mm_per_dt = Melt::convert_to_mass(inputs->melt_energy, params);
+
+            using namespace Melt;
+            const auto scenario = get_scenario(_state, melt_energy_mm_per_dt, SWE);
+
+            std::optional<State> state_copy;
+
+            if (scenario == MeltScenario::FirnAndIceMelt)
+                state_copy.emplace(_state);
+
+            auto info = compute_melt(scenario, _state, melt_energy_mm_per_dt);
+            double firn_melt{};
+            double ice_melt{};
+            switch (scenario)
+            {
+            case MeltScenario::NoMelt:
+                assert(!info.has_value());
+                assert(!state_copy.has_value());
+                firn_melt = 0.0;
+                ice_melt = 0.0;
+                break;
+            case MeltScenario::FirnMelt:
+                assert(info.has_value());
+                assert(!state_copy.has_value());
+                firn_melt = info->melt.value;
+                ice_melt = info->melt.value;
+                break;
+            case MeltScenario::IceMelt:
+                assert(info.has_value());
+                assert(!state_copy.has_value());
+                ice_melt = info->melt.value;
+                firn_melt = 0.0;
+                break;
+            case MeltScenario::FirnAndIceMelt:
+                assert(info.has_value());
+                assert(state_copy.has_value());
+                firn_melt = state_copy->firn.water_equivalent().value;
+                ice_melt = state_copy->ice.water_equivalent().value - _state.ice.water_equivalent().value;
+                break;
+            default:;
+            }
+
+            if (inputs->update_now())
+            {
+                using namespace Updates;
+
+                swe_to_firn(params, _state.firn, SWE);
+
+                firn_to_ice(params, _state.firn, _state.ice);
+            }
+
+            return Outputs{
+                .glacier_water_equivalent = _state.total_water_equiv().value,
+                .total_depth = _state.total_depth().value,
+                .firn_melt = firn_melt,
+                .ice_melt = ice_melt,
+            };
+        };
 };

@@ -10,11 +10,14 @@
 
 namespace Glacier
 {
+    /// The methods for the densification of firn
     enum class DensifyVersion {
         HerronLangway,
         Linear
     };
 
+    /// Input parameters for the Glacier model. Default values are sepecified in the type declaration
+    /// but can be overwritten by the user.
     struct Params
     {
         const double water_density =       PhysConst::water_reference_density;
@@ -32,18 +35,19 @@ namespace Glacier
         size_t seconds_per_step =          3600;
     };
 
+    /// Densification method entrypoints
     namespace Densification
     {
         // Low density
         const double HerronLangway(double depth, double density, double glacier_temperature);
-        // Above density
+        // Above density threshold
         double HerronLangway(double depth, double density, double glacier_temperature,
             double accumulation_rate, double critical_density = 550.0);
 
         double Linear(const double density, const double density_increment);
     };
 
-
+    /// Single layer of firn
     class Layer
     {
     public:
@@ -66,19 +70,23 @@ namespace Glacier
         Density density() const;
     
     private:
+        /// Layer height
         Height _height;
+        /// Layer density
         Density _density;
 
         void update_height(const double old);
         
     };
 
+    /// Output of melt calculation
     struct MeltInfo
     {
         units::Milimetres melt;
         units::Milimetres remaining_energy;
     };
 
+    /// Organizer and storage for all the layers of Firn
     class LayeredFirn
     {
     public: 
@@ -100,7 +108,8 @@ namespace Glacier
         units::Milimetres water_equivalent() const;
         const LayerContainer& get_layers() const;
     };
-    
+
+    /// Ice is modelled as single-layer, bulk quantity
     class Ice
     {
         const Params* const p;
@@ -114,6 +123,7 @@ namespace Glacier
         units::Milimetres water_equivalent() const;
     };
 
+    /// State of the Glacier model in terms of firn and ice
     struct State
     {
         LayeredFirn firn;
@@ -130,6 +140,7 @@ namespace Glacier
 
     namespace Melt
     {
+        /// Scenario classification for clearer code intent
         enum class MeltScenario
         {
             NoMelt,
@@ -151,21 +162,6 @@ namespace Glacier
         void firn_to_ice(const Params&, LayeredFirn&, Ice&);
     };
 
-    template<class T>
-    concept GlacierData = requires(T& t)
-    {
-        { t.get_state() } -> std::same_as<State&>;
-        { t.swe() } -> std::same_as<const units::Milimetres>;
-        { t.melt_energy() } -> std::same_as<const units::Watts_per_m2>;
-	{ t.glacier_temperature() } -> std::same_as<const units::Celsius>;
-        { t.update_now() } -> std::same_as<bool>;
-				
-    	{ t.glacier_water_equivalent(std::declval<const double>()) } -> std::same_as<void>;
-        { t.total_depth(std::declval<const double>()) } -> std::same_as<void>;
-        { t.firn_melt(std::declval<const double>()) } -> std::same_as<void>;
-        { t.ice_melt(std::declval<const double>()) } -> std::same_as<void>;
-    };
-
     struct Inputs
     {
         virtual ~Inputs() = default;
@@ -184,74 +180,15 @@ namespace Glacier
         double firn_melt{0.0};
         double ice_melt{0.0};
     };
-    /// TODO Remodel Model as owning state and receving Inputs and Params at each "step"
+
     class Model
     {
     public:
-        Outputs execute(const Inputs* const inputs, const Params& params) const
-        {
-            const auto SWE = inputs.swe;
-            const units::Milimetres melt_energy_mm_per_dt = Melt::convert_to_mass(inputs.melt_energy,params);
+        explicit Model(const State& state);
 
-            using namespace Melt;
-            const auto scenario = get_scenario(_state,melt_energy_mm_per_dt,SWE);
+        Outputs step(const Inputs* inputs, const Params& params);
 
-            std::optional<State> state_copy;
-
-            if (scenario == MeltScenario::FirnAndIceMelt)
-                state_copy.emplace(_state);
-
-            auto info = compute_melt(scenario,_state,melt_energy_mm_per_dt);
-            double firn_melt{};
-            double ice_melt{};
-            switch (scenario) {
-                case MeltScenario::NoMelt:
-                    assert(!info.has_value());
-                    assert(!state_copy.has_value());
-                    firn_melt = 0.0;
-                    ice_melt = 0.0;
-                    break;
-                case MeltScenario::FirnMelt:
-                    assert(info.has_value());
-                    assert(!state_copy.has_value());
-                    firn_melt = info->melt.value;
-                    ice_melt = info->melt.value;
-                    break;
-                case MeltScenario::IceMelt:
-                    assert(info.has_value());
-                    assert(!state_copy.has_value());
-                    ice_melt = info->melt.value;
-                    firn_melt = 0.0;
-                    break;
-                case MeltScenario::FirnAndIceMelt:
-                    assert(info.has_value());
-                    assert(state_copy.has_value());
-                    firn_melt = state_copy->firn.water_equivalent().value;
-                    ice_melt = state_copy->ice.water_equivalent().value
-                        - _state.ice.water_equivalent().value;
-                    break;
-                default:;
-            }
-
-            if (inputs->update_now())
-            {
-                using namespace Updates;
-
-                swe_to_firn(params,_state.firn,SWE);
-
-                firn_to_ice(params,_state.firn,_state.ice);
-            }
-
-            double glacier_water_equivalent = _state.total_water_equiv().value;
-            double total_depth = _state.total_depth().value;
-            return Outputs{
-                .glacier_water_equivalent = glacier_water_equivalent,
-                .total_depth = total_depth,
-                .firn_melt = firn_melt,
-                .ice_melt = ice_melt,
-            };
-        };
     private:
-        State& _state;
+        State _state;
     };
 };
