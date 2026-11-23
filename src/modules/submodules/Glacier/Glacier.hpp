@@ -205,8 +205,8 @@ namespace Glacier
                         - s.ice.water_equivalent().value);
 
                     break;
-
-            }
+                default:;
+                }
 
             if (d.update_now())
             {
