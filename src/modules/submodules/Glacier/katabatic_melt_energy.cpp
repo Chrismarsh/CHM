@@ -1,4 +1,7 @@
 #include "katabatic_melt_energy.hpp"
+
+#include "PhysFunc.hpp"
+
 #include <format>
 #include <stdexcept>
 
@@ -29,15 +32,40 @@ units::Watts_per_m2 sensible_heat(const Params& p, const units::m_per_s coeff, c
     return m;
 };
 
-const units::Watts_per_m2 latent_heat(const Params& p, const units::m_per_s coeff,
-                                      const units::Pa vapour_pressure_deficit, const units::Kelvin glacier_temperature,
-                                      const units::DensitySI air_density)
+units::Watts_per_m2 latent_heat(const Params& p, const units::m_per_s coeff, const units::Pa vapour_pressure_deficit,
+                                const units::Kelvin glacier_temperature, const units::DensitySI air_density)
 {
     units::Celsius Temp{glacier_temperature.value - 273.15};
-    auto m = units::Watts_per_m2{p.molecular_wt_ratio * air_density.value * PhysConst::Lv(Temp) * coeff.value *
-                                 vapour_pressure_deficit.value};
+    const auto m = units::Watts_per_m2{p.molecular_wt_ratio * air_density.value * PhysFunc::Lv(Temp.value) *
+                                       coeff.value * vapour_pressure_deficit.value};
 
     return m;
 };
 
+Outputs execute(const Inputs& inputs, const Params& params)
+{
+    const auto air_pressure = inputs.air_pressure;
+    const auto vapour_pressure = inputs.vapour_pressure;
+    const auto glacier_temperature = inputs.glacier_temperature;
+    const auto air_temperature = inputs.air_temperature;
+    const auto lapse_rate = inputs.lapse_rate;
+
+    const auto rho_air =
+        units::DensitySI{Atmosphere::air_density(air_pressure.value, glacier_temperature.value, vapour_pressure.value)};
+
+    const units::TempDiff T_deficit{air_temperature.value - glacier_temperature.value};
+
+    const auto K = bulk_coefficient(params, T_deficit, lapse_rate, glacier_temperature);
+
+    auto Q_sensible = sensible_heat(params, K, T_deficit, rho_air);
+
+    const units::Pa vapour_pressure_deficit{vapour_pressure.value - inputs.vapour_pressure_surface.value};
+
+    auto Q_latent = latent_heat(params, K, vapour_pressure_deficit, glacier_temperature, rho_air);
+
+    return Outputs{
+        .latent_heat = Q_latent.value,
+        .sensible_heat = Q_sensible.value,
+    };
+};
 }; // namespace katabatic_melt_energy
