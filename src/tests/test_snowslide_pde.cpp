@@ -115,17 +115,65 @@ class SnowSlideFan : public ::testing::TestWithParam<Boundary>
 {
 };
 
-TEST_P(SnowSlideFan, TwoSourcesFeedTwoFanFacesAndCloseTheWaterBudget)
+pt::ptree fan_spec()
 {
-    auto fan = std::make_shared<FanMesh>();
-    if (fan->_comm_world.size() > 4)
-        GTEST_SKIP() << "The fixture has four faces";
     std::istringstream json(R"({"mesh":{"version":"1.0.0","proj4":"+proj=utm +zone=11","is_geographic":0,
         "nvertex":6,"nelem":4,"vertex":[[0,0,0],[30,0,0],[15,26,0],[-15,26,120],[45,26,120],[15,-26,-3]],
         "elem":[[0,2,3],[0,1,2],[2,1,4],[1,0,5]],"neigh":[[-1,-1,1],[2,0,3],[-1,-1,1],[-1,-1,1]]},
         "parameters":{"snowslide_outlet":[0,0,0,0]}})");
     pt::ptree spec;
     pt::read_json(json, spec);
+    return spec;
+}
+
+TEST(SnowSlideHalo, ExchangesPairedFieldsInOrderAndPreservesScalarTransfers)
+{
+    auto fan = std::make_shared<FanMesh>();
+    if (fan->_comm_world.size() < 2 || fan->_comm_world.size() > 4)
+        GTEST_SKIP() << "The fixture needs two to four MPI ranks";
+    auto spec = fan_spec();
+    fan->from_json(spec);
+    fan->init_timeseries({"first", "second"});
+    fan->distribute();
+    constexpr auto first = xxh64::hash("first", 5);
+    constexpr auto second = xxh64::hash("second", 6);
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        (*f)[first] = 10. + f->cell_global_id;
+        (*f)[second] = -20. - f->cell_global_id;
+    }
+    fan->ghost_neighbors_communicate_variables({second, first});
+    const auto check_ghosts = [&](double first_base)
+    {
+        size_t checked = 0;
+        for (size_t i = 0; i < fan->size_local_faces(); ++i)
+            for (int j = 0; j < 3; ++j)
+                if (auto n = fan->face(i)->neighbor(j); n != nullptr && n->is_ghost)
+                {
+                    EXPECT_DOUBLE_EQ((*n)[first], first_base + n->cell_global_id);
+                    EXPECT_DOUBLE_EQ((*n)[second], -20. - n->cell_global_id);
+                    ++checked;
+                }
+        EXPECT_GT(checked, 0U);
+    };
+    check_ghosts(10.);
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        (*f)[first] += 30.;
+        (*f)[second] = 100.;
+    }
+    fan->ghost_neighbors_communicate_variable("first");
+    check_ghosts(40.);
+}
+
+TEST_P(SnowSlideFan, TwoSourcesFeedTwoFanFacesAndCloseTheWaterBudget)
+{
+    auto fan = std::make_shared<FanMesh>();
+    if (fan->_comm_world.size() > 4)
+        GTEST_SKIP() << "The fixture has four faces";
+    auto spec = fan_spec();
     const bool outlet = GetParam() == Boundary::outlet;
     const bool water = GetParam() == Boundary::water;
     const bool wind = GetParam() == Boundary::closed_with_wind;
@@ -148,7 +196,10 @@ TEST_P(SnowSlideFan, TwoSourcesFeedTwoFanFacesAndCloseTheWaterBudget)
     mesh domain = fan;
     config_file config;
     if (wind)
+    {
         config.put("reserve_drift_erosion", true);
+        config.put("log_timing", true);
+    }
     snowslide_pde slide(config);
     slide.global_param = std::make_shared<global>();
     slide.global_param->parameters.put("landcover.1.is_water", true);

@@ -54,18 +54,18 @@ inline int omp_get_max_threads() { return 1;}
 #endif
 
 // std includes
-#include <iostream>
 #include <algorithm>
-#include <fstream>
 #include <cmath>
-#include <vector>
-#include <set>
-#include <unordered_set>
-#include <stack>
 #include <fstream>
-#include <utility>
-#include <random> // for send/recv tag generation
+#include <initializer_list>
+#include <iostream>
 #include <memory>
+#include <random> // for send/recv tag generation
+#include <set>
+#include <stack>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 // other libs
 #include <armadillo>
@@ -678,6 +678,9 @@ public:
      * @param var Variable name
     */
   void ghost_neighbors_communicate_variable(const uint64_t& var);
+
+  /// Exchange these fields together from owners to ghosts. All ranks supply the same field order.
+  void ghost_neighbors_communicate_variables(std::initializer_list<uint64_t> variables);
 
   /**
    * Transfers the variable from the local ghost-face to the corresponding non-ghost face on another MPI rank.

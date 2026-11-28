@@ -5,6 +5,8 @@
 #include "module_base.hpp"
 #include "snowslide_physics.hpp"
 
+#include <optional>
+
 /** \ingroup modules snow
  * Conservative finite-volume transport of mobile avalanche snow. Configuration, units,
  * and release-profile references are in docs/snowslide_pde.rst.
@@ -36,15 +38,26 @@ class snowslide_pde : public module_base
     {
         double mobile{}, deposited{}, exported{}; // kg/m2
     };
+    struct ResidualRow
+    {
+        double swe{}, export_rate{}, diagonal{};
+        std::array<double, 3> off_diagonal{};
+        bool outflow{};
+    };
+    struct EventTiming
+    {
+        size_t residuals{}, linear_solves{};
+        double halo_seconds{}, ilut_seconds{};
+    };
     using Field = std::vector<State>;
-    // Evaluates the full nonlinear residual, including the reconstructed gradient.
-    // Optionally builds the Jacobian of the nearest-neighbour part.
-    double residual(mesh& domain, const Field& initial, const std::vector<double>& trial, double step, bool assemble);
+    // Each evaluation replaces the flux diagnostics and Jacobian coefficients for the trial state.
+    double residual(mesh& domain, const Field& initial, const std::vector<double>& trial, double step);
+    void assemble_jacobian(mesh& domain);
+    void exchange_halo(mesh& domain, std::initializer_list<uint64_t> fields);
     bool advance(mesh& domain, Field& state, double step);
     std::vector<Cell> cells;
-    std::vector<double> export_rate;
-    std::vector<double> residual_swe;
-    std::vector<char> outflow;
+    std::vector<ResidualRow> residual_rows;
+    std::optional<EventTiming> timing;
     std::unique_ptr<math::LinearAlgebra::NearestNeighborProblem> problem;
     snowslide::Profile profile;
     double mobility, mobile_density, deposit_density, multiplier, exponent;

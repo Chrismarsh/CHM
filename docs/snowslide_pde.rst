@@ -82,7 +82,10 @@ every face. Each trial updates the snow surface and the limited, nonorthogonal
 edge slopes. The stationary surface stays fixed during this solve. The
 approximate Jacobian uses PBSM's one-layer nearest-neighbour graph, Belos GMRES
 and Ifpack2 ILUT. A line search requires a decreasing full residual and
-nonnegative trial masses.
+nonnegative trial masses. The next Newton iteration uses the accepted trial's
+residual and edge coefficients. Each residual evaluation exchanges mobile SWE
+and surface elevation together, then exchanges both reconstructed gradient
+components together.
 
 After transport a fraction :math:`1-\exp(-\Delta s)` of the mobile layer can
 settle. A release-eligible face with a downslope route retains up to its remaining
@@ -120,6 +123,13 @@ or failed nonlinear convergence. Failure at ``min_event_step`` (default
 Setting ``adaptive`` to false disables the step comparison. Solver failure still
 triggers subdivision. When global mobile mass falls below a fraction
 :math:`10^{-8}` of release, settle the residual in place and check the mass budget.
+
+Set ``config.snowslide_pde.log_timing`` to ``true`` to write one timing line
+on rank zero per CHM timestep. It reports accepted and rejected event steps,
+residual evaluations and linear solves. The total module time, time in the two
+halo exchanges across all residual evaluations, and time computing the ILUT
+factors are each reported in seconds on the slowest rank for that measurement.
+Timing is disabled by default.
 
 Domain edges and interfaces with water faces are closed. A positive face
 parameter ``snowslide_outlet`` opens its exterior edges to outward transport.
