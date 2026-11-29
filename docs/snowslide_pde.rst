@@ -121,15 +121,35 @@ Accept the two-half-step result when :math:`E\leq 1`. Halve and retry on error
 or failed nonlinear convergence. Failure at ``min_event_step`` (default
 :math:`10^{-5}`) aborts the event before committing any coupling increments.
 Setting ``adaptive`` to false disables the step comparison. Solver failure still
-triggers subdivision. When global mobile mass falls below a fraction
-:math:`10^{-8}` of release, settle the residual in place and check the mass budget.
+triggers subdivision.
+
+Each positive release takes at least one accepted interval. The event then
+settles the remaining mobile mass in place and checks the water budget when
+either of these conditions holds:
+
+* Remaining mass is at most :math:`10^{-8}` of released mass.
+* Remaining mass in kg divided by the smallest land-face plan area in m² is
+  at most ``event_tail_abs_tol`` in mm SWE. This defaults to ``event_abs_tol``
+  (0.1 mm). Set it to zero to use only the relative mass criterion.
+
+The second condition bounds the effect of stopping on any one face in this
+event, even if all remaining snow would have reached that face. The maximum
+change in total boundary export is the remaining mass. This lets a nearly
+level track finish once even its most concentrated possible deposit is below
+the selected SWE tolerance.
 
 Set ``config.snowslide_pde.log_timing`` to ``true`` to write one timing line
-on rank zero per CHM timestep. It reports accepted and rejected event steps,
+on rank zero per completed CHM timestep. It reports accepted and rejected event steps,
 residual evaluations and linear solves. The total module time, time in the two
 halo exchanges across all residual evaluations, and time computing the ILUT
 factors are each reported in seconds on the slowest rank for that measurement.
-Timing is disabled by default.
+The log includes elapsed dimensionless event time, the next trial interval,
+the fraction of accepted steps taken at the cap, and the first accepted step
+at which 99.99% of the release had settled or left the mesh (``step_99_99``
+is zero if that milestone was never reached). Progress lines at 1,000 and
+10,000 trials report the same event state, including released, remaining and
+stopping masses in kg. Timing is disabled by default. The 100,000-trial guard
+reports that state and peak mobile SWE even with timing disabled.
 
 Domain edges and interfaces with water faces are closed. A positive face
 parameter ``snowslide_outlet`` opens its exterior edges to outward transport.

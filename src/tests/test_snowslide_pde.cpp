@@ -2,6 +2,7 @@
 #include "snowslide_pde.hpp"
 #include <boost/property_tree/json_parser.hpp>
 #include <gtest/gtest.h>
+#include <iterator>
 
 namespace
 {
@@ -80,7 +81,7 @@ TEST(SnowSlidePhysics, WindErosionReducesMassAndBothDepthsBeforeRelease)
     EXPECT_DOUBLE_EQ(vertical, 0);
 }
 
-// The JSON reader loads a serial mesh. Give its four faces the same ownership,
+// The JSON reader loads a serial mesh. Give its faces the same ownership,
 // halo metadata and row numbering used by CHM's partitioned mesh reader.
 class FanMesh : public triangulation
 {
@@ -101,6 +102,68 @@ class FanMesh : public triangulation
         setup_nearest_neighbor_communication();
     }
 };
+
+TEST(SnowSlideEvent, NearlyLevelRunoutBoundsTheRemainingDepositOnTheSmallerFace)
+{
+    auto fan = std::make_shared<FanMesh>();
+    if (fan->_comm_world.size() > 2)
+        GTEST_SKIP() << "The fixture has two faces";
+    std::istringstream json(R"({"mesh":{"version":"1.0.0","proj4":"+proj=utm +zone=11","is_geographic":0,
+        "nvertex":4,"nelem":2,"vertex":[[0,0,0],[3,0,18],[1.5,5.2,9],[1.5,-2.6,9]],
+        "elem":[[0,1,2],[1,0,3]],"neigh":[[-1,-1,1],[-1,-1,0]]},"parameters":{}})");
+    pt::ptree spec;
+    pt::read_json(json, spec);
+    // The donor has twice the receiver's area. Even with all 2 mm deposited on the receiver
+    // the donor's stationary surface is 1 micrometre higher, so every bit can drain to it.
+    const double final_depth = 2.0 * std::sqrt(37.0) / 500.0;
+    std::next(spec.get_child("mesh.vertex").begin(), 2)->second.back().second.put_value(9.0 + 3 * (final_depth + 1e-6));
+    fan->from_json(spec);
+    mesh domain = fan;
+    config_file cfg;
+    cfg.put("log_timing", true);
+    snowslide_pde slide(cfg);
+    slide.global_param = std::make_shared<global>();
+    std::set<std::string> variables{"swe", "snowdepthavg", "snowdepthavg_vert"};
+    for (const auto& v : *slide.provides())
+        variables.insert(v.name);
+    fan->init_timeseries(variables);
+    fan->distribute();
+    slide.init(domain);
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        const double swe = f->cell_global_id == 0 ? 51.0 : 50.0;
+        (*f)["swe"_s] = swe;
+        (*f)["snowdepthavg_vert"_s] = swe / 100.0;
+        (*f)["snowdepthavg"_s] = (swe / 100.0) * std::cos(f->slope());
+    }
+    slide.run(domain);
+    double net = 0.0;
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        const bool donor = f->cell_global_id == 0;
+        EXPECT_DOUBLE_EQ((*f)["avalanche_release_swe"_s], donor ? 1.0 : 0.0);
+        EXPECT_NEAR((*f)["avalanche_deposit_swe"_s], donor ? 0.0 : 2.0, donor ? 0.05 : 0.1);
+        EXPECT_DOUBLE_EQ((*f)["avalanche_export_volume"_s], 0.0);
+        net += (*f)["delta_avalanche_mass"_s];
+    }
+    EXPECT_NEAR(boost::mpi::all_reduce(fan->_comm_world, net, std::plus<double>()), 0.0, 1e-12);
+
+    // With only the relative mass threshold the same event can drain arbitrarily slowly.
+    // A larger trial interval lets the reference reach that threshold on this two-face mesh.
+    cfg.put("event_tail_abs_tol", 0.0);
+    cfg.put("event_step", 1000.0);
+    snowslide_pde reference(cfg);
+    reference.global_param = slide.global_param;
+    reference.init(domain);
+    reference.run(domain);
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        EXPECT_NEAR((*f)["avalanche_deposit_swe"_s], f->cell_global_id == 0 ? 0.0 : 2.0, 2e-8);
+    }
+}
 
 enum class Boundary
 {
