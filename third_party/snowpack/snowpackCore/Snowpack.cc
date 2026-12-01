@@ -1280,7 +1280,7 @@ void Snowpack::fillNewSnowElement(const CurrentMeteo& Mdata, const double& lengt
  * @param cumu_precip cumulated amount of precipitation (kg m-2)
  */
 void Snowpack::compSnowFall(const CurrentMeteo& Mdata, SnowStation& Xdata, double& cumu_precip,
-                            SurfaceFluxes& Sdata)
+                            SurfaceFluxes& Sdata, double deposited_density)
 {
 	bool add_element = false;
 	double delta_cH = 0.; // Actual enforced snow depth
@@ -1299,13 +1299,19 @@ void Snowpack::compSnowFall(const CurrentMeteo& Mdata, SnowStation& Xdata, doubl
 	const size_t nOldE = Xdata.getNumberOfElements(); //Old number of elements
 	const double cos_sl = Xdata.cos_sl; //slope cosinus
 
-	double rho_hn = SnLaws::compNewSnowDensity(hn_density, hn_density_parameterization, hn_density_fixedValue,
-                                               Mdata, Xdata, t_surf, variant);
+	const bool transported = deposited_density > 0.;
+	double rho_hn = transported ? deposited_density
+	    : SnLaws::compNewSnowDensity(hn_density, hn_density_parameterization, hn_density_fixedValue,
+	                                 Mdata, Xdata, t_surf, variant);
 
 	if ((Sdata.cRho_hn < 0.) && (rho_hn != Constants::undefined))
 		Sdata.cRho_hn = -rho_hn;
 
-	if (!enforce_measured_snow_heights) { // PSUM driven
+	if (transported) {
+		// CHM supplies both mass and density of this lateral increment.
+		delta_cH = cumu_precip / deposited_density;
+		add_element = true;
+	} else if (!enforce_measured_snow_heights) { // PSUM driven
 		if (Mdata.psum>0. && Mdata.psum_ph<1.) { //there is some snow
 			const double precip_snow = Mdata.psum * (1. -  Mdata.psum_ph);
 			const double precip_rain = Mdata.psum * Mdata.psum_ph;
@@ -1368,7 +1374,7 @@ void Snowpack::compSnowFall(const CurrentMeteo& Mdata, SnowStation& Xdata, doubl
 	}
 
 	// Go ahead if there is a snow fall AND the ground is or can be snowed in.
-	if (snow_fall && snowed_in) {
+	if (transported || (snow_fall && snowed_in)) {
 		// Now check if we have some canopy left below the snow. Then we reduce the canopy with the new snow height.
 		// This is to simulate the gradual sinking of the canopy under the weight of snow.
 		// We also adjust Xdata.mH to have it reflect deposited snow but not the canopy.
@@ -1421,7 +1427,7 @@ void Snowpack::compSnowFall(const CurrentMeteo& Mdata, SnowStation& Xdata, doubl
 			cumu_precip = 0.0; // we use the mass through delta_cH
 			//double hn = 0.; //new snow amount
 
-			if (Xdata.hn > 0. && (Xdata.meta.getSlopeAngle() > Constants::min_slope_angle)) {
+			if (!transported && Xdata.hn > 0. && (Xdata.meta.getSlopeAngle() > Constants::min_slope_angle)) {
 				hn = Xdata.hn;
 				rho_hn = Xdata.rho_hn;
 			} else { // in case of flat field or PERP_TO_SLOPE
@@ -1443,8 +1449,7 @@ void Snowpack::compSnowFall(const CurrentMeteo& Mdata, SnowStation& Xdata, doubl
 
 			if (nAddE < 1) {
 				// Always add snow on virtual slope (as there is no storage variable available) and some other cases
-				if (!alpine3d && ((Xdata.meta.getSlopeAngle() > Constants::min_slope_angle)
-				                      || add_element)) { //no virtual slopes in Alpine3D
+				if (transported || (!alpine3d && (Xdata.meta.getSlopeAngle() > Constants::min_slope_angle || add_element))) { //no virtual slopes in Alpine3D
 					nAddE = 1;
 				} else {
 					Xdata.hn = 0.;
@@ -1638,7 +1643,8 @@ void Snowpack::compSnowFall(const CurrentMeteo& Mdata, SnowStation& Xdata, doubl
  * @param Sdata
  */
 void Snowpack::runSnowpackModel(CurrentMeteo Mdata, SnowStation& Xdata, double& cumu_precip,
-                                BoundCond& Bdata, SurfaceFluxes& Sdata, double mass_erode)
+                                BoundCond& Bdata, SurfaceFluxes& Sdata, double mass_erode,
+                                double deposited_mass, double deposited_density)
 {
 	// HACK -> couldn't the following objects be created once in init ?? (with only a reset method ??)
 	WaterTransport watertransport(cfg);
@@ -1663,22 +1669,16 @@ void Snowpack::runSnowpackModel(CurrentMeteo Mdata, SnowStation& Xdata, double& 
 			}
 		}
 
-		// If it is SNOWING, find out how much, prepare for new FEM data. If raining, cumu_precip is set back to 0
+		// Erode the original surface, then add lateral and atmospheric snow at their own densities.
+		if (mass_erode < 0.)
+			snowdrift.compSnowDrift(Mdata, Xdata, Sdata, mass_erode);
+		if (deposited_mass > 0.)
+			compSnowFall(Mdata, Xdata, deposited_mass, Sdata, deposited_density);
 		compSnowFall(Mdata, Xdata, cumu_precip, Sdata);
-
-		// Check to see if snow is DRIFTING, compute a simple snowdrift index and erode layers if
-		// neccessary. Note that also the very important friction velocity is computed in this
-		// routine and later used to compute the Meteo Heat Fluxes
-		if (!alpine3d) { //HACK: we need to set to 0 the external drift
-			double tmp=0.;
-			snowdrift.compSnowDrift(Mdata, Xdata, Sdata, tmp);
-		} else
-        {
-            double tmp = mass_erode;
-            snowdrift.compSnowDrift(Mdata, Xdata, Sdata, tmp);
-        }
-
-//			snowdrift.compSnowDrift(Mdata, Xdata, Sdata, cumu_precip);
+		if (mass_erode >= 0.) {
+			double external_erosion = 0.;
+			snowdrift.compSnowDrift(Mdata, Xdata, Sdata, external_erosion);
+		}
 
 		const double sn_dt_bcu = sn_dt;		// Store original SNOWPACK time step
 		const double psum_bcu = Mdata.psum;	// Store original psum value

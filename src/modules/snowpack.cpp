@@ -22,11 +22,13 @@
 //
 
 #include "snowpack.hpp"
+#include "snow_redistribution.hpp"
 REGISTER_MODULE_CPP(Lehning_snowpack);
 
 Lehning_snowpack::Lehning_snowpack(config_file cfg)
         : module_base("Lehning_snowpack", parallel::data, cfg)
 {
+    depends("solar_el");
     depends("iswr");
     depends("ilwr");
     depends("rh");
@@ -44,7 +46,7 @@ Lehning_snowpack::Lehning_snowpack(config_file cfg)
     optional("frac_precip_rain_subcanopy");
     optional("iswr_subcanopy");
     optional("ilwr_subcanopy");
-    optional("drift_mass");
+    snow_redistribution::declare_inputs(*this);
 
     optional("T_g");
 
@@ -55,9 +57,11 @@ Lehning_snowpack::Lehning_snowpack(config_file cfg)
     provides("n_nodes");
     provides("n_elem");
     provides("snowdepthavg");
+    provides("snowdepthavg_vert");
+    provides("Sliq[0]");
 
-//    if(!has_optional("snow_albedo"))
-//        provides("snow_albedo");
+    //    if(!has_optional("snow_albedo"))
+    //        provides("snow_albedo");
 
     provides("H");
     provides("E");
@@ -189,29 +193,14 @@ void Lehning_snowpack::run(mesh_elem &face)
     Mdata.hs = mio::IOUtils::nodata; //follows alpine3d
     Mdata.elev      = (*face)["solar_el"_s]*mio::Cst::to_rad;
 
-    data.cum_precip  += Mdata.psum; //running sum of the precip. snowpack removes the rain component for us.
     data.meteo->compMeteo(Mdata,*(data.Xdata),false); // no canopy model
 
-    double mass_erode = 0;
+    const auto transfer = snow_redistribution::read(*this, face);
+    if (transfer.erosion() > data.Xdata->swe + 1e-6 * std::max(1., data.Xdata->swe))
+        CHM_THROW_EXCEPTION(module_error, "Transport exceeds available SNOWPACK SWE on face " +
+                                              std::to_string(face->cell_global_id) + ". Check reserve_drift_erosion.");
 
-    if(has_optional("drift_mass"))
-    {
-
-        double mass = (*face)["drift_mass"_s];
-        mass = is_nan(mass) ? 0 : mass;
-
-        if(mass > 0)
-        {
-
-            Mdata.psum += mass;
-            data.cum_precip  += Mdata.psum;
-            Mdata.psum_ph = 0;
-        }
-        else
-        {
-            mass_erode = mass; // snowpack expects the mass erode to be negative
-        }
-    }
+    data.cum_precip += Mdata.psum; // SNOWPACK removes the liquid precipitation from this accumulator.
 
     // To collect surface exchange data for output
     SurfaceFluxes surface_fluxes;
@@ -225,11 +214,12 @@ void Lehning_snowpack::run(mesh_elem &face)
 
     try
     {
-        data.sp->runSnowpackModel(Mdata, *(data.Xdata), data.cum_precip, Bdata,surface_fluxes,mass_erode);
+        data.sp->runSnowpackModel(Mdata, *(data.Xdata), data.cum_precip, Bdata, surface_fluxes, -transfer.erosion(),
+                                  transfer.incoming(), transfer.incoming_density());
         surface_fluxes.collectSurfaceFluxes(Bdata, *(data.Xdata), Mdata);
     }catch(...)
     {
-        if (data.Xdata->swe > 3)
+        if (data.Xdata->swe > 3 || transfer.incoming() > 0 || transfer.erosion() > 0)
         {
 
             auto details = "(" + std::to_string(face->center().x()) +
@@ -282,6 +272,11 @@ void Lehning_snowpack::run(mesh_elem &face)
     (*face)["swe"_s]=data.Xdata->swe;
     (*face)["mass_snowpack_removed"_s]=data.Xdata->ErosionMass;
     (*face)["snowdepthavg"_s]=data.Xdata->cH - data.Xdata->Ground; // cH includes soil depth if SNP_SOIL == 1, hence subtracting Ground height
+    (*face)["snowdepthavg_vert"_s] = (*face)["snowdepthavg"_s] / std::max(.001, std::cos(face->slope()));
+    const auto& station = *data.Xdata;
+    (*face)["Sliq[0]"_s] = station.getNumberOfElements() > station.SoilNode
+                               ? station.Edata.back().theta[WATER] * station.Edata.back().L * Constants::density_water
+                               : 0.;
     (*face)["runoff"_s]=surface_fluxes.mass[SurfaceFluxes::MS_SNOWPACK_RUNOFF];
     (*face)["evap"_s]=surface_fluxes.mass[SurfaceFluxes::MS_EVAPORATION];
 //    (*face)["sum_runoff"_s]=  (*face["sum_runoff"_s] + surface_fluxes.mass[SurfaceFluxes::MS_SNOWPACK_RUNOFF]);

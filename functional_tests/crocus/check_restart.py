@@ -62,11 +62,13 @@ def checkpoint_fields(meta):
     for path in paths:
         with netCDF4.Dataset(path) as f:
             ids.extend(f["global_id"][:])
-            names = ["crocus_state", "crocus_pending_snow", "crocus_fluxes", "crocus_cumulative_subl"]
+            names = ["crocus_state", "crocus_pending_snow", "crocus_pending_transport_mass",
+                     "crocus_pending_transport_depth", "crocus_fluxes", "crocus_cumulative_subl"]
             transport_fields = ("PBSM3D:sum_drift", "snow_slide:delta_avalanche_mass_sum",
                                 "snowslide_pde:delta_avalanche_mass", "snowslide_pde:delta_avalanche_snowdepth",
                                 "snowslide_pde:delta_avalanche_mass_sum", "snowslide_pde:delta_avalanche_snowdepth_sum",
-                                "Simple_Canopy:cum_net_snow", "Simple_Canopy:cum_net_rain")
+                                "snowslide_pde:avalanche_release_swe", "snowslide_pde:avalanche_deposit_swe",
+                                "snowslide_pde:avalanche_deposit_density", "Simple_Canopy:cum_net_snow", "Simple_Canopy:cum_net_rain")
             names.extend(name for name in transport_fields if name in f.variables)
             for name in names:
                 fields.setdefault(name, []).append(np.asarray(f[name][:]))
@@ -141,13 +143,17 @@ def check_pde_transfers(directory, areas):
         np.testing.assert_allclose(volume.sum(), 0., atol=1e-7, err_msg=meta.name)
         avalanche = 1000. * volume / areas
         drift = fields["PBSM3D:sum_drift"] - drift_sum
-        demand = np.maximum(-drift, 0.) + np.maximum(-avalanche, 0.)
+        release = fields["snowslide_pde:avalanche_release_swe"]
+        demand = np.maximum(-drift, 0.) + release
         assert np.all(demand <= swe + 1e-6), f"Transport overdrew a donor at {meta.name}"
-        saw_shared_donor |= np.any((drift < -1e-7) & (avalanche < -1e-7))
+        saw_shared_donor |= np.any((drift < -1e-7) & (release > 1e-7))
         if np.any(trace_only):
             saw_trace = True
-            assert np.all(avalanche[trace_only] >= 0.), f"Routed pending Crocus snow at {meta.name}"
-        pending = fields["crocus_pending_snow"]
+            assert np.all(release[trace_only] == 0.), f"Routed pending Crocus snow at {meta.name}"
+        np.testing.assert_allclose(fields["snowslide_pde:avalanche_deposit_swe"] -
+                                   fields["snowslide_pde:avalanche_release_swe"], avalanche, atol=1e-10)
+        np.testing.assert_array_equal(fields["snowslide_pde:avalanche_deposit_density"], 400.)
+        pending = fields["crocus_pending_snow"] + fields["crocus_pending_transport_mass"]
         layers = fields["crocus_state"][:, 0].sum(axis=1, dtype=np.float64)
         precip = fields["Simple_Canopy:cum_net_snow"] + fields["Simple_Canopy:cum_net_rain"]
         # The hourly Crocus fluxes store runoff and sublimation in kg/m²/s.

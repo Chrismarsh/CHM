@@ -127,7 +127,7 @@ double SnowDrift::compMassFlux(const ElementData& Edata, const double& ustar, co
  * @param Mdata
  * @param Xdata
  * @param Sdata
- * @param forced_massErode if greater than 0, force the eroded mass to the given value (instead of computing it)
+ * @param forced_massErode negative for prescribed erosion, in kg/m²
 */
 void SnowDrift::compSnowDrift(const CurrentMeteo& Mdata, SnowStation& Xdata, SurfaceFluxes& Sdata, double& forced_massErode)
 {
@@ -137,7 +137,8 @@ void SnowDrift::compSnowDrift(const CurrentMeteo& Mdata, SnowStation& Xdata, Sur
 
 	const bool no_snow = ((nE < Xdata.SoilNode+1) || (EMS[nE-1].theta[SOIL] > 0.));
 	const bool no_wind_data = (Mdata.vw_drift == mio::IOUtils::nodata);
-	if (no_snow || no_wind_data) {
+	const bool externally_forced = forced_massErode < 0.;
+	if (no_snow || (no_wind_data && !externally_forced)) {
 		Xdata.ErosionMass = 0.;
 		if (no_snow) {
 			Xdata.ErosionLevel = Xdata.SoilNode;
@@ -151,10 +152,10 @@ void SnowDrift::compSnowDrift(const CurrentMeteo& Mdata, SnowStation& Xdata, Sur
 	// At main station, measured snow depth controls whether erosion is possible or not
 	const bool windward = !alpine3d && snow_redistribution && Xdata.windward; // check for windward virtual slope
 	const bool erosion = snow_erosion && (Xdata.mH > (Xdata.Ground + Constants::eps)) && ((Xdata.mH + 0.02) < Xdata.cH);
-	if (windward || alpine3d || erosion) {
+	if (externally_forced || windward || alpine3d || erosion) {
 		double massErode=0.; // Mass loss due to erosion
 
-		if (fabs(forced_massErode) > Constants::eps2) {
+		if (externally_forced) {
 			massErode = std::max(0., -forced_massErode); //negative mass is erosion
 		} else {
             massErode = 0;
@@ -179,7 +180,7 @@ void SnowDrift::compSnowDrift(const CurrentMeteo& Mdata, SnowStation& Xdata, Sur
         double totalmass = 0;
 //        totalmass = Xdata.swe;
 
-        for(int i =0; i<nE;i++)
+        for (size_t i = Xdata.SoilNode; i < nE; ++i)
         {
             totalmass += EMS[i].M;
         }
@@ -187,12 +188,12 @@ void SnowDrift::compSnowDrift(const CurrentMeteo& Mdata, SnowStation& Xdata, Sur
         if (massErode > totalmass)
             massErode = totalmass;
 
-		while (massErode > 0)
+		while (massErode > 0 && nE > Xdata.SoilNode)
 		{
 			unsigned int nErode = 0; // number of eroded elements
-			if (massErode >= 0.95 * EMS[nE - 1].M)
+			if (massErode >= EMS[nE - 1].M)
 			{
-				// Erode at most one element with a maximal error of +- 5 % on mass ...
+				// Only remove a whole element when the transfer covers its mass.
 				if (windward)
 					Xdata.rho_hn = EMS[nE - 1].Rho;
 				nE--;
@@ -200,12 +201,12 @@ void SnowDrift::compSnowDrift(const CurrentMeteo& Mdata, SnowStation& Xdata, Sur
                 Xdata.cH = std::max(0.0,Xdata.cH); // ensure we aren't ever so slightly negative
 				NDS[nE].hoar = 0.;
 				Xdata.ErosionMass += EMS[nE].M;
-				Xdata.ErosionLevel = std::min(nE - 1, Xdata.ErosionLevel);
+				Xdata.ErosionLevel = nE > Xdata.SoilNode ? std::min(nE - 1, Xdata.ErosionLevel) : Xdata.SoilNode;
 				nErode++;
 				massErode -= EMS[nE].M; //reduce total mass to erode by what we removed
 //				forced_massErode -= massErode;
 
-			} else if (massErode > Constants::eps)
+			} else
 			{ // ... or take away massErode from top element - partial real erosion
 				if (fabs(EMS[nE - 1].L * EMS[nE - 1].Rho - EMS[nE - 1].M) > 0.001)
 				{
@@ -230,16 +231,10 @@ void SnowDrift::compSnowDrift(const CurrentMeteo& Mdata, SnowStation& Xdata, Sur
 
 				massErode=0;
 //				forced_massErode = 0.;
-			} else
-			{
-				massErode=0; // we done
-				Xdata.ErosionMass = 0.;
 			}
 			if (nErode > 0)
 				Xdata.resize(nE);
 
-            if(nE == 0)
-                break;
 		}
 
 //		if (!alpine3d && SnowDrift::msg_erosion) { //messages on demand but not in Alpine3D

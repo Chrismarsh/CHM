@@ -30,7 +30,7 @@ class snowslide_pde : public module_base
     struct Cell
     {
         std::array<Edge, 3> edges;
-        double area{}, slope{}, cosine{}, vegetation{};
+        double area{}, slope{}, cosine{}, vegetation{}, deposit_density{};
         bool outlet{}, water{};
         snowslide::Release source{};
     };
@@ -60,8 +60,8 @@ class snowslide_pde : public module_base
     std::optional<EventTiming> timing;
     std::unique_ptr<math::LinearAlgebra::NearestNeighborProblem> problem;
     snowslide::Profile profile;
-    double mobility, mobile_density, deposit_density, multiplier, exponent;
+    double mobility, mobile_density, deposit_density, dry_density, wet_density, multiplier, exponent;
     double max_step, min_step, abs_tol, rel_tol;
     double tail_abs_tol, min_land_area{};
-    bool adaptive, reserve_drift_erosion;
+    bool adaptive, reserve_drift_erosion, wet_dry;
 };
