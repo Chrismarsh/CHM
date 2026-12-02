@@ -22,11 +22,9 @@
 //
 
 #include "physics/Atmosphere.h"
-
-#include "PhysConst.hpp"
-
+#include "PhysConst.h"
+#include <stdexcept>
 #include <format>
-#include <string>
 
 namespace Atmosphere
 {
@@ -49,50 +47,53 @@ namespace Atmosphere
         u = u * exp(alpha*(Z_out/Z_in-1));
         return u;
     }
-/**
- * @brief Saturated vapour pressure
- * @param T air temperature (K)
- * @return Saturated vapour pressure (Pa)
- */
-double saturatedVapourPressure(const double& T)
-{
-    double TA = T - 273.15;
-    double Es, E, Rhi, Rhw, Rh;                         // saturation and current water vapro pressure
-    const double Aw = 611.21, Bw = 17.502, Cw = 240.97; // parameters for water
-    const double Ai = 611.15, Bi = 22.452, Ci = 272.55; // parameters for ice
-    const double Tfreeze = 0.;                          // freezing temperature
 
-    if (T >= Tfreeze)
+    // Correct precipitation input using triangle slope when input preciptation are given for the horizontally projected area.
+    // See Fig 1 and 2 of Kienzle (2010, Hydrological Processes)  
+    // Slope in radian
+    double corr_precip_slope(double p, double slope)
     {
-        // above freezing point, water
-        Es = Aw * exp((Bw * TA) / (Cw + TA));
+        p = p * cos(slope);
+        return p;
     }
-    else
+
+    /**
+    * @brief Saturated vapour pressure
+    * @param T air temperature (K)
+    * @return Saturated vapour pressure (Pa)
+    */
+    double saturatedVapourPressure(const double& T)
     {
-        Es = Ai * exp((Bi * TA) / (Ci + TA));
+        double TA = T - 273.15;
+        double Es, E, Rhi, Rhw, Rh;                         //saturation and current water vapro pressure
+        const double Aw = 611.21, Bw = 17.502, Cw = 240.97; //parameters for water
+        const double Ai = 611.15, Bi = 22.452, Ci = 272.55; //parameters for ice
+        const double Tfreeze = 0.;                          //freezing temperature
+
+        if (T >= Tfreeze )
+        {
+            //above freezing point, water
+            Es = Aw * exp((Bw * TA) / (Cw + TA));
+        }
+        else
+        {
+            Es = Ai * exp( (Bi * TA) / (Ci + TA) );
+        }
+        return Es;
     }
-    return Es;
+
+    const Units::DensitySI air_density(Units::Pa p, Units::Kelvin T,
+            Units::Pa e)
+    {
+		if (p < e)
+		{
+			std::string err = std::format("Air pressure, {} Pa, can never be less than the vapour pressure, {} Pa, which is a partial pressure",p.value,e.value);
+			throw std::runtime_error(err);
+		};
+
+		Units::DensitySI result{p.value / (T.value * PhysConst::RgasDry() ) *
+            (1 - (1 - PhysConst::em()) * e.value / p.value)};
+
+		return result;
+    }; 
 }
-
-double air_density(
-    /// Pascals
-    const double p,
-    /// Kelvin
-    const double T,
-    /// Pascals
-    const double e)
-{
-    if (p < e)
-    {
-        const std::string err = std::format(
-            "Air pressure, {} Pa, can never be less than the vapour pressure, {} Pa, which is a partial pressure", p,
-            e);
-        throw std::runtime_error(err);
-    };
-
-    const double result = p / (T * PhysConst::RgasDry) * (1 - (1 - PhysConst::em) * e / p);
-
-    return result;
-};
-
-}; // namespace Atmosphere
