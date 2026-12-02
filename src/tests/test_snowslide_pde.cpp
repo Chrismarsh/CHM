@@ -298,6 +298,33 @@ TEST(SnowSlideEvent, TailStepCeilingCanMatchOrExceedTheInitialCeiling)
     EXPECT_NO_THROW({ snowslide_pde slide(cfg); });
 }
 
+TEST(SnowSlideEvent, AccurateTailIntervalsCanOutgrowTheAutomaticCeiling)
+{
+    EXPECT_EQ(snowslide::tail_step_ceiling(8., 8., 2., {}), 1024.);
+    EXPECT_EQ(snowslide::tail_step_ceiling(1024., 800., 2., {}), 1024.);
+    EXPECT_EQ(snowslide::tail_step_ceiling(1024., 1024., 1., {}), 1024.);
+    EXPECT_EQ(snowslide::tail_step_ceiling(1024., 1024., 1.5, {}), 2048.);
+    EXPECT_EQ(snowslide::tail_step_ceiling(2048., 2048., 2., {}), 4096.);
+    EXPECT_EQ(snowslide::tail_step_ceiling(1024., 1024., 2., 1024.), 1024.);
+    EXPECT_EQ(snowslide::tail_step_ceiling(8., 8., 2., 8.), 8.);
+}
+
+TEST(SnowSlideEvent, TailStoppingTolerancesRequireAPositiveMassBound)
+{
+    config_file cfg;
+    cfg.put("event_tail_abs_tol", 0.);
+    for (double fraction : {-0.1, 0., 1.})
+    {
+        cfg.put("event_tail_rel_tol", fraction);
+        EXPECT_THROW({ snowslide_pde slide(cfg); }, module_error);
+    }
+    cfg.put("event_tail_rel_tol", "0.01%");
+    EXPECT_THROW({ snowslide_pde slide(cfg); }, module_error);
+    cfg.put("event_tail_rel_tol", 0.);
+    cfg.put("event_tail_abs_tol", .1);
+    EXPECT_NO_THROW({ snowslide_pde slide(cfg); });
+}
+
 TEST(SnowSlideEvent, SaturatedFacesSettleAcrossALevelSharedEdge)
 {
     auto fan = std::make_shared<FanMesh>();
@@ -406,6 +433,29 @@ TEST(SnowSlideEvent, NearlyLevelRunoutBoundsTheRemainingDepositOnTheSmallerFace)
         auto f = fan->face(i);
         EXPECT_NEAR((*f)["avalanche_deposit_swe"_s], f->cell_global_id == 0 ? 0.0 : 2.0, 2e-8);
     }
+
+    // An explicit event-relative budget stops this same slide earlier. Residual mass
+    // stays with the donor, whose area is twice the receiver's. Both faces conserve SWE.
+    cfg.put("event_tail_rel_tol", 1e-4);
+    snowslide_pde shorter(cfg);
+    shorter.global_param = slide.global_param;
+    shorter.init(domain);
+    shorter.run(domain);
+    double shorter_net = 0.;
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        const double deposited = (*f)["avalanche_deposit_swe"_s];
+        if (f->cell_global_id == 0)
+        {
+            EXPECT_GT(deposited, 2e-8);
+            EXPECT_LE(deposited, 1e-4);
+        }
+        else
+            EXPECT_NEAR(deposited, 2., 2e-4);
+        shorter_net += (*f)["delta_avalanche_mass"_s];
+    }
+    EXPECT_NEAR(boost::mpi::all_reduce(fan->_comm_world, shorter_net, std::plus<double>()), 0., 1e-12);
 }
 
 enum class Boundary

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <numbers>
+#include <optional>
 
 namespace snowslide
 {
@@ -14,6 +15,19 @@ enum class Profile
     bernhardt_schulz,
     chm_vionnet
 };
+
+// On the adaptive tail, open a larger interval only after the solution at the current
+// ceiling passes step doubling and the error estimate calls for growth. Saturate before
+// doubling would exceed the range of double. A user-specified ceiling stays fixed.
+inline double tail_step_ceiling(double current, double accepted_step, double growth, std::optional<double> configured)
+{
+    if (configured)
+        return *configured;
+    const double ceiling = std::max(1024., current);
+    if (accepted_step == ceiling && growth > 1.)
+        return ceiling + std::min(ceiling, std::numeric_limits<double>::max() - ceiling);
+    return ceiling;
+}
 
 // Metres of vertical snow depth digitized every 5 degrees from Bernhardt & Schulz
 // (2010), Fig. 2b. The printed curve has about 0.17 m per pixel on its depth axis.
