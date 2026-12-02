@@ -59,9 +59,20 @@ TEST(SnowSlidePhysics, FluxReversesAndJacobianIncludesTheMovingSurface)
 
 TEST(SnowSlidePhysics, TrackHoldsOnlyItsRemainingCapacity)
 {
-    EXPECT_EQ(snowslide::deposit(100, 1, 0, true), 0);
-    EXPECT_EQ(snowslide::deposit(100, 1, 12, true), 12);
-    EXPECT_NEAR(snowslide::deposit(100, 1, 0, false), 100 * (1 - std::exp(-1.)), 1e-12);
+    // 100 mm mobile SWE at 300 kg/m³ is a 1/3 m layer. A 1 m head drop exposes it all.
+    EXPECT_EQ(snowslide::deposit(100., .5, 0., 1., 300.), 0.);
+    EXPECT_EQ(snowslide::deposit(100., .5, 12., 1., 300.), 12.);
+    EXPECT_EQ(snowslide::deposit(100., .5, 0., 0., 300.), 50.);
+}
+
+TEST(SnowSlidePhysics, SettlingIsContinuousAsTheHeadDropCrossesZero)
+{
+    // A 0.2 m drop exposes 60 mm SWE. Half of the sheltered 40 mm can settle.
+    EXPECT_NEAR(snowslide::deposit(100., .5, 12., .2, 300.), 20., 1e-12);
+    EXPECT_EQ(snowslide::deposit(100., .5, 35., .2, 300.), 35.);
+    EXPECT_EQ(snowslide::deposit(100., .5, 100., .2, 300.), 50.);
+    EXPECT_NEAR(snowslide::deposit(100., .5, 0., 1e-9, 300.), 50. - 1.5e-7, 1e-12);
+    EXPECT_EQ(snowslide::deposit(100., .5, 0., -1e-9, 300.), 50.);
 }
 
 TEST(SnowSlidePhysics, WindErosionReducesMassAndBothDepthsBeforeRelease)
@@ -115,6 +126,55 @@ TEST(SnowSlideEvent, TailStepCeilingCanMatchOrExceedTheInitialCeiling)
     cfg.put("event_step", 2048.);
     cfg.erase("event_tail_max_step");
     EXPECT_NO_THROW({ snowslide_pde slide(cfg); });
+}
+
+TEST(SnowSlideEvent, SaturatedFacesSettleAcrossALevelSharedEdge)
+{
+    auto fan = std::make_shared<FanMesh>();
+    if (fan->_comm_world.size() > 2)
+        GTEST_SKIP() << "The fixture has two faces";
+    // Both faces slope steeply in x. Their centres lie along a contour, so only the
+    // evolving snow surface drives flow across their shared edge.
+    std::istringstream json(R"({"mesh":{"version":"1.0.0","proj4":"+proj=utm +zone=11","is_geographic":0,
+        "nvertex":4,"nelem":2,"vertex":[[0,0,1000],[48,0,1110],[24,24,1055],[24,-24,1055]],
+        "elem":[[0,1,2],[1,0,3]],"neigh":[[-1,-1,1],[-1,-1,0]]},"parameters":{}})");
+    pt::ptree spec;
+    pt::read_json(json, spec);
+    fan->from_json(spec);
+    mesh domain = fan;
+    config_file cfg;
+    cfg.put("release_profile", "chm_vionnet_2021");
+    cfg.put("event_step", 8.);
+    cfg.put("log_timing", true);
+    snowslide_pde slide(cfg);
+    slide.global_param = std::make_shared<global>();
+    std::set<std::string> variables{"swe", "snowdepthavg", "snowdepthavg_vert"};
+    for (const auto& v : *slide.provides())
+        variables.insert(v.name);
+    fan->init_timeseries(variables);
+    fan->distribute();
+    slide.init(domain);
+    constexpr double release_swe = 1500.;
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        const double capacity = 300. * snowslide::chm_depth(f->slope(), 0., 3178.4, -1.998);
+        const double swe = capacity + (f->cell_global_id == 0 ? release_swe : 0.);
+        (*f)["swe"_s] = swe;
+        (*f)["snowdepthavg"_s] = swe / 300.;
+        (*f)["snowdepthavg_vert"_s] = swe / (300. * std::cos(f->slope()));
+    }
+    slide.run(domain);
+    double net = 0.;
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        EXPECT_NEAR((*f)["avalanche_release_swe"_s], f->cell_global_id == 0 ? release_swe : 0., 1e-10);
+        EXPECT_NEAR((*f)["avalanche_deposit_swe"_s], release_swe / 2., .1);
+        EXPECT_DOUBLE_EQ((*f)["avalanche_export_volume"_s], 0.);
+        net += (*f)["delta_avalanche_mass"_s];
+    }
+    EXPECT_NEAR(boost::mpi::all_reduce(fan->_comm_world, net, std::plus<double>()), 0., 1e-8);
 }
 
 TEST(SnowSlideEvent, NearlyLevelRunoutBoundsTheRemainingDepositOnTheSmallerFace)

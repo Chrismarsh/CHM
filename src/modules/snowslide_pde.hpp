@@ -55,7 +55,7 @@ class snowslide_pde : public module_base
     {
         double swe{}, export_rate{}, diagonal{};
         std::array<double, 3> off_diagonal{};
-        bool outflow{};
+        double outward_head_drop{}; // largest positive reconstructed drop to a land face or open outlet, m
     };
     struct EventTiming
     {

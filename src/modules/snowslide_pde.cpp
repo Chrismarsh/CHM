@@ -305,10 +305,11 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
             {
                 if (c.outlet)
                 {
-                    const double speed = e.transmissibility * std::max(0., f.gx * e.offset_x + f.gy * e.offset_y);
+                    const double drop = std::max(0., f.gx * e.offset_x + f.gy * e.offset_y);
+                    const double speed = e.transmissibility * drop;
                     row.export_rate += speed * trial[i] / c.area;
                     row.diagonal += step * speed;
-                    row.outflow |= speed > 0;
+                    row.outward_head_drop = std::max(row.outward_head_drop, drop);
                 }
                 continue;
             }
@@ -322,7 +323,7 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
             const double corrected = std::clamp(drop + skew, -limit, limit);
             const auto flux = snowslide::edge_flux(trial[i], n.mobile, corrected, e.transmissibility, mobile_density);
             net += flux.value;
-            row.outflow |= corrected > 0;
+            row.outward_head_drop = std::max(row.outward_head_drop, corrected);
             row.diagonal += step * flux.donor_derivative;
             row.off_diagonal[j] = step * flux.neighbour_derivative;
         }
@@ -393,12 +394,14 @@ bool snowslide_pde::advance(mesh& domain, Field& state, double step)
                 invalid |= trial[i] - residual_rows[i].swe < -newton_tol;
             if (global_max(domain, invalid) > 0)
                 return false;
+            const double settling_fraction = -std::expm1(-step);
             for (size_t i = 0; i < state.size(); ++i)
             {
                 const auto& row = residual_rows[i];
                 const double transported = std::max(0.0, trial[i] - row.swe);
-                const double settled = snowslide::deposit(
-                    transported, step, cells[i].source.capacity_left - state[i].deposited, row.outflow);
+                const double settled = snowslide::deposit(transported, settling_fraction,
+                                                          cells[i].source.capacity_left - state[i].deposited,
+                                                          row.outward_head_drop, mobile_density);
                 state[i].mobile = transported - settled;
                 state[i].deposited += settled;
                 state[i].exported += step * row.export_rate;
@@ -499,14 +502,16 @@ void snowslide_pde::run(mesh& domain)
     double remaining = released, step = max_step;
     double event_time = 0., step_limit = max_step, largest_step = 0.;
     size_t accepted_steps = 0, rejected_steps = 0, steps_at_cap = 0, step_99_99 = 0;
+    size_t accuracy_rejections = 0;
+    bool retrying = false;
     const auto event_status = [&]
     {
         return fmt::format("event_time={:.6g} next_step={:.6g} step_limit={:.6g} largest_step={:.6g} "
-                           "cap_fraction={:.4f} step_99_99={} "
+                           "cap_fraction={:.4f} step_99_99={} rejected_accuracy={} rejected_implicit={} "
                            "released_kg={:.9g} remaining_kg={:.9g} target_kg={:.9g}",
                            event_time, step, step_limit, largest_step,
                            accepted_steps ? static_cast<double>(steps_at_cap) / accepted_steps : 0., step_99_99,
-                           released, remaining, target_mass);
+                           accuracy_rejections, rejected_steps - accuracy_rejections, released, remaining, target_mass);
     };
     Field next, fine;
     while (released > 0 && (accepted_steps == 0 || remaining > target_mass))
@@ -556,6 +561,9 @@ void snowslide_pde::run(mesh& domain)
         if (!ok || error > 1.0)
         {
             ++rejected_steps;
+            if (ok)
+                ++accuracy_rejections;
+            retrying = true;
             if (step <= min_step)
                 CHM_THROW_EXCEPTION(module_error,
                                     fmt::format("snowslide_pde {} at min_event_step: accepted={} rejected={} {}",
@@ -581,9 +589,11 @@ void snowslide_pde::run(mesh& domain)
             // Step doubling still checks every receiving face and outlet on every trial.
             if (remaining <= 0.1 * released)
                 step_limit = tail_max_step;
-            step =
-                std::clamp(step * std::clamp(0.9 / std::sqrt(std::max(1e-12, error)), 0.5, 2.0), min_step, step_limit);
+            // Keep a successful retry from immediately regrowing to the interval that just failed.
+            const double growth = std::clamp(0.9 / std::sqrt(std::max(1e-12, error)), 0.5, retrying ? 1.0 : 2.0);
+            step = std::clamp(step * growth, min_step, step_limit);
         }
+        retrying = false;
     }
 
     // Settle the tolerance-sized tail in place and check the event before publishing any delta.
