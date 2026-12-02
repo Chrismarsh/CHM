@@ -10,8 +10,10 @@
 
 /** \ingroup modules snow
  * Once per CHM timestep each eligible face releases the SWE above its holding threshold.
- * The event transports and settles that inventory on a dimensionless clock until its remaining
- * mobile mass meets the stopping criterion. The column receives the gross release and deposit.
+ * run() advances a dimensionless event clock until the remaining mobile mass meets the stopping
+ * criterion. At a fixed event interval, advance() solves for the mobile SWE at the end of transport,
+ * then settles snow on the receiving faces. The next substep includes that deposit in the surface
+ * elevation. The snow column receives the gross release and deposit once the event is complete.
  *
  * With mobile SWE m, stationary surface elevation B and mobile density rho, the flux is
  * -ell * m * grad(B) - (ell * m/rho) * grad(m). The first term carries snow downslope.
@@ -36,10 +38,15 @@ class snowslide_pde : public module_base
     struct Surface
     {
         size_t global_id;
+        // Land with zero mobile SWE can still have a stationary snowpack and can receive a slide.
+        // A negative mobile value identifies a water face to every rank sharing this stencil.
         double& mobile;
         double& head;
+        // These paired halo fields first carry the limited SWE gradient for the edge reconstruction.
+        // residual() then fills them with the current head gradient before evaluating fluxes.
         double& gx;
         double& gy;
+        // Local copies of the previous head fit let each rank check its owned and ghost faces for reuse.
         double last_gx{}, last_gy{};
         bool was_dry{}, unchanged_dry{};
     };
@@ -81,13 +88,17 @@ class snowslide_pde : public module_base
         double halo_seconds{}, ilut_seconds{};
     };
     using Field = std::vector<State>;
+    // new_substep reconstructs the donor profiles. shared_start is the first half step taken from
+    // the same state as the full step, so it reuses those profiles. Both starts rebuild the rows
+    // because the time interval enters the Jacobian. iterate evaluates another SWE trial at fixed step.
     enum class ResidualStage
     {
         iterate,
         new_substep,
         shared_start
     };
-    // Each evaluation replaces the flux diagnostics and Jacobian coefficients for the trial state.
+    // Returns the maximum absolute transport residual (mm SWE) over all ranks and leaves the
+    // flux diagnostics and approximate Jacobian rows valid at the supplied trial state.
     double residual(mesh& domain, const Field& initial, const std::vector<double>& trial, double step,
                     ResidualStage stage = ResidualStage::iterate);
     void reconstruct_mobile(mesh& domain);
