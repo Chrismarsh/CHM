@@ -5,7 +5,7 @@
 #include "units.h"
 #include <concepts>
 
-namespace katabatic_melt_energy
+namespace KatabaticMeltEnergy
 {
 struct Params
 {
