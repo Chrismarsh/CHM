@@ -109,7 +109,8 @@ namespace math
 
             void rhsSumIntoGlobalValue(global_ordinal_type global_idx, double val);
 
-            // Optionally accumulate the wall time spent computing the numeric ILUT factors.
+            // Passing false returns Belos convergence status so an adaptive caller can retry
+            // its interval. The optional timer accumulates seconds spent computing the numeric ILUT factors.
             SolveConverge Solve(bool throw_on_failure = true, double* ilut_seconds = nullptr);
 
             double getSolutionMax();

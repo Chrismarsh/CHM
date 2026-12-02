@@ -1641,6 +1641,9 @@ void Snowpack::compSnowFall(const CurrentMeteo& Mdata, SnowStation& Xdata, doubl
  * @param cumu_precip Variable to store amount of precipitation (kg m-2)
  * @param Bdata
  * @param Sdata
+ * @param mass_erode Signed prescribed erosion in kg/m². A negative value removes mass from the old surface.
+ * @param deposited_mass Gross lateral input in kg/m² for this timestep, separate from cumu_precip.
+ * @param deposited_density Bulk density of that lateral input in kg/m³.
  */
 void Snowpack::runSnowpackModel(CurrentMeteo Mdata, SnowStation& Xdata, double& cumu_precip,
                                 BoundCond& Bdata, SurfaceFluxes& Sdata, double mass_erode,

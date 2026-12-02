@@ -370,10 +370,13 @@ void snobal::run(mesh_elem &face)
     // apply both increments together so intermediate thinning cannot trigger melt.
     const double old_specific_volume = sbal->m_s > 0. ? sbal->z_s / sbal->m_s : 0.;
     double delta_depth = transfer.incoming_depth(drift_density) - erosion * old_specific_volume;
+    // Legacy SnowSlide already supplied its net avalanche depth. Only the wind terms
+    // still need a mass-to-depth conversion on that path.
     if (transfer.legacy_depth)
         delta_depth = *transfer.legacy_depth + std::max(transfer.wind, 0.) / drift_density +
                       std::min(transfer.wind, 0.) * old_specific_volume;
     const double delta_swe = transfer.incoming() - erosion;
+    // Eroded bulk snow carries its share of the old pack's liquid water.
     if (erosion > 0. && sbal->m_s > 0.)
         sbal->h2o *= std::max(0., 1. - erosion / sbal->m_s);
     double transport_melt = 0.;

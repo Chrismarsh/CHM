@@ -23,12 +23,16 @@ inline void declare_inputs(module_base& model)
 
 struct Transfer
 {
+    // Wind is signed (positive deposits snow). Avalanche release and deposit are separate,
+    // nonnegative amounts. A face can both release old snow and receive debris in one event.
     double wind{}, release{}, deposit{}; // kg/m² per CHM timestep
     double density = default_deposit_density;
     std::optional<double> legacy_depth; // signed slope-normal metres when only net volumes are available
 
     double erosion() const { return release + std::max(-wind, 0.); }
     double incoming() const { return deposit + std::max(wind, 0.); }
+    // For a column accepting one incoming layer, sum the two slope-normal thicknesses.
+    // Dividing total SWE by that sum gives a density that preserves both mass and added depth.
     double incoming_depth(double drift_density = wind_density) const
     {
         return deposit / density + std::max(wind, 0.) / drift_density;
@@ -47,6 +51,8 @@ inline Transfer read(module_base& model, mesh_elem& face)
         return model.is_nan(value) ? 0. : value;
     };
     t.wind = field("drift_mass", "drift_mass"_s);
+    // A valid receiving density marks a gross transfer, including a legitimate zero-SWE event.
+    // Older checkpoints use a missing density to select the pending legacy volume increment.
     if (model.has_optional("avalanche_deposit_density") && !model.is_nan((*face)["avalanche_deposit_density"_s]))
     {
         if (!model.has_optional("avalanche_release_swe") || !model.has_optional("avalanche_deposit_swe"))
@@ -66,6 +72,8 @@ inline Transfer read(module_base& model, mesh_elem& face)
         const double area = face->get_area();
         if (!(area > 0.) || !std::isfinite(area))
             CHM_THROW_EXCEPTION(module_error, "Avalanche net transfer requires a finite positive face area");
+        // Legacy mass is a signed water-equivalent volume in m³. Only the net gain or loss
+        // survives in that diagnostic, so assign it to the receiver or donor according to its sign.
         const double mass = 1000. * field("delta_avalanche_mass", "delta_avalanche_mass"_s) / area;
         t.release = std::max(-mass, 0.);
         t.deposit = std::max(mass, 0.);

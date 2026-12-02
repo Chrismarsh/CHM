@@ -27,6 +27,8 @@ contains
         call ini_surf_csts()
     end subroutine
 
+    ! Share Crocus's layer-creation thresholds with the CHM caller. It retains both mass
+    ! and depth of lateral deposits until their mass (kg/m²) and rate (kg/m²/s) qualify.
     logical(c_bool) function chm_crocus_transport_ready(mass, dt) bind(C)
         use modd_snow_metamo, only: xuepsi_smp, xuepsi
         real(c_float), value :: mass, dt

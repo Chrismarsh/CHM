@@ -679,7 +679,8 @@ public:
     */
   void ghost_neighbors_communicate_variable(const uint64_t& var);
 
-  /// Exchange these fields together from owners to ghosts. All ranks supply the same field order.
+  /// Pack several owner fields together for each neighbouring rank's ghost faces.
+  /// Partners unpack in face order and then field order, so every rank must pass the keys in the same order.
   void ghost_neighbors_communicate_variables(std::initializer_list<uint64_t> variables);
 
   /**
