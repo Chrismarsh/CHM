@@ -4,6 +4,7 @@
 #include <boost/property_tree/json_parser.hpp>
 #include <gtest/gtest.h>
 #include <iterator>
+#include <numeric>
 
 namespace
 {
@@ -46,33 +47,50 @@ TEST(SnowSlidePhysics, FluxReversesAndJacobianIncludesTheMovingSurface)
     const double a = 40, b = 20, rho = 300, T = 7, epsilon = 1e-5;
     for (double bed : {-2., 2.})
     {
-        auto flux = [&](double x, double y) { return snowslide::edge_flux(x, y, bed + (x - y) / rho, T, rho); };
+        auto flux = [&](double x, double y)
+        { return snowslide::edge_flux(x, y, bed + (x - y) / rho, T, rho, .8, 1.2); };
         const auto f = flux(a, b);
-        EXPECT_DOUBLE_EQ(f.value, -snowslide::edge_flux(b, a, -bed + (b - a) / rho, T, rho).value);
+        EXPECT_DOUBLE_EQ(f.value, -snowslide::edge_flux(b, a, -bed + (b - a) / rho, T, rho, 1.2, .8).value);
         EXPECT_NEAR(f.donor_derivative, (flux(a + epsilon, b).value - flux(a - epsilon, b).value) / (2 * epsilon),
                     1e-8);
         EXPECT_NEAR(f.neighbour_derivative, (flux(a, b + epsilon).value - flux(a, b - epsilon).value) / (2 * epsilon),
                     1e-8);
     }
-    EXPECT_EQ(snowslide::edge_flux(a, b, 0, T, rho).value, 0);
+    EXPECT_EQ(snowslide::edge_flux(a, b, 0, T, rho, .8, 1.2).value, 0);
 }
 
 TEST(SnowSlidePhysics, TrackHoldsOnlyItsRemainingCapacity)
 {
-    // 100 mm mobile SWE at 300 kg/m³ is a 1/3 m layer. A 1 m head drop exposes it all.
-    EXPECT_EQ(snowslide::deposit(100., .5, 0., 1., 300.), 0.);
-    EXPECT_EQ(snowslide::deposit(100., .5, 12., 1., 300.), 12.);
-    EXPECT_EQ(snowslide::deposit(100., .5, 0., 0., 300.), 50.);
+    // A 1% grade over a 100 m physical reach exposes the entire 1/3 m mobile layer.
+    EXPECT_EQ(snowslide::deposit(100., .5, 0., .01, 100., 300.), 0.);
+    EXPECT_EQ(snowslide::deposit(100., .5, 12., .01, 100., 300.), 12.);
+    EXPECT_EQ(snowslide::deposit(100., .5, 0., 0., 100., 300.), 50.);
 }
 
-TEST(SnowSlidePhysics, SettlingIsContinuousAsTheHeadDropCrossesZero)
+TEST(SnowSlidePhysics, SettlingIsContinuousAsTheDownhillGradeCrossesZero)
 {
-    // A 0.2 m drop exposes 60 mm SWE. Half of the sheltered 40 mm can settle.
-    EXPECT_NEAR(snowslide::deposit(100., .5, 12., .2, 300.), 20., 1e-12);
-    EXPECT_EQ(snowslide::deposit(100., .5, 35., .2, 300.), 35.);
-    EXPECT_EQ(snowslide::deposit(100., .5, 100., .2, 300.), 50.);
-    EXPECT_NEAR(snowslide::deposit(100., .5, 0., 1e-9, 300.), 50. - 1.5e-7, 1e-12);
-    EXPECT_EQ(snowslide::deposit(100., .5, 0., -1e-9, 300.), 50.);
+    // A 0.2% grade over 100 m exposes 60 mm SWE. Half of the sheltered 40 mm can settle.
+    EXPECT_NEAR(snowslide::deposit(100., .5, 12., .002, 100., 300.), 20., 1e-12);
+    EXPECT_EQ(snowslide::deposit(100., .5, 35., .002, 100., 300.), 35.);
+    EXPECT_EQ(snowslide::deposit(100., .5, 100., .002, 100., 300.), 50.);
+    EXPECT_NEAR(snowslide::deposit(100., .5, 0., 1e-11, 100., 300.), 50. - 1.5e-7, 1e-12);
+    EXPECT_EQ(snowslide::deposit(100., .5, 0., -1e-11, 100., 300.), 50.);
+}
+
+TEST(SnowSlidePhysics, ShelteringUsesPhysicalReliefAcrossDifferentEdgeSpacings)
+{
+    // A 1% slope exposes 0.5 m (150 kg/m²) over the specified 50 m reach.
+    // On a plane, changing either edge spacing or triangle orientation preserves that relief.
+    for (double spacing : {5., 25., 100.})
+        for (double projection : {.55, .85, 1.})
+        {
+            const double head_drop = .01 * spacing * projection;
+            const double grade = snowslide::accessible_grade(.01, .01 * projection, head_drop / spacing);
+            EXPECT_NEAR(snowslide::deposit(300., .5, 0., grade, 50., 300.), 75., 1e-12);
+            EXPECT_NEAR(snowslide::deposit(300., .5, 0., grade, 25., 300.), 112.5, 1e-12);
+        }
+    EXPECT_EQ(snowslide::accessible_grade(.01, .008, 0.), 0.);  // all downhill exits blocked
+    EXPECT_EQ(snowslide::accessible_grade(0., 0., .005), .005); // local summit drains
 }
 
 TEST(SnowSlidePhysics, WindErosionReducesMassAndBothDepthsBeforeRelease)
@@ -114,6 +132,158 @@ class FanMesh : public triangulation
         setup_nearest_neighbor_communication();
     }
 };
+
+// A fixed 75% chute breaks onto a 10% fan at x=160 m. Change triangle spacing at x=200 m
+// without changing the surface, release polygon, physical parameters or measurement section.
+pt::ptree graded_fan(const std::vector<int>& xs, int ny, int dy)
+{
+    const int nx = static_cast<int>(xs.size()) - 1;
+    pt::ptree vertices, elements, neighbours, spec;
+    const auto append = [](pt::ptree& rows, auto values)
+    {
+        pt::ptree row;
+        for (const auto value : values)
+        {
+            pt::ptree item;
+            item.put_value(value);
+            row.push_back({"", item});
+        }
+        rows.push_back({"", row});
+    };
+    for (int x : xs)
+        for (int y = 0; y <= ny * dy; y += dy)
+            append(vertices,
+                   std::array{double(x), double(y), 1400. - .75 * std::min(x, 160) - .10 * std::max(x - 160, 0)});
+    for (int ix = 0; ix < nx; ++ix)
+        for (int iy = 0; iy < ny; ++iy)
+        {
+            const int ll = ix * (ny + 1) + iy, lr = ll + ny + 1, face = 2 * (ix * ny + iy);
+            append(elements, std::array{ll, lr, lr + 1});
+            append(elements, std::array{ll, lr + 1, ll + 1});
+            append(neighbours, std::array{ix + 1 < nx ? face + 2 * ny + 1 : -1, face + 1, iy > 0 ? face - 1 : -1});
+            append(neighbours, std::array{iy + 1 < ny ? face + 2 : -1, ix > 0 ? face - 2 * ny : -1, face});
+        }
+    spec.put("mesh.version", "1.0.0");
+    spec.put("mesh.proj4", "+proj=utm +zone=11");
+    spec.put("mesh.is_geographic", 0);
+    spec.put("mesh.nvertex", vertices.size());
+    spec.put("mesh.nelem", elements.size());
+    spec.put_child("mesh.vertex", vertices);
+    spec.put_child("mesh.elem", elements);
+    spec.put_child("mesh.neigh", neighbours);
+    spec.put_child("parameters", pt::ptree{});
+    return spec;
+}
+
+struct FanFootprint
+{
+    double runout, transverse_sd;
+};
+
+FanFootprint fan_footprint(int upstream_spacing, int downstream_spacing)
+{
+    std::vector<int> xs{0};
+    while (xs.back() < 480)
+        xs.push_back(xs.back() + (xs.back() < 200 ? upstream_spacing : downstream_spacing));
+    constexpr int ny = 8, dy = 20;
+    const int nx = static_cast<int>(xs.size()) - 1;
+    auto spec = graded_fan(xs, ny, dy);
+    auto fan = std::make_shared<FanMesh>();
+    fan->from_json(spec);
+    mesh domain = fan;
+    config_file cfg;
+    cfg.put("release_profile", "chm_vionnet_2021");
+    cfg.put("event_step", 8.);
+    snowslide_pde slide(cfg);
+    slide.global_param = std::make_shared<global>();
+    std::set<std::string> variables{"swe", "snowdepthavg", "snowdepthavg_vert"};
+    for (const auto& v : *slide.provides())
+        variables.insert(v.name);
+    fan->init_timeseries(variables);
+    fan->distribute();
+    slide.init(domain);
+    const double slope = std::atan(.75);
+    const double stationary_depth = snowslide::chm_depth(slope, 0., 3178.4, -1.998) / std::cos(slope);
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        const double x = f->center().x(), y = f->center().y(), cosine = std::cos(f->slope());
+        const bool in_release = x > 40. && x < 80. && y > 40. && y < 120.;
+        const double swe = 300. * stationary_depth * cosine + (in_release ? 100. : 0.);
+        (*f)["swe"_s] = swe;
+        (*f)["snowdepthavg"_s] = swe / 300.;
+        (*f)["snowdepthavg_vert"_s] = swe / (300. * cosine);
+    }
+    slide.run(domain);
+    // Accumulate deposits by column and triangle orientation. A cut at fraction t of a
+    // column covers t² of its lower triangle and t(2-t) of its upper triangle.
+    std::vector<double> local(2 * nx), mass(2 * nx);
+    std::array<double, 3> local_moments{}, moments{};
+    double released = 0.;
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        const auto id = f->cell_global_id;
+        released += f->get_area() * (*f)["avalanche_release_swe"_s];
+        const double kg = f->get_area() * (*f)["avalanche_deposit_swe"_s];
+        local[2 * (id / (2 * ny)) + id % 2] += kg;
+        if (f->center().x() > 160.)
+        {
+            const double y = f->center().y();
+            local_moments[0] += kg;
+            local_moments[1] += kg * y;
+            // For either triangle orientation the within-face transverse variance is dy²/18.
+            local_moments[2] += kg * (y * y + dy * dy / 18.);
+        }
+        EXPECT_GE((*f)["avalanche_deposit_swe"_s], 0.);
+        EXPECT_DOUBLE_EQ((*f)["avalanche_export_volume"_s], 0.);
+    }
+    boost::mpi::all_reduce(fan->_comm_world, local.data(), 2 * nx, mass.data(), std::plus<double>());
+    boost::mpi::all_reduce(fan->_comm_world, local_moments.data(), 3, moments.data(), std::plus<double>());
+    const double total = boost::mpi::all_reduce(fan->_comm_world, released, std::plus<double>());
+    EXPECT_NEAR(total, 100. * 40. * 80., 1e-6);
+    EXPECT_NEAR(std::accumulate(mass.begin(), mass.end(), 0.), total, 1e-6);
+    EXPECT_NEAR(moments[0], total, 1e-4);
+    double left = 0., right = xs.back();
+    while (right - left > .001)
+    {
+        const double x = .5 * (left + right);
+        double deposited = 0.;
+        for (int j = 0; j < nx; ++j)
+        {
+            const double t = std::clamp((x - xs[j]) / (xs[j + 1] - xs[j]), 0., 1.);
+            deposited += t * t * mass[2 * j] + t * (2. - t) * mass[2 * j + 1];
+        }
+        if (deposited < .90 * total)
+            left = x;
+        else
+            right = x;
+    }
+    const double mean_y = moments[1] / moments[0];
+    return {.5 * (left + right) - 160., std::sqrt(moments[2] / moments[0] - mean_y * mean_y)};
+}
+
+TEST(SnowSlideEvent, ReversingAFourToOneMeshTransitionPreservesTheFanFootprint)
+{
+    const auto reference = fan_footprint(10, 10);
+    const auto coarse_to_fine = fan_footprint(40, 10);
+    const auto fine_to_coarse = fan_footprint(10, 40);
+    // Both tolerances are distances on the terrain, in metres.
+    EXPECT_NEAR(coarse_to_fine.runout, reference.runout, 8.);
+    EXPECT_NEAR(fine_to_coarse.runout, reference.runout, 8.);
+    EXPECT_NEAR(coarse_to_fine.runout, fine_to_coarse.runout, 6.);
+    EXPECT_NEAR(coarse_to_fine.transverse_sd, reference.transverse_sd, 1.5);
+    EXPECT_NEAR(fine_to_coarse.transverse_sd, reference.transverse_sd, 1.5);
+}
+
+TEST(SnowSlideEvent, RejectsNonpositiveShelterLength)
+{
+    config_file cfg;
+    cfg.put("shelter_length_m", 0.);
+    EXPECT_THROW({ snowslide_pde slide(cfg); }, module_error);
+    cfg.put("shelter_length_m", 25.);
+    EXPECT_NO_THROW({ snowslide_pde slide(cfg); });
+}
 
 TEST(SnowSlideEvent, TailStepCeilingCanMatchOrExceedTheInitialCeiling)
 {
