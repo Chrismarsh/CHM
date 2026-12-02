@@ -188,7 +188,9 @@ namespace Glacier
 
         Outputs step(const Inputs* inputs, const Params& params);
 
-    private:
+        const State& state() const;
+
+      private:
         State _state;
     };
-};
+    };

@@ -487,4 +487,6 @@ namespace Glacier
                 .ice_melt = ice_melt,
             };
         };
+
+    const State& Model::state() const { return _state; }
 };
