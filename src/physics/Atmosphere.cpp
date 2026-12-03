@@ -22,7 +22,7 @@
 //
 
 #include "physics/Atmosphere.h"
-#include "PhysConst.h"
+#include "PhysConst.hpp"
 #include <stdexcept>
 #include <format>
 
