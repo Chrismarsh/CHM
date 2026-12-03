@@ -430,6 +430,7 @@ if (BUILD_TESTS)
 			#    test_daily.cpp
             tests/test_triangulation.cpp
 			tests/main.cpp
+			tests/submodules/test_glacier_submodules.cpp
     )
 
 	set(GTEST_LINK
