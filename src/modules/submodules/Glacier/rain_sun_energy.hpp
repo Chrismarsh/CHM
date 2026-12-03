@@ -21,15 +21,14 @@ struct Params
 {
     const double stefan_boltzman_constant = PhysConst::sbc;
 
-    double firn_emissivity;
-    double ice_emissivity;
+    double firn_emissivity{};
+    double ice_emissivity{};
 };
 
 struct NetRadiation
 {
     units::Watts_per_m2 sun;
     units::Watts_per_m2 rain;
-
 };
 NetRadiation compute(const Inputs& inputs, const Params& params);
 }

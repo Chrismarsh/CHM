@@ -1,5 +1,5 @@
 #include "katabatic_routing_glacier.hpp"
-
+#include "Atmosphere.h"
 // data and view constructors
 REGISTER_MODULE_CPP(katabatic_routing_glacier);
 
@@ -152,7 +152,7 @@ void katabatic_routing_glacier::do_glacier(mesh_elem& face, data& d) const
     (*face)["icemelt"_s] = glacier_outputs.ice_melt;
     (*face)["total_depth"_s] = glacier_outputs.total_depth;
 }
-const KatabaticMeltEnergy::Outputs katabatic_routing_glacier::do_katabatic_melt_energy(mesh_elem& face)
+KatabaticMeltEnergy::Outputs katabatic_routing_glacier::do_katabatic_melt_energy(mesh_elem& face)
 {
     const double rh = (*face)["rh"_s];
     const double t = (*face)["t"_s];

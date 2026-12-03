@@ -99,5 +99,5 @@ class katabatic_routing_glacier : public module_base
     Glacier::State build_initial_glacier_state(const mesh_elem& face);
     static void do_routing(mesh_elem& face, data& d);
     void do_glacier(mesh_elem& face, data& d) const;
-    const KatabaticMeltEnergy::Outputs do_katabatic_melt_energy(mesh_elem& face);
+    KatabaticMeltEnergy::Outputs do_katabatic_melt_energy(mesh_elem& face);
 };

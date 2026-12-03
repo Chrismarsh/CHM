@@ -1,6 +1,7 @@
 #include "katabatic_melt_energy.hpp"
 
 #include "PhysFunc.hpp"
+#include "Atmosphere.h"
 
 #include <format>
 #include <stdexcept>

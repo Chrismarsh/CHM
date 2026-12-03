@@ -14,8 +14,8 @@ struct Params
 
 class LinearReservoir
 {
-    static double get_c0(double k, size_t dt);
-    static double get_c1(double k, size_t dt);
+    static double get_c0(double k, double dt);
+    static double get_c1(double k, double dt);
     const double c0;
     const double c1;
 
@@ -37,7 +37,7 @@ class GlacierReservoir
   public:
     explicit GlacierReservoir(const Params* _p);
 
-    double step(const double input);
+    double step(double input);
 };
 
 struct State

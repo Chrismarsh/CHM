@@ -3,8 +3,6 @@
 #include "PhysConst.hpp"
 #include "units.h"
 
-#include <cassert>
-#include <concepts>
 #include <deque>
 #include <optional>
 
@@ -39,12 +37,12 @@ namespace Glacier
     namespace Densification
     {
         // Low density
-        const double HerronLangway(double depth, double density, double glacier_temperature);
+        double HerronLangway(double depth, double density, double glacier_temperature);
         // Above density threshold
         double HerronLangway(double depth, double density, double glacier_temperature,
             double accumulation_rate, double critical_density = 550.0);
 
-        double Linear(const double density, const double density_increment);
+        double Linear(double density, double density_increment);
     };
 
     /// Single layer of firn
@@ -57,7 +55,7 @@ namespace Glacier
         explicit Layer(units::Milimetres water_equivalent);
         Layer(Height, Density);
 
-        units::Milimetres water_equivalent() const;
+        [[nodiscard]] units::Milimetres water_equivalent() const;
         void densifyLinear(Density small, Density big, Density critical);
         void densifyHerronLangway(
             units::Kelvin,
@@ -66,16 +64,16 @@ namespace Glacier
             Density critical_density);
         void remove(units::Milimetres);
 
-        Height height() const;
-        Density density() const;
+        [[nodiscard]] Height height() const;
+        [[nodiscard]] Density density() const;
     
     private:
         /// Layer height
-        Height _height;
+        Height _height{};
         /// Layer density
-        Density _density;
+        Density _density{};
 
-        void update_height(const double old);
+        void update_height(double old);
         
     };
 
@@ -102,11 +100,11 @@ namespace Glacier
         LayeredFirn(const Params*,const LayerContainer&);
         std::optional<units::Milimetres> convert_to_ice();
 
-        void accumulate(const units::Milimetres);
+        void accumulate(units::Milimetres);
 
-        MeltInfo melt(const units::Milimetres);
-        units::Milimetres water_equivalent() const;
-        const LayerContainer& get_layers() const;
+        MeltInfo melt(units::Milimetres);
+        [[nodiscard]] units::Milimetres water_equivalent() const;
+        [[nodiscard]] const LayerContainer& get_layers() const;
     };
 
     /// Ice is modelled as single-layer, bulk quantity
@@ -116,11 +114,11 @@ namespace Glacier
         units::Milimetres _water_equivalent{0.0};
     public:
         explicit Ice(const Params*);
-        Ice(const Params*, const units::Milimetres);
+        Ice(const Params*, units::Milimetres);
 
-        void accumulate(const units::Milimetres);
-        MeltInfo melt(const units::Milimetres);
-        units::Milimetres water_equivalent() const;
+        void accumulate(units::Milimetres);
+        MeltInfo melt(units::Milimetres);
+        [[nodiscard]] units::Milimetres water_equivalent() const;
     };
 
     /// State of the Glacier model in terms of firn and ice
@@ -132,10 +130,10 @@ namespace Glacier
         State() = delete;
         explicit State(const Params* p);
         State(const Params* p, const Ice& i);
-        State(const Params* p, const LayeredFirn& f);
-        State(const LayeredFirn& f, const Ice& i);
-        units::Milimetres total_water_equiv() const;
-        units::Metres total_depth() const;
+        // State(const Params* p, const LayeredFirn& f); Not implemented
+        State(LayeredFirn  f, const Ice& i);
+        [[nodiscard]] units::Milimetres total_water_equiv() const;
+        [[nodiscard]] units::Metres total_depth() const;
     };
 
     namespace Melt
@@ -170,7 +168,7 @@ namespace Glacier
         units::Celsius glacier_temperature{0.0};
 
         /// Allow user to define the time-of-year to update
-        virtual bool update_now() const = 0;
+        [[nodiscard]] virtual bool update_now() const = 0;
     };
 
     struct Outputs
@@ -184,11 +182,11 @@ namespace Glacier
     class Model
     {
     public:
-        explicit Model(const State& state);
+        explicit Model(State  state);
 
         Outputs step(const Inputs* inputs, const Params& params);
 
-        const State& state() const;
+        [[nodiscard]] const State& state() const;
 
       private:
         State _state;

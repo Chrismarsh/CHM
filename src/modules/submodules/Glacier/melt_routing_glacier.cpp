@@ -4,7 +4,8 @@
 
 namespace GlacierRouting
 {
-LinearReservoir::LinearReservoir(const double k, const double dt) : c0(get_c0(k, dt)), c1(get_c1(k, dt))
+LinearReservoir::LinearReservoir(const double k, const double dt)
+    : c0(get_c0(k, dt)), c1(get_c1(k, dt))
 {
     last_input = 0.0;
     last_output = 0.0;
@@ -19,12 +20,15 @@ static void verifyStability(const double k, const double dt)
         throw std::runtime_error(err);
     }
 };
-double LinearReservoir::get_c0(const double k, const size_t dt)
+double LinearReservoir::get_c0(const double k, const double dt)
 {
     verifyStability(k, dt);
     return dt / (2 * k + dt);
 };
-double LinearReservoir::get_c1(const double k, const size_t dt) { return (2 * k - dt) / (2 * k + dt); };
+double LinearReservoir::get_c1(const double k, const double dt)
+{
+    return (2 * k - dt) / (2 * k + dt);
+};
 
 double LinearReservoir::step(const double input)
 {

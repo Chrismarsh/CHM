@@ -1,9 +1,7 @@
 #pragma once
 
-#include "Atmosphere.h"
 #include "PhysConst.hpp"
 #include "units.h"
-#include <concepts>
 
 namespace KatabaticMeltEnergy
 {

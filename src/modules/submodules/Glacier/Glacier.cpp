@@ -1,8 +1,11 @@
 #include "Glacier.hpp"
 #include "math/Bisection.hpp"
+
+#include <cassert>
+#include <format>
 #include <numeric>
 #include <stdexcept>
-#include <format>
+#include <utility>
 
 namespace Glacier
 {
@@ -71,6 +74,7 @@ namespace Glacier
     Layer::Layer(const units::Milimetres water_equivalent)
     {
         using namespace math;
+
         auto test_function = [=,WE = water_equivalent](const double h) {
             const auto height = std::max(h,0.6);
             const auto rho = swe_to_firn(height);
@@ -110,7 +114,7 @@ namespace Glacier
                 }
                 else
                 {
-                    std::string err = std::format("Layer Bisection might never converge, with guess bounds ({},{}) and water equivalent {} mm",low_guess,high_guess,water_equivalent.value);
+                    const std::string err = std::format("Layer Bisection might never converge, with guess bounds ({},{}) and water equivalent {} mm",low_guess,high_guess,water_equivalent.value);
                     throw std::runtime_error(err);
                 }
                 break;
@@ -310,7 +314,12 @@ namespace Glacier
 	{
         units::Milimetres convert_to_mass(const units::Watts_per_m2 energy,const Params& p)
         {
-            return units::Milimetres{energy.value * p.seconds_per_step * MM_PER_M / (PhysConst::Lf * PhysConst::water_reference_density * p.thermal_factor)};
+            return units::Milimetres{
+                energy.value
+                * static_cast<double>(p.seconds_per_step)
+                * MM_PER_M
+                / (PhysConst::Lf * PhysConst::water_reference_density * p.thermal_factor)
+            };
         };
 
 		MeltScenario get_scenario(const State& s,
@@ -399,7 +408,7 @@ namespace Glacier
 
 	State::State(const Params* p, const Ice& i) : firn(p), ice(i) {};
 
-	State::State(const LayeredFirn& f,const Ice& i) : firn(f), ice(i) {};
+	State::State(LayeredFirn f,const Ice& i) : firn(std::move(f)), ice(i) {};
 
         units::Milimetres State::total_water_equiv() const
         {
@@ -425,7 +434,7 @@ namespace Glacier
 		return sum;
 	}
 
-        Model::Model(const State& state) : _state(state) {}
+        Model::Model(State  state) : _state(std::move(state)) {}
         Outputs Model::step(const Inputs* const inputs, const Params& params)
         {
             auto SWE = inputs->swe;
