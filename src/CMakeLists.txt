@@ -65,6 +65,11 @@ set(MODULE_SRCS
 
 		modules/testing/mpi_example.cpp
 
+		modules/submodules/Glacier/Glacier.cpp
+		modules/submodules/Glacier/katabatic_melt_energy.cpp
+		modules/submodules/Glacier/melt_routing_glacier.cpp
+		modules/submodules/Glacier/rain_sun_energy.cpp
+
 
 		CACHE INTERNAL "" FORCE )
 
