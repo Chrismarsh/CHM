@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+#include <numbers>
+#include <optional>
+
+namespace snowslide
+{
+enum class Profile
+{
+    bernhardt_schulz,
+    chm_vionnet
+};
+
+// run() calls this after at least 90% of the release has settled or exited. A configured
+// tail ceiling stays fixed. The automatic ceiling can rise when an accepted interval reaches
+// it and its error estimate permits growth. The proposed larger step still undergoes the
+// full-step versus two-half-step check. Limit the doubling to the range of double.
+inline double tail_step_ceiling(double current, double accepted_step, double growth, std::optional<double> configured)
+{
+    if (configured)
+        return *configured;
+    const double ceiling = std::max(1024., current);
+    if (accepted_step == ceiling && growth > 1.)
+        return ceiling + std::min(ceiling, std::numeric_limits<double>::max() - ceiling);
+    return ceiling;
+}
+
+// Metres of vertical snow depth digitized every 5 degrees from Bernhardt & Schulz
+// (2010), Fig. 2b. The printed curve has about 0.17 m per pixel on its depth axis.
+// Section 3 specifies the >=75 degree plateau separately, in SWE.
+inline double paper_depth(double degrees)
+{
+    constexpr std::array depths{5.0, 3.4, 2.4, 1.8, 1.4, 1.1, 0.9, 0.8, 0.6, 0.6, 0.5};
+    const double index = std::clamp((degrees - 25.0) / 5.0, 0.0, 10.0);
+    const size_t i = std::min<size_t>(static_cast<size_t>(index), depths.size() - 2);
+    return std::lerp(depths[i], depths[i + 1], index - i);
+}
+
+// Preserve snow_slide's CHM/Vionnet calibration. Evaluate the power law in degrees, project it
+// onto the slope normal, then apply canopy protection and the 20 m upper bound.
+inline double chm_depth(double radians, double canopy, double coefficient, double exponent)
+{
+    const double degrees = radians * 180.0 / std::numbers::pi;
+    return std::min(
+        20.0, std::max(coefficient * std::pow(std::max(10.0, degrees), exponent) * std::max(0.01, std::cos(radians)),
+                       canopy));
+}
+
+// SWE and signed drift must use the same units. Wind deposits enter the snow column after routing.
+inline void reserve_wind_erosion(double drift, double& swe, double& normal, double& vertical)
+{
+    if (drift < 0 && swe > 0)
+    {
+        const double remaining = std::max(0.0, swe + drift);
+        const double fraction = remaining / swe;
+        normal *= fraction;
+        vertical *= fraction;
+        swe = remaining;
+    }
+}
+
+struct Release
+{
+    double mass;           // kg/m2
+    double normal_removed; // m
+    double vertical_left;  // m
+    double capacity_left;  // kg/m2 of new deposits that can stay on the track
+    double max_depth;      // equivalent slope-normal threshold (m)
+};
+
+inline Release release(Profile profile, double radians, double vegetation, double coefficient, double exponent,
+                       double mass, double normal, double vertical, double deposit_density)
+{
+    const double cosine = std::max(0.001, std::cos(radians));
+    const double degrees = radians * 180.0 / std::numbers::pi;
+    const bool paper = profile == Profile::bernhardt_schulz;
+    // Each calibration uses its own depth convention. Use the donor's SWE per metre of that
+    // depth to find the release mass. The Bernhardt-Schulz 50 mm floor is already in SWE.
+    const double normal_density = normal > 0 ? mass / normal : deposit_density;
+    const double vertical_density = vertical > 0 ? mass / vertical : deposit_density * cosine;
+    const double normal_cap = paper ? 0.0 : chm_depth(radians, vegetation, coefficient, exponent);
+    const double vertical_cap = paper ? std::max(vegetation, degrees < 75.0 ? paper_depth(degrees) : 0.0) : 0.0;
+    const double capacity = paper ? std::max(50.0, vertical_cap * vertical_density) : normal_cap * normal_density;
+    const bool eligible = !paper || radians > 25.0 * std::numbers::pi / 180.0;
+    const double moved = eligible ? std::max(0.0, mass - capacity) : 0.0;
+    // Removing the same fraction of both depths preserves the bulk density of the retained pack.
+    const double fraction = mass > 0 ? moved / mass : 0.0;
+    const double vertical_left = vertical * (1.0 - fraction);
+    // Incoming snow fills the remaining depth at the receiving density. Convert the paper
+    // profile's vertical room to slope-normal metres before converting to SWE. At or below
+    // its 25-degree release threshold, that profile allows unlimited deposition.
+    double room = (normal_cap - normal * (1.0 - fraction)) * deposit_density;
+    if (paper)
+    {
+        room = std::max(50.0 - (mass - moved), (vertical_cap - vertical_left) * deposit_density * cosine);
+    }
+    return {moved, normal * fraction, vertical_left,
+            eligible ? std::max(0.0, room) : std::numeric_limits<double>::infinity(),
+            paper ? capacity / normal_density : normal_cap};
+}
+
+// The conservative SWE after transport is trial - residual. A relaxed mass-balance
+// tolerance must still detect a negative value before the final positivity clamp.
+// Both terms have SWE units. The caller scales the undershoot so one global maximum
+// can enforce the balance and positivity tolerances on every rank.
+inline double transport_defect(double trial, double residual, double undershoot_weight)
+{
+    if (!std::isfinite(residual))
+        return std::numeric_limits<double>::infinity();
+    return std::max(std::abs(residual), (residual - trial) * undershoot_weight);
+}
+
+struct Flux
+{
+    // value is the edge-integrated mass flow in kg per unit event time. The two partial
+    // derivatives are ordered by face (i, j), even when j supplies the upwind SWE.
+    double value, donor_derivative, neighbour_derivative;
+};
+
+// Across this edge the SWE flux is positive out of i. Transmissibility times head drop is swept
+// plan area per unit event time. Its sign selects the donor. The bounded ratio of edge
+// SWE to donor mean is held fixed within this substep, including through a flux reversal.
+inline Flux edge_flux(double mi, double mj, double head_drop, double transmissibility, double mobile_density,
+                      double own_scale, double peer_scale)
+{
+    const double velocity = transmissibility * head_drop;
+    const double upwind = velocity >= 0.0 ? own_scale * mi : peer_scale * mj;
+    // Differentiate the product with the current donor and the limited skew correction held
+    // fixed. Because head contains m/rho, the centre drop contributes +pressure for mi and
+    // -pressure for mj. Differentiating the upwind SWE contributes only on the donor's side.
+    const double pressure = transmissibility * upwind / mobile_density;
+    return {velocity * upwind, std::max(0.0, velocity) * own_scale + pressure,
+            std::min(0.0, velocity) * peer_scale - pressure};
+}
+
+// The strongest accessible outward normal slope matches the strongest projected normal
+// on an open plane. Use their ratio to reduce the full slope if an exit is blocked.
+// A direct downhill edge can still drain a summit where the fitted gradient vanishes.
+inline double accessible_grade(double gradient, double projected, double outward)
+{
+    if (projected <= 0.)
+        return outward;
+    return std::max(outward, gradient * std::min(1., outward / projected));
+}
+
+// Extrapolate the accessible grade over a physical horizontal reach. On a full track,
+// only the thickness in excess of this relief can settle. Returns kg/m² of deposited SWE.
+inline double deposit(double mobile, double settling_fraction, double room, double downhill_grade,
+                      double shelter_length, double mobile_density)
+{
+    // For a 1% grade over 50 m, the inferred relief is 0.5 m. At 300 kg/m³ this exposes
+    // up to 150 kg/m² of mobile SWE regardless of the spacing used to estimate that grade.
+    const double exposed = std::clamp(mobile_density * shelter_length * downhill_grade, 0., mobile);
+    const double sheltered_settling = settling_fraction * (mobile - exposed);
+    const double capacity_settling = std::min(settling_fraction * mobile, std::max(0., room));
+    // Sheltered snow can settle even on a full track. It also counts toward any room still
+    // available, so adding these two amounts would count some of the same snow twice.
+    return std::max(sheltered_settling, capacity_settling);
+}
+} // namespace snowslide

@@ -52,6 +52,7 @@ TEST(Crocus, RestoresLayerStateAndPreviousStepDiagnostics)
         state[crocus::history * n + k] = 1;
         state[crocus::age * n + k] = 10 + k;
     }
+    constexpr float fresh_trace = .0001f, transport_trace = .0002f, transport_depth = transport_trace / 400.f;
     {
         netcdf checkpoint;
         checkpoint.create(path.string());
@@ -59,16 +60,18 @@ TEST(Crocus, RestoresLayerStateAndPreviousStepDiagnostics)
         auto& file = checkpoint.get_ncfile();
         file.getVar("crocus_state").putVar(state.data());
         file.getVar("crocus_fluxes").putVar(fluxes);
-        const float trace = .0001f;
         const double cumulative = 7.25;
-        file.getVar("crocus_pending_snow").putVar(&trace);
+        file.getVar("crocus_pending_snow").putVar(&fresh_trace);
+        file.getVar("crocus_pending_transport_mass").putVar(&transport_trace);
+        file.getVar("crocus_pending_transport_depth").putVar(&transport_depth);
         file.getVar("crocus_cumulative_subl").putVar(&cumulative);
     }
     {
         netcdf checkpoint;
         checkpoint.open(path.string());
         model.load_checkpoint(domain, checkpoint);
-        EXPECT_NEAR((*face)["swe"], 6.0001, 1e-7);
+        EXPECT_NEAR((*face)["swe"], 6.0003, 1e-7);
+        EXPECT_EQ((*face)["crocus_pending_snow"], double(fresh_trace) + transport_trace);
         EXPECT_NEAR((*face)["snowdepthavg"], .03, 1e-8);
         EXPECT_EQ((*face)["Nsnow"], 3);
         EXPECT_EQ((*face)["sum_snowpack_subl"], 7.25);
@@ -85,5 +88,10 @@ TEST(Crocus, RestoresLayerStateAndPreviousStepDiagnostics)
         std::array<float, crocus::field_count * n> restored{};
         checkpoint.get_ncfile().getVar("crocus_state").getVar(restored.data());
         EXPECT_EQ(restored, state);
+        float mass, depth;
+        checkpoint.get_ncfile().getVar("crocus_pending_transport_mass").getVar(&mass);
+        checkpoint.get_ncfile().getVar("crocus_pending_transport_depth").getVar(&depth);
+        EXPECT_EQ(mass, transport_trace);
+        EXPECT_EQ(depth, transport_depth);
     }
 }

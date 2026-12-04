@@ -65,6 +65,9 @@
  * **Optional:**
  * - Optionally, depend on the ``_subcanopy`` variants of the above
  * - Blowing snow erosion/deposition mass "drift_mass" [mm]
+ * - Avalanche release and deposit "avalanche_release_swe", "avalanche_deposit_swe" [mm SWE per step]
+ * - Receiving density "avalanche_deposit_density" [kg/m³]
+ * - Legacy signed volumes "delta_avalanche_mass" [m³ water] and "delta_avalanche_snowdepth" [m³ snow]
  * - Ground temperature "T_g" [\f$  {}^\circ C   \f$]
  *
  * **Provides:**
@@ -74,7 +77,8 @@
  * - Surface exchange layer temperature "T_s_0"
  * - Number of discretization nodes "n_nodes"
  * - Number of discretization layers "n_elem"
- * - Snowdepth "snowdepthavg" [m]
+ * - Slope-normal snow depth "snowdepthavg" and vertical snow depth "snowdepthavg_vert" [m]
+ * - Retained liquid water in the surface snow layer "Sliq[0]" [kg/m²]
  * - Sensible heat flux "H" [ \f$ W \cdot m^{-2} \f$ ]
  * - Latent heat flux "E" [ \f$ W \cdot m^{-2} \f$ ]
  * - Ground heat flux "G" [ \f$ W \cdot m^{-2} \f$ ]

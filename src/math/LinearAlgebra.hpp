@@ -69,6 +69,7 @@ namespace math
         {
             int numIters;
             double residual;
+            bool converged;
         };
 
         class NearestNeighborProblem
@@ -108,7 +109,9 @@ namespace math
 
             void rhsSumIntoGlobalValue(global_ordinal_type global_idx, double val);
 
-            SolveConverge Solve();
+            // Passing false returns Belos convergence status so an adaptive caller can retry
+            // its interval. The optional timer accumulates seconds spent computing the numeric ILUT factors.
+            SolveConverge Solve(bool throw_on_failure = true, double* ilut_seconds = nullptr);
 
             double getSolutionMax();
             double getRhsMax();

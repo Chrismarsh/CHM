@@ -42,7 +42,8 @@ class Snowpack {
 		Snowpack(const SnowpackConfig& i_cfg);
 
 		void runSnowpackModel(CurrentMeteo Mdata, SnowStation& Xdata, double& cumu_precip,
-		                      BoundCond& Bdata, SurfaceFluxes& Sdata,double mass_erode);
+		                      BoundCond& Bdata, SurfaceFluxes& Sdata, double mass_erode,
+		                      double deposited_mass = 0., double deposited_density = 0.);
 
 		void setUseSoilLayers(const bool& value);
 		const static double new_snow_albedo, min_ice_content;
@@ -93,7 +94,7 @@ class Snowpack {
 		                        const bool& is_surface_hoar, const unsigned short& number_of_solutes, ElementData &elem);
 
 		void compSnowFall(const CurrentMeteo& Mdata, SnowStation& Xdata, double& cumu_precip,
-		                  SurfaceFluxes& Sdata);
+		                  SurfaceFluxes& Sdata, double deposited_density = 0.);
 
 		const SnowpackConfig& cfg;
 		BoundaryCondition surfaceCode;

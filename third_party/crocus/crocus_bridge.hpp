@@ -35,6 +35,7 @@ struct Fluxes
 };
 
 extern "C" void chm_crocus_initialize();
+extern "C" bool chm_crocus_transport_ready(float mass, float dt);
 extern "C" void chm_crocus_step(int layers, float* state, const Forcing* met, const Boundary* ground,
                                 float* pending_snow, Fluxes* fluxes);
 } // namespace crocus

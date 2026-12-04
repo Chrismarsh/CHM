@@ -2054,107 +2054,58 @@ void triangulation::ghost_neighbors_communicate_variable(const std::string& var)
 
 void triangulation::ghost_neighbors_communicate_variable(const uint64_t& var)
 {
+    ghost_neighbors_communicate_variables({var});
+}
 
-// Function is meaningful only when using MPI
+void triangulation::ghost_neighbors_communicate_variables(std::initializer_list<uint64_t> variables)
+{
 #ifdef USE_MPI
+    if (variables.size() == 0)
+        return;
 
-  // For each communication partner:
-  // - pack vectors of the variable to send
-  // - send/recv it
-  // - unpack the recv"d vectors into mesh_elem->face_data (so it can be used exactly as local info)
+    // Keep every buffer alive until the nonblocking transfers complete. Both ranks
+    // use the face order established during setup, then the supplied field order.
+    std::map<int, std::vector<double>> send_buffers, recv_buffers;
+    std::vector<boost::mpi::request> requests;
+    requests.reserve(ghost_faces_to_recv.size() + local_faces_to_send.size());
+    const int rank = _comm_world.rank();
 
-  std::vector<boost::mpi::request> reqs;
-
-  for(auto it : local_faces_to_send) {
-    auto partner_id = it.first;
-    auto faces = it.second;
-    std::vector<double> send_buffer(faces.size());
-    std::transform(faces.begin(), faces.end(),
-		   send_buffer.begin(),
-		   [var](mesh_elem e){
-		     return (*e)[var]; });
-
-    for(int i=0; i < send_buffer.size(); ++i) {
-      double val = send_buffer[i];
-      if( isnan(val) )	{
-	  auto f = local_faces_to_send[partner_id][i];
-	  SPDLOG_DEBUG("-------------------------------------------------");
-	  SPDLOG_DEBUG("Detected SEND variable is NaN:");
-	  SPDLOG_DEBUG("\tmy rank:            {}",f->owner);
-	  SPDLOG_DEBUG("\tdestination rank:  {}",partner_id);
-	  SPDLOG_DEBUG("\tsend_buffer entry: {}",i);
-	  SPDLOG_DEBUG("\tcell_global_id:    {}",f->cell_global_id);
-	  SPDLOG_DEBUG("\tcell_local_id:      {}",f->cell_local_id);
-          SPDLOG_DEBUG("\tvalue:       {}",val);
-//	  _mpi_env.abort(-1);
-	}
+    for (const auto& [partner, faces] : ghost_faces_to_recv)
+    {
+        auto& values = recv_buffers[partner];
+        values.resize(faces.size() * variables.size());
+        requests.push_back(_comm_world.irecv(partner, generate_unique_recv_tag(rank, partner), values));
     }
-
-
-    // Send variables
-    int send_tag = generate_unique_send_tag(_comm_world.rank(), partner_id);
-    _comm_world.isend(partner_id, send_tag, send_buffer);
-
-  }
-
-  // map of received data from comm partners
-  std::map< int, std::vector<double>> recv_buffer;
-  for( auto it : ghost_faces_to_recv) {
-    auto partner_id = it.first;
-    auto faces = it.second;
-    recv_buffer[partner_id] = std::vector<double>(faces.size(),0.0);
-  }
-
-  for(auto it : ghost_faces_to_recv) {
-    auto partner_id = it.first;
-
-    // Note only recv gets added to the list of requests to watch for
-    int recv_tag = generate_unique_recv_tag(_comm_world.rank(), partner_id);
-    reqs.push_back(_comm_world.irecv(partner_id, recv_tag, recv_buffer[partner_id] ));
-  }
-
-  // Wait for all communication to me before proceeding
-  boost::mpi::wait_all(reqs.begin(), reqs.end());
-
-  // Check for NaN entries in recv_buffer
-  for(auto it : recv_buffer) {
-    auto partner_id = it.first;
-    auto values = it.second;
-    for(int i=0; i < values.size(); ++i) {
-      double val = values[i];
-      if( isnan(val) )	{
-	auto f = ghost_faces_to_recv[partner_id][i];
-	  SPDLOG_DEBUG("-------------------------------------------------");
-	  SPDLOG_DEBUG("Detected RECV variable is NaN:");
-	  SPDLOG_DEBUG("\tmy rank:            {}",f->owner);
-	  SPDLOG_DEBUG("\tsent from rank:     {}",partner_id);
-	  SPDLOG_DEBUG("\trecv_buffer entry:  {}",i);
-	  SPDLOG_DEBUG("\tcell_global_id:     {}",f->cell_global_id);
-	  SPDLOG_DEBUG("\tcell_local_id:       {}",f->cell_local_id);
-          SPDLOG_DEBUG("\tvalue:       {}",val);
-//	  _mpi_env.abort(-1);
-	}
+    for (const auto& [partner, faces] : local_faces_to_send)
+    {
+        auto& values = send_buffers[partner];
+        values.reserve(faces.size() * variables.size());
+        for (const auto& face : faces)
+            for (const auto key : variables)
+            {
+                const double value = (*face)[key];
+                values.push_back(value);
+                if (std::isnan(value))
+                    SPDLOG_DEBUG("NaN sending field {} from rank {} to {} on face {} (local {}, owner {})", key, rank,
+                                 partner, face->cell_global_id, face->cell_local_id, face->owner);
+            }
+        requests.push_back(_comm_world.isend(partner, generate_unique_send_tag(rank, partner), values));
     }
+    boost::mpi::wait_all(requests.begin(), requests.end());
 
-  }
-
-  // Pack the data into the face pointers
-  for(auto it : ghost_faces_to_recv) {
-    auto partner_id = it.first;
-    auto faces = it.second;
-
-    auto recv_it = recv_buffer[partner_id].begin();
-    for (auto f : faces ) {
-
-      (*f)[var] = *recv_it;
-//      LOG_DEBUG << "Rank=" <<f->owner << " Var="<<var<<" *f="<<(*f)[var]<< " recv_it="<<*recv_it << " is_ghost="<<f->is_ghost;
-      ++recv_it;
+    for (const auto& [partner, faces] : ghost_faces_to_recv)
+    {
+        auto value = recv_buffers.at(partner).cbegin();
+        for (const auto& face : faces)
+            for (const auto key : variables)
+            {
+                if (std::isnan(*value))
+                    SPDLOG_DEBUG("NaN receiving field {} on rank {} from {} on face {} (local {}, owner {})", key, rank,
+                                 partner, face->cell_global_id, face->cell_local_id, face->owner);
+                (*face)[key] = *value++;
+            }
     }
-
-  }
-
-#endif // USE_MPI
-
+#endif
 }
 
 void triangulation::ghost_to_neighbors_communicate_variable(const std::string& var)
