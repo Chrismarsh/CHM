@@ -59,6 +59,20 @@ TEST(SnowSlidePhysics, FluxReversesAndJacobianIncludesTheMovingSurface)
     EXPECT_EQ(snowslide::edge_flux(a, b, 0, T, rho, .8, 1.2).value, 0);
 }
 
+TEST(SnowSlidePhysics, ARelaxedBalanceToleranceStillDetectsNegativeTransportedSwe)
+{
+    constexpr double balance_tol = 1e-5, positivity_tol = 1e-9;
+    const double weight = balance_tol / positivity_tol;
+    EXPECT_EQ(snowslide::transport_defect(15., 2e-6, weight), 2e-6);
+    EXPECT_EQ(snowslide::transport_defect(0., -2e-6, weight), 2e-6); // incoming flux on a dry face
+    // A positive iterate with a small balance defect would pass a plain residual norm.
+    // Its flux-derived mass is -1e-8 mm and must trigger another solver iteration.
+    EXPECT_GT(snowslide::transport_defect(1e-8, 2e-8, weight), balance_tol);
+    EXPECT_LT(snowslide::transport_defect(0., .5 * positivity_tol, weight), balance_tol);
+    EXPECT_EQ(snowslide::transport_defect(0., 2e-8, 1.), 2e-8);
+    EXPECT_TRUE(std::isinf(snowslide::transport_defect(0., std::numeric_limits<double>::quiet_NaN(), weight)));
+}
+
 TEST(SnowSlidePhysics, TrackHoldsOnlyItsRemainingCapacity)
 {
     // A 1% grade over a 100 m physical reach exposes the entire 1/3 m mobile layer.
@@ -480,6 +494,121 @@ pt::ptree fan_spec()
     pt::ptree spec;
     pt::read_json(json, spec);
     return spec;
+}
+
+template <typename SnowField>
+void compare_transport_tolerances(pt::ptree spec, config_file cfg, SnowField snow_swe, bool outlet,
+                                  double deposit_tolerance)
+{
+    auto fan = std::make_shared<FanMesh>();
+    if (fan->_comm_world.size() > spec.get<int>("mesh.nelem"))
+        GTEST_SKIP() << "The fixture needs at least one owned face per rank";
+    fan->from_json(spec);
+    mesh domain = fan;
+    snowslide_pde reference(cfg);
+    reference.global_param = std::make_shared<global>();
+    std::set<std::string> variables{"swe", "snowdepthavg", "snowdepthavg_vert"};
+    for (const auto& v : *reference.provides())
+        variables.insert(v.name);
+    fan->init_timeseries(variables);
+    fan->distribute();
+    reference.init(domain);
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        (*f)["swe"_s] = snow_swe(f);
+        (*f)["snowdepthavg"_s] = (*f)["swe"_s] / 300.;
+        (*f)["snowdepthavg_vert"_s] = (*f)["snowdepthavg"_s] / std::cos(f->slope());
+    }
+    reference.run(domain);
+    std::vector<std::array<double, 3>> expected;
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        expected.push_back(
+            {(*f)["avalanche_release_swe"_s], (*f)["avalanche_deposit_swe"_s], (*f)["avalanche_export_volume"_s]});
+    }
+
+    // The snow column has not consumed either flux. Replay the identical input and check
+    // each face as well as the independently accumulated MPI budget, including open export.
+    cfg.put("event_transport_abs_tol", 1e-5);
+    snowslide_pde relaxed(cfg);
+    relaxed.global_param = reference.global_param;
+    relaxed.init(domain);
+    relaxed.run(domain);
+    double balance = 0., exported = 0., released = 0., max_deposit_difference = 0.;
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        const double release = (*f)["avalanche_release_swe"_s], deposit = (*f)["avalanche_deposit_swe"_s];
+        const double out = (*f)["avalanche_export_volume"_s]; // m³ of water
+        EXPECT_EQ(release, expected[i][0]);
+        EXPECT_GE(deposit, 0.);
+        EXPECT_GE(out, 0.);
+        EXPECT_NEAR(deposit, expected[i][1], deposit_tolerance); // mm SWE
+        EXPECT_NEAR(1000. * (out - expected[i][2]) / f->get_area(), 0., deposit_tolerance);
+        max_deposit_difference = std::max(max_deposit_difference, std::abs(deposit - expected[i][1]));
+        released += f->get_area() * release;
+        exported += out;
+        balance += f->get_area() * (deposit - release) + 1000. * out;
+    }
+    const auto& comm = fan->_comm_world;
+    const double mass = boost::mpi::all_reduce(comm, released, std::plus<double>());
+    EXPECT_GT(mass, 0.);
+    EXPECT_EQ(boost::mpi::all_reduce(comm, exported, std::plus<double>()) > 0., outlet);
+    EXPECT_NEAR(boost::mpi::all_reduce(comm, balance, std::plus<double>()), 0., 1e-11 * mass);
+    if (cfg.get("log_timing", false))
+    {
+        const double maximum = boost::mpi::all_reduce(comm, max_deposit_difference, boost::mpi::maximum<double>());
+        if (comm.rank() == 0)
+            SPDLOG_INFO("[snowslide_pde benchmark] max_deposit_difference_mm={:.9g}", maximum);
+    }
+}
+
+TEST(SnowSlideEvent, TransportTolerancePreservesTheFanDepositAndOutletBudget)
+{
+    auto spec = fan_spec();
+    spec.get_child("parameters.snowslide_outlet").back().second.put_value(1.);
+    config_file cfg;
+    cfg.put("event_step", 8.);
+    cfg.put("event_transport_abs_tol", 0.);
+    EXPECT_THROW({ snowslide_pde invalid(cfg); }, module_error);
+    cfg.erase("event_transport_abs_tol");
+    compare_transport_tolerances(
+        spec, cfg, [](mesh_elem f) { return f->cell_global_id == 0 || f->cell_global_id == 2 ? 500. : 0.; }, true, .01);
+}
+
+// Opt-in timing case. A connected 672-face valley with a finite hillslope release and a
+// transition from 40 m to 22 m columns exercises the many short steps seen in large bursts.
+TEST(SnowSlideEvent, DISABLED_ConnectedValleyBurst)
+{
+    constexpr int nx = 28, ny = 12;
+    std::vector<int> xs{0};
+    for (int ix = 0; ix < nx; ++ix)
+        xs.push_back(xs.back() + (ix < 18 ? 40 : 22));
+    auto spec = graded_fan(xs, ny, 40);
+    for (auto& vertex : spec.get_child("mesh.vertex"))
+    {
+        auto coordinate = vertex.second.begin();
+        const double x = (coordinate++)->second.get_value<double>();
+        const double y = (coordinate++)->second.get_value<double>() - 220.;
+        coordinate->second.put_value(1700. - .78 * std::min(x, 440.) - .14 * std::max(x - 440., 0.) + .001 * (y * y));
+    }
+    config_file cfg;
+    cfg.put("event_step", 8.);
+    cfg.put("release_profile", "chm_vionnet_2021");
+    cfg.put("log_timing", true);
+    compare_transport_tolerances(
+        spec, cfg,
+        [](mesh_elem f)
+        {
+            const int ix = f->cell_global_id / (2 * ny), iy = (f->cell_global_id / 2) % ny;
+            const double capacity = 300. * snowslide::chm_depth(f->slope(), 0., 3178.4, -1.998);
+            if (ix >= 2 && ix < 13 && iy >= 2 && iy < 10)
+                return capacity + (1250. + 180. * std::sin(ix + .2 * iy));
+            return .75 * capacity;
+        },
+        false, .1);
 }
 
 TEST(SnowSlideEvent, DepositDensityUsesTheReceivingColumnAndSurvivesTheHandoff)
