@@ -2,6 +2,7 @@
 #include "snowslide_pde.hpp"
 
 #include <chrono>
+#include <fmt/format.h>
 #include <string_view>
 
 REGISTER_MODULE_CPP(snowslide_pde);
@@ -76,6 +77,7 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
     adaptive = cfg.get("adaptive", true);
     abs_tol = cfg.get("event_abs_tol", 0.1);
     rel_tol = cfg.get("event_rel_tol", 0.01);
+    tail_abs_tol = cfg.get("event_tail_abs_tol", abs_tol);
     if (cfg.get("log_timing", false))
         timing.emplace();
     for (double v : {mobility, mobile_density, deposit_density, multiplier, max_step, min_step, abs_tol, rel_tol})
@@ -83,6 +85,8 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
             CHM_THROW_EXCEPTION(module_error, "snowslide_pde requires finite positive transport and step parameters");
     if (!std::isfinite(exponent) || min_step > max_step)
         CHM_THROW_EXCEPTION(module_error, "Invalid snowslide_pde exponent or event step bounds");
+    if (!std::isfinite(tail_abs_tol) || tail_abs_tol < 0)
+        CHM_THROW_EXCEPTION(module_error, "snowslide_pde event_tail_abs_tol must be finite and nonnegative");
 
     conflicts("snow_slide");
     for (auto key : {"swe", "snowdepthavg", "snowdepthavg_vert"})
@@ -106,6 +110,7 @@ void snowslide_pde::init(mesh& domain)
     cells.resize(count);
     residual_rows.resize(count);
     bool invalid = false;
+    min_land_area = std::numeric_limits<double>::infinity();
     for (size_t i = 0; i < count; ++i)
     {
         auto f = domain->face(i);
@@ -114,6 +119,8 @@ void snowslide_pde::init(mesh& domain)
         c.slope = f->slope();
         c.cosine = std::max(0.001, std::cos(c.slope));
         c.water = is_water(f);
+        if (!c.water)
+            min_land_area = std::min(min_land_area, c.area);
         c.vegetation = 0.0;
         if (!c.water && profile == snowslide::Profile::bernhardt_schulz)
         {
@@ -164,6 +171,11 @@ void snowslide_pde::init(mesh& domain)
     }
     if (global_max(domain, invalid) > 0)
         CHM_THROW_EXCEPTION(module_error, "Invalid snowslide_pde mesh geometry or holding depth");
+#ifdef USE_MPI
+    min_land_area = boost::mpi::all_reduce(domain->_comm_world, min_land_area, boost::mpi::minimum<double>());
+#endif
+    if (!std::isfinite(min_land_area)) // All faces are water.
+        min_land_area = 0;
     problem = std::make_unique<math::LinearAlgebra::NearestNeighborProblem>(domain, 1);
 }
 
@@ -399,13 +411,41 @@ void snowslide_pde::run(mesh& domain)
     if (global_max(domain, invalid) > 0)
         CHM_THROW_EXCEPTION(module_error, "snowslide_pde received inconsistent SWE or snow depth");
     released = global_sum(domain, released);
+    // Even if every remaining kilogram reached the smallest land face, its additional
+    // deposit could be at most remaining / min_land_area mm SWE for this event.
+    const double target_mass = std::max(released * 1e-8, tail_abs_tol * min_land_area);
     double remaining = released, step = max_step;
-    size_t attempts = 0;
-    size_t rejected_steps = 0;
-    while (remaining > released * 1e-8)
+    double event_time = 0;
+    size_t accepted_steps = 0, rejected_steps = 0, steps_at_cap = 0, step_99_99 = 0;
+    const auto event_status = [&]
     {
-        if (++attempts > 100000)
-            CHM_THROW_EXCEPTION(module_error, "snowslide_pde event did not settle");
+        return fmt::format("event_time={:.6g} next_step={:.6g} cap_fraction={:.4f} step_99_99={} "
+                           "released_kg={:.9g} remaining_kg={:.9g} target_kg={:.9g}",
+                           event_time, step, accepted_steps ? static_cast<double>(steps_at_cap) / accepted_steps : 0.,
+                           step_99_99, released, remaining, target_mass);
+    };
+    while (released > 0 && (accepted_steps == 0 || remaining > target_mass))
+    {
+        const auto attempts = accepted_steps + rejected_steps;
+        if (attempts == 100000)
+        {
+            double peak = 0;
+            for (const auto& s : state)
+                peak = std::max(peak, s.mobile);
+            peak = global_max(domain, peak);
+            CHM_THROW_EXCEPTION(module_error,
+                                fmt::format("snowslide_pde event did not settle: accepted={} rejected={} {} "
+                                            "peak_mobile_mm={:.9g}",
+                                            accepted_steps, rejected_steps, event_status(), peak));
+        }
+        if (timing && (attempts == 1000 || attempts == 10000))
+        {
+#ifdef USE_MPI
+            if (domain->_comm_world.rank() == 0)
+#endif
+                SPDLOG_INFO("[snowslide_pde] in progress accepted={} rejected={} {}", accepted_steps, rejected_steps,
+                            event_status());
+        }
         Field next = state;
         bool ok = advance(domain, next, step);
         double error = 0;
@@ -433,7 +473,9 @@ void snowslide_pde::run(mesh& domain)
             ++rejected_steps;
             if (step <= min_step)
                 CHM_THROW_EXCEPTION(module_error,
-                                    "snowslide_pde accuracy or Newton convergence failed at min_event_step");
+                                    fmt::format("snowslide_pde {} at min_event_step: accepted={} rejected={} {}",
+                                                ok ? "accuracy check failed" : "implicit advance failed",
+                                                accepted_steps, rejected_steps, event_status()));
             step = std::max(min_step, 0.5 * step);
             continue;
         }
@@ -442,6 +484,11 @@ void snowslide_pde::run(mesh& domain)
         for (size_t i = 0; i < state.size(); ++i)
             remaining += cells[i].area * state[i].mobile;
         remaining = global_sum(domain, remaining);
+        ++accepted_steps;
+        event_time += step;
+        steps_at_cap += step == max_step;
+        if (step_99_99 == 0 && remaining <= released * 1e-4)
+            step_99_99 = accepted_steps;
         if (adaptive)
             step = std::clamp(step * std::clamp(0.9 / std::sqrt(std::max(1e-12, error)), 0.5, 2.0), min_step, max_step);
     }
@@ -482,9 +529,9 @@ void snowslide_pde::run(mesh& domain)
             return;
 #endif
         SPDLOG_INFO("[snowslide_pde] accepted={} rejected={} residuals={} linear_solves={} "
-                    "max_seconds total={:.6f} halo={:.6f} ilut={:.6f}",
-                    attempts - rejected_steps, rejected_steps, timing->residuals, timing->linear_solves, maxima[0],
-                    maxima[1], maxima[2]);
+                    "max_seconds total={:.6f} halo={:.6f} ilut={:.6f} {}",
+                    accepted_steps, rejected_steps, timing->residuals, timing->linear_solves, maxima[0], maxima[1],
+                    maxima[2], event_status());
     }
 }
 
