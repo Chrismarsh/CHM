@@ -48,6 +48,10 @@ class snowslide_pde : public module_base
         size_t neighbour = exterior;
         double grad_x{}, grad_y{}; // least-squares weights for the neighbour's head difference
         double offset_x{}, offset_y{}, distance{}, normal_distance{}, transmissibility{};
+        double nx{}, ny{}, peer_weight{};     // outward unit normal and neighbour's gradient interpolation weight
+        double bed_skew{};                    // terrain correction along the edge, in metres
+        double mid_x{}, mid_y{};              // centre-to-edge-midpoint vector (m)
+        double own_scale{1.}, peer_scale{1.}; // bounded donor reconstructions for this substep
     };
     struct Cell
     {
@@ -67,7 +71,7 @@ class snowslide_pde : public module_base
     {
         double swe{}, export_rate{}, diagonal{};
         std::array<double, 3> off_diagonal{};
-        double outward_head_drop{}; // largest positive reconstructed drop to a land face or open outlet, m
+        double downhill_grade{}; // accessible downhill head gradient, m/m
     };
     struct EventTiming
     {
@@ -76,7 +80,9 @@ class snowslide_pde : public module_base
     };
     using Field = std::vector<State>;
     // Each evaluation replaces the flux diagnostics and Jacobian coefficients for the trial state.
-    double residual(mesh& domain, const Field& initial, const std::vector<double>& trial, double step);
+    double residual(mesh& domain, const Field& initial, const std::vector<double>& trial, double step,
+                    bool start_substep = false);
+    void reconstruct_mobile(mesh& domain);
     void assemble_jacobian();
     void exchange_halo(mesh& domain, std::initializer_list<uint64_t> fields);
     // Advance transport and then settling over one event interval. Only a converged solve updates state.
@@ -88,7 +94,7 @@ class snowslide_pde : public module_base
     std::optional<EventTiming> timing;
     std::unique_ptr<math::LinearAlgebra::NearestNeighborProblem> problem;
     snowslide::Profile profile;
-    double mobility, mobile_density, deposit_density, dry_density, wet_density, multiplier, exponent;
+    double mobility, shelter_length, mobile_density, deposit_density, dry_density, wet_density, multiplier, exponent;
     double max_step, tail_max_step, min_step, abs_tol, rel_tol;
     double tail_abs_tol, min_land_area{};
     bool adaptive, reserve_drift_erosion, wet_dry;

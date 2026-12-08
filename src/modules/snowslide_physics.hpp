@@ -95,23 +95,36 @@ struct Flux
 };
 
 // Across this edge the SWE flux is positive out of i. Transmissibility times head drop is swept
-// plan area per unit event time. Its sign selects the face supplying the mobile SWE.
-inline Flux edge_flux(double mi, double mj, double head_drop, double transmissibility, double mobile_density)
+// plan area per unit event time. Its sign selects the donor. The bounded ratio of edge
+// SWE to donor mean is held fixed within this substep, including through a flux reversal.
+inline Flux edge_flux(double mi, double mj, double head_drop, double transmissibility, double mobile_density,
+                      double own_scale, double peer_scale)
 {
     const double velocity = transmissibility * head_drop;
-    const double upwind = velocity >= 0.0 ? mi : mj;
+    const double upwind = velocity >= 0.0 ? own_scale * mi : peer_scale * mj;
     // Both heads depend on mobile SWE through m/rho. Their derivatives enter with opposite signs.
     // Linearize with the current upwind choice and freeze the limited nonorthogonal correction.
     const double pressure = transmissibility * upwind / mobile_density;
-    return {velocity * upwind, std::max(0.0, velocity) + pressure, std::min(0.0, velocity) - pressure};
+    return {velocity * upwind, std::max(0.0, velocity) * own_scale + pressure,
+            std::min(0.0, velocity) * peer_scale - pressure};
 }
 
-// Only the mobile layer above the lowest effective spill elevation is exposed
-// to a downslope route. Settling from that part is limited by the holding capacity.
-inline double deposit(double mobile, double settling_fraction, double room, double outward_head_drop,
-                      double mobile_density)
+// The strongest accessible outward normal slope matches the strongest projected normal
+// on an open plane. Use their ratio to reduce the full slope if an exit is blocked.
+// A direct downhill edge can still drain a summit where the fitted gradient vanishes.
+inline double accessible_grade(double gradient, double projected, double outward)
 {
-    const double exposed = std::clamp(mobile_density * outward_head_drop, 0., mobile);
+    if (projected <= 0.)
+        return outward;
+    return std::max(outward, gradient * std::min(1., outward / projected));
+}
+
+// Extrapolate the accessible grade over a physical horizontal reach. On a full track,
+// only the thickness in excess of this relief can settle. Returns kg/m² of deposited SWE.
+inline double deposit(double mobile, double settling_fraction, double room, double downhill_grade,
+                      double shelter_length, double mobile_density)
+{
+    const double exposed = std::clamp(mobile_density * shelter_length * downhill_grade, 0., mobile);
     const double sheltered_settling = settling_fraction * (mobile - exposed);
     const double capacity_settling = std::min(settling_fraction * mobile, std::max(0., room));
     // Sheltered snow can settle even on a full track. It also counts toward any room still

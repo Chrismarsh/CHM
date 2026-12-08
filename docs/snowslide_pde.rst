@@ -78,12 +78,30 @@ be dimensionless event time. The mobile layer satisfies
    \partial_s m + \nabla\cdot(-\ell m\nabla\eta)=-d,\qquad
    \eta = z + H_{\rm stationary,vertical} + m/\rho_{\rm mobile}.
 
-CHM supplies the original stationary depths. In each event substep a backward
-Euler finite-volume solve transports the mobile inventory with an upwind flux.
-The unknown is the end-of-substep mobile mass on every face. Each trial updates
-the snow surface and the limited, nonorthogonal edge slopes using geometry and
-gradient weights computed at initialization. The stationary surface stays fixed
-during this solve. The solver first tries diagonal updates and checks the full
+Writing :math:`B=z+H_{\rm stationary,vertical}`, the flux consists of a
+downslope term :math:`-\ell m\nabla B` and a spreading term
+:math:`-(\ell m/\rho_{\rm mobile})\nabla m`. The effective diffusivity is
+:math:`\ell m/\rho_{\rm mobile}` in m² per unit event time. On a uniform
+grade :math:`g` with negligible mobile-thickness gradients and unrestricted
+settling, :math:`\ell g` is the horizontal e-folding travel distance.
+``mobility_length_m`` sets :math:`\ell` in metres everywhere on the mesh.
+
+Each interior edge carries one conservative flux. The normal head drop
+divided by the normal distance between centroids gives its grade. Multiplying
+by edge length integrates the flux across the edge. On a skew pair of triangles
+the correction uses the terrain slope along the shared edge and interpolates
+the fitted snow-thickness gradients by perpendicular distance.
+
+At the beginning of each backward-Euler substep, a limited linear reconstruction
+estimates the donor's mobile SWE at the edge midpoint using neighbouring land
+faces (Barth and Jespersen, 1989). Its values stay within the local range of
+cell means. The limiter also keeps a positive donor connected to a dry
+neighbour. One paired halo exchange shares the limited gradients. During
+the implicit solve the edge-to-mean ratio stays fixed and multiplies the
+current donor mean. A face starting dry uses its current mean as it fills.
+Every trial updates the mobile SWE, total head, flux direction and corrected
+edge slopes. The stationary surface stays fixed within the substep.
+The solver first tries diagonal updates and checks the full
 nonlinear residual across all MPI ranks. If these updates converge slowly, the
 solver switches to damped Newton using PBSM's one-layer nearest-neighbour graph,
 Belos GMRES and Ifpack2 ILUT. Both paths use a residual tolerance of
@@ -92,10 +110,19 @@ Each residual evaluation exchanges mobile SWE and surface elevation together,
 then exchanges both reconstructed gradient components together.
 
 After transport a fraction :math:`q=1-\exp(-\Delta s)` of the mobile layer
-can settle. The reconstructed edge slopes give the largest outward head drop
-:math:`D\geq 0` (m) to a land neighbour or open outlet. Up to
-:math:`\rho_{\rm mobile}D` of the mobile SWE lies above that spill elevation.
-The sheltered part :math:`m_b=\max(0,m-\rho_{\rm mobile}D)` can settle
+can settle. Let :math:`G` be the accessible downhill head grade (m/m).
+On an open plane it is the magnitude of the fitted head gradient. Where
+an exit is blocked, the ratio of the strongest accessible outward grade
+to the strongest outward projection of the fitted slope reduces that
+gradient magnitude. A direct downhill edge supplies a lower bound at a
+local summit. A face with no downhill land neighbour or open outlet has
+:math:`G=0`.
+
+The model estimates downhill relief as :math:`D=L_sG` over the configured
+horizontal distance ``shelter_length_m`` (:math:`L_s`, metres). This is a
+local slope extrapolation. Up to :math:`\rho_{\rm mobile}D` of the mobile
+SWE remains exposed to downslope transport. The sheltered part
+:math:`m_b=\max(0,m-\rho_{\rm mobile}D)` can settle
 even on a track that has reached its holding capacity. With remaining
 calibrated storage :math:`C\geq0`, the deposited SWE for the interval is
 
@@ -103,18 +130,21 @@ calibrated storage :math:`C\geq0`, the deposited SWE for the interval is
 
    \max\!\left(qm_b,\,\min(qm,C)\right).
 
-A drop exceeding the mobile thickness exposes the whole layer, so the track
+A relief exceeding the mobile thickness exposes the whole layer, so the track
 retains up to its remaining storage. At zero drop the whole settling fraction
 can deposit. Settling varies continuously between these limits as adjacent
 snow surfaces approach the same elevation. Low-angle faces under the paper
 profile have unrestricted storage. Deposits update the stationary surface at
 the receiving density for the next substep.
 
-The new routing parameter ``mobility_length_m`` has an experimental default
-of 150 m. On a uniform grade :math:`g` with negligible snow-thickness gradients
-and unrestricted settling, :math:`\ell g` is the e-folding travel distance.
-The SnowSlide papers constrain release. Field runout or deposit footprints are
-needed to estimate this routing parameter. ``mobile_density`` (300 kg/m³)
+``mobility_length_m`` has an experimental default of 150 m.
+``shelter_length_m`` defaults to the configured ``mobility_length_m``.
+Set both explicitly to vary the transport and shelter lengths independently.
+For example, with a 1% accessible grade and a 50 m shelter length, the
+estimated relief is 0.5 m on both a 10 m and a 40 m mesh. The SnowSlide
+papers constrain release. Field runout and deposit footprints are needed
+to estimate the two routing lengths. Terrain and fans narrower than a face
+remain unresolved on that mesh. ``mobile_density`` (300 kg/m³)
 converts SWE to vertical mobile thickness. The default avalanche deposit density
 is **400 kg/m³**. SnowSlide uses the receiving face's deposit density for its
 remaining holding capacity, the settled snow surface, and the column update.
@@ -183,8 +213,8 @@ the selected SWE tolerance.
 
 Set ``config.snowslide_pde.log_timing`` to ``true`` to write one timing line
 on rank zero per completed CHM timestep. It reports accepted and rejected event steps,
-residual evaluations, diagonal sweeps and linear solves. The total module time, time in the two
-halo exchanges across all residual evaluations, and time computing the ILUT
+residual evaluations, diagonal sweeps and linear solves. The total module time, time in
+event halo exchanges, and time computing the ILUT
 factors are each reported in seconds on the slowest rank for that measurement.
 The log includes elapsed dimensionless event time, the next trial interval,
 the current ceiling (``step_limit``), the largest accepted interval
@@ -224,6 +254,9 @@ halo exchange during the solve.
 
 References
 ----------
+
+Barth and Jespersen (1989), *The design and application of upwind schemes
+on unstructured meshes*, https://doi.org/10.2514/6.1989-366.
 
 Bernhardt and Schulz (2010), *SnowSlide: A simple routine for calculating
 gravitational snow transport*, https://doi.org/10.1029/2010GL043086.
