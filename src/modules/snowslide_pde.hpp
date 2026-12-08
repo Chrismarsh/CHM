@@ -89,7 +89,8 @@ class snowslide_pde : public module_base
         // Count tail implicit advances entering GMRES once, classified by the local sweep exit.
         size_t tail_gmres_stalled{}, tail_gmres_slow{}, tail_gmres_limit{};
         int gmres_max_iterations{};
-        double residual_seconds{}, halo_seconds{}, linear_seconds{}, ilut_seconds{}, gmres_seconds{};
+        double residual_seconds{}, defect_reduce_seconds{}, halo_seconds{}, linear_seconds{}, ilut_seconds{},
+            gmres_seconds{};
     };
     using Field = std::vector<State>;
     // new_substep reconstructs the donor profiles. shared_start is the first half step taken from

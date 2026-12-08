@@ -521,9 +521,20 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
         worst = std::max(worst, snowslide::transport_defect(trial[i], row.swe, undershoot_weight,
                                                             tail_weights.empty() ? 1. : tail_weights[i]));
     }
+#ifdef USE_MPI
+    // This collective can spend time waiting for other ranks to finish their rows.
+    // Time the existing call separately so that wait is visible in the residual budget.
+    const auto reduce_start = timing ? Clock::now() : Clock::time_point{};
     worst = global_max(domain, worst);
+#endif
     if (timing)
-        timing->residual_seconds += std::chrono::duration<double>(Clock::now() - start).count();
+    {
+        const auto end = Clock::now();
+        timing->residual_seconds += std::chrono::duration<double>(end - start).count();
+#ifdef USE_MPI
+        timing->defect_reduce_seconds += std::chrono::duration<double>(end - reduce_start).count();
+#endif
+    }
     return worst;
 }
 
@@ -982,13 +993,14 @@ void snowslide_pde::run(mesh& domain)
             "linear_solves_99_99={} peak_mobile_mm={:.9g} {} gmres_iterations={} gmres_max_iterations={} "
             "gmres_iterations_99_99={} r0_gmres_99_99_s={:.6f} r0_total_s={:.6f} r0_residual_s={:.6f} "
             "r0_halo_s={:.6f} r0_matrix_s={:.6f} r0_ilut_s={:.6f} r0_gmres_s={:.6f} r0_other_s={:.6f} "
-            "tail_batched_sweeps={} tail_gmres_stalled={} tail_gmres_slow={} tail_gmres_limit={}",
+            "tail_batched_sweeps={} tail_gmres_stalled={} tail_gmres_slow={} tail_gmres_limit={} "
+            "r0_defect_reduce_s={:.6f}",
             accepted_steps, rejected_steps, timing->residuals, timing->linear_solves, timing->diagonal_sweeps,
             timing->local_sweeps, maxima[0], maxima[1], maxima[2], maxima[3], residuals_99_99, linear_solves_99_99,
             maxima[4], event_status(), timing->gmres_iterations, timing->gmres_max_iterations, gmres_iterations_99_99,
             gmres_seconds_99_99, local[0], residual_work, timing->halo_seconds, matrix_work, timing->ilut_seconds,
             timing->gmres_seconds, other_work, batch_tail_sweeps, timing->tail_gmres_stalled, timing->tail_gmres_slow,
-            timing->tail_gmres_limit);
+            timing->tail_gmres_limit, timing->defect_reduce_seconds);
     }
 }
 

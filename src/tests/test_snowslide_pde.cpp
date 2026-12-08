@@ -799,7 +799,9 @@ TEST(SnowSlideHalo, ExchangesPairedFieldsInOrderAndPreservesScalarTransfers)
     auto fan = std::make_shared<FanMesh>();
     if (fan->_comm_world.size() < 2 || fan->_comm_world.size() > 4)
         GTEST_SKIP() << "The fixture needs two to four MPI ranks";
-    auto spec = fan_spec();
+    // Multiple faces share each partition boundary. Each message must respect
+    // the face order agreed during setup as well as the current list of fields.
+    auto spec = graded_fan({0, 10, 20, 30, 40}, 3, 10);
     fan->from_json(spec);
     fan->init_timeseries({"first", "second"});
     fan->distribute();
@@ -812,7 +814,7 @@ TEST(SnowSlideHalo, ExchangesPairedFieldsInOrderAndPreservesScalarTransfers)
         (*f)[second] = -20. - f->cell_global_id;
     }
     fan->ghost_neighbors_communicate_variables({second, first});
-    const auto check_ghosts = [&](double first_base)
+    const auto check_ghosts = [&](double first_base, double second_base)
     {
         size_t checked = 0;
         for (size_t i = 0; i < fan->size_local_faces(); ++i)
@@ -820,20 +822,37 @@ TEST(SnowSlideHalo, ExchangesPairedFieldsInOrderAndPreservesScalarTransfers)
                 if (auto n = fan->face(i)->neighbor(j); n != nullptr && n->is_ghost)
                 {
                     EXPECT_DOUBLE_EQ((*n)[first], first_base + n->cell_global_id);
-                    EXPECT_DOUBLE_EQ((*n)[second], -20. - n->cell_global_id);
+                    EXPECT_DOUBLE_EQ((*n)[second], second_base - n->cell_global_id);
                     ++checked;
                 }
-        EXPECT_GT(checked, 0U);
+        EXPECT_GT(checked, 1U);
     };
-    check_ghosts(10.);
+    check_ghosts(10., -20.);
     for (size_t i = 0; i < fan->size_local_faces(); ++i)
     {
         auto f = fan->face(i);
         (*f)[first] += 30.;
-        (*f)[second] = 100.;
+        (*f)[second] = 100. - f->cell_global_id;
     }
     fan->ghost_neighbors_communicate_variable("first");
-    check_ghosts(40.);
+    check_ghosts(40., -20.);
+    fan->ghost_neighbors_communicate_variables({first, second});
+    check_ghosts(40., 100.);
+
+    // The reverse transfer uses the same peer tags. All ghost copies of a
+    // shared face carry the same value, regardless of which peer returns it.
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+        (*fan->face(i))[first] = 0.;
+    fan->ghost_to_neighbors_communicate_variable(first);
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        bool shared = false;
+        for (int j = 0; j < 3; ++j)
+            if (auto n = f->neighbor(j); n != nullptr && n->is_ghost)
+                shared = true;
+        EXPECT_DOUBLE_EQ((*f)[first], shared ? 40. + f->cell_global_id : 0.);
+    }
 }
 
 TEST_P(SnowSlideFan, TwoSourcesFeedTwoFanFacesAndCloseTheWaterBudget)

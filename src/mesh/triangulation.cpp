@@ -1829,37 +1829,13 @@ void triangulation::determine_process_ghost_faces_nearest_neighbors()
 
 }
 
-// Generate unique tags for isend/irecv
-// - unique id for proc m communicating with proc p
-// - tags will be unique for up to 9999 MPI processes
-// - message between m and p must be completed before a new one started
-// - this is ensured with mpi::wait_all, as in ghost_neighbors_communicate_variable
-
-int deterministic_random(int rank, int partner_rank)
+// Both ranks derive the same tag for their halo exchanges. Receives specify the
+// source, so other rank pairs may use that tag as well.
+static int ghost_exchange_tag(int rank, int partner_rank)
 {
-    // Create a seed based on the rank and partner_rank
-    unsigned int seed = rank * partner_rank;
-
-    // Initialize a random number generator with the seed
-    std::mt19937 generator(seed);
-
-    // Define a distribution range from 0 to MPI max tag
+    std::mt19937 generator(static_cast<unsigned>(rank) * static_cast<unsigned>(partner_rank));
     std::uniform_int_distribution<int> distribution(0, boost::mpi::environment::max_tag() - 1);
-
-    // Generate and return the random number
     return distribution(generator);
-}
-
-int generate_unique_send_tag(int my_rank, int partner_rank)
-{
-//  return 10000*my_rank + partner_rank;
-    return deterministic_random(my_rank, partner_rank);
-}
-
-int generate_unique_recv_tag(int my_rank, int partner_rank)
-{
-//  return my_rank + 10000*partner_rank;
-    return deterministic_random(my_rank, partner_rank);
 }
 
 void triangulation::determine_ghost_owners()
@@ -1933,6 +1909,7 @@ void triangulation::setup_nearest_neighbor_communication()
    */
 
   std::vector<boost::mpi::request> reqs;
+  _ghost_exchange_tags.clear();
 
   // Send the list of needed global indices to the required processes
   for( auto it : _comm_partner_ownership ) {
@@ -1970,7 +1947,10 @@ void triangulation::setup_nearest_neighbor_communication()
     //   }
 
     // Send indices
-    int send_tag = generate_unique_send_tag(_comm_world.rank(), partner_id);
+    // The tag depends only on the rank pair. Keep it with the communication plan
+    // so repeated halo exchanges do not initialize a random generator for every message.
+    const int send_tag = ghost_exchange_tag(_comm_world.rank(), partner_id);
+    _ghost_exchange_tags.emplace(partner_id, send_tag);
     reqs.push_back(_comm_world.isend(partner_id, send_tag, ghost_indices_to_recv[partner_id]));
 
   }
@@ -1982,8 +1962,7 @@ void triangulation::setup_nearest_neighbor_communication()
     // LOG_DEBUG << "MPI Process " << _comm_world.rank() << " partner_id: " << partner_id;
 
     // Recv indices
-    // Note: opposite constants from send tags
-    int recv_tag = generate_unique_recv_tag(_comm_world.rank(), partner_id);
+    const int recv_tag = _ghost_exchange_tags.at(partner_id);
 
     // Receive directly into the global_indices_to_send map
     reqs.push_back(_comm_world.irecv(partner_id, recv_tag, global_indices_to_send[partner_id] ));
@@ -2068,13 +2047,12 @@ void triangulation::ghost_neighbors_communicate_variables(std::initializer_list<
     std::map<int, std::vector<double>> send_buffers, recv_buffers;
     std::vector<boost::mpi::request> requests;
     requests.reserve(ghost_faces_to_recv.size() + local_faces_to_send.size());
-    const int rank = _comm_world.rank();
 
     for (const auto& [partner, faces] : ghost_faces_to_recv)
     {
         auto& values = recv_buffers[partner];
         values.resize(faces.size() * variables.size());
-        requests.push_back(_comm_world.irecv(partner, generate_unique_recv_tag(rank, partner), values));
+        requests.push_back(_comm_world.irecv(partner, _ghost_exchange_tags.at(partner), values));
     }
     for (const auto& [partner, faces] : local_faces_to_send)
     {
@@ -2086,10 +2064,10 @@ void triangulation::ghost_neighbors_communicate_variables(std::initializer_list<
                 const double value = (*face)[key];
                 values.push_back(value);
                 if (std::isnan(value))
-                    SPDLOG_DEBUG("NaN sending field {} from rank {} to {} on face {} (local {}, owner {})", key, rank,
-                                 partner, face->cell_global_id, face->cell_local_id, face->owner);
+                    SPDLOG_DEBUG("NaN sending field {} from rank {} to {} on face {} (local {}, owner {})", key,
+                                 _comm_world.rank(), partner, face->cell_global_id, face->cell_local_id, face->owner);
             }
-        requests.push_back(_comm_world.isend(partner, generate_unique_send_tag(rank, partner), values));
+        requests.push_back(_comm_world.isend(partner, _ghost_exchange_tags.at(partner), values));
     }
     boost::mpi::wait_all(requests.begin(), requests.end());
 
@@ -2100,8 +2078,8 @@ void triangulation::ghost_neighbors_communicate_variables(std::initializer_list<
             for (const auto key : variables)
             {
                 if (std::isnan(*value))
-                    SPDLOG_DEBUG("NaN receiving field {} on rank {} from {} on face {} (local {}, owner {})", key, rank,
-                                 partner, face->cell_global_id, face->cell_local_id, face->owner);
+                    SPDLOG_DEBUG("NaN receiving field {} on rank {} from {} on face {} (local {}, owner {})", key,
+                                 _comm_world.rank(), partner, face->cell_global_id, face->cell_local_id, face->owner);
                 (*face)[key] = *value++;
             }
     }
@@ -2154,7 +2132,7 @@ void triangulation::ghost_to_neighbors_communicate_variable(const uint64_t& var)
 
 
         // Send variables
-        int send_tag = generate_unique_send_tag(_comm_world.rank(), partner_id);
+        const int send_tag = _ghost_exchange_tags.at(partner_id);
         _comm_world.isend(partner_id, send_tag, send_buffer);
 
     }
@@ -2171,7 +2149,7 @@ void triangulation::ghost_to_neighbors_communicate_variable(const uint64_t& var)
         auto partner_id = it.first;
 
         // Note only recv gets added to the list of requests to watch for
-        int recv_tag = generate_unique_recv_tag(_comm_world.rank(), partner_id);
+        const int recv_tag = _ghost_exchange_tags.at(partner_id);
         reqs.push_back(_comm_world.irecv(partner_id, recv_tag, recv_buffer[partner_id] ));
     }
 

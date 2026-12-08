@@ -340,6 +340,12 @@ The previously described per-field maxima can come from different ranks.
 * ``r0_other_s`` includes the local sweeps, error controller, other collectives,
   event initialization and final deposition and coupling.
 
+``r0_defect_reduce_s`` is the portion of ``r0_residual_s`` spent finding
+the maximum transport defect across MPI ranks. It includes any time rank
+zero waits for other ranks to finish their local residual calculations.
+Subtract it from ``r0_residual_s`` to obtain rank zero's local residual work.
+The solver measures the existing reduction when ``log_timing`` is enabled.
+
 ``gmres_iterations`` counts Krylov iterations across all global linear solves.
 ``gmres_max_iterations`` is the largest count in a single solve.
 ``gmres_iterations_99_99`` and ``r0_gmres_99_99_s`` record the count and

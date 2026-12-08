@@ -1110,6 +1110,8 @@ protected:
     // The communication partnership for each rank
     // Partner ID, (start_local_idx, length)
     std::map< int, std::pair<int,int> > _comm_partner_ownership;
+    // setup_nearest_neighbor_communication assigns one symmetric MPI tag per peer.
+    std::map<int, int> _ghost_exchange_tags;
 
     // maps a global index to a local ghost
     std::map<int,int> _global_index_to_local_ghost_map; // key=cell_global_id, entry=local index in _ghost_neighbors array
