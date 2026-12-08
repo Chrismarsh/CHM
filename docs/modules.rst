@@ -100,7 +100,9 @@ critical entry. CHM flushes the entry before the rank exits.
 Lateral snow transport
 ^^^^^^^^^^^^^^^^^^^^^^
 
-With PBSM3D, Crocus reads signed ``drift_mass`` (kg m⁻² per step). With SnowSlide it converts ``delta_avalanche_mass`` (m³ water equivalent per face) using each face's area. Erosion removes snow from the surface downward with its enthalpy and liquid fraction. Deposition enters the native Crocus transported-snow routine. Wind deposits use 300 kg m⁻³. An avalanche deposit uses the ratio of its water and snow volumes when this gives a density between 50 and 917 kg m⁻³, with a 500 kg m⁻³ fallback. The transferred mass carries prescribed grain properties (0.3 mm optical diameter, sphericity 0.9). Crocus sets the deposit's thermal state locally. The lateral modules export net mass and volume, so this coupling conserves transferred water and approximates the receiving layer's microstructure and energy.
+Crocus removes wind erosion and avalanche release from the existing surface layers with their enthalpy and liquid fraction. PBSM3D supplies signed ``drift_mass`` in kg m⁻² per step. :doc:`snowslide_pde` supplies gross release and deposition in the same units and the receiving face's avalanche deposit density (400 kg m⁻³ by default). Crocus adds incoming wind and avalanche masses and their individual snow volumes. Wind deposits use 300 kg m⁻³. The native transported-snow routine receives the resulting layer density, a 0.3 mm optical grain diameter and sphericity of 0.9. Crocus sets the thermal state locally. Subthreshold lateral deposits accumulate mass and volume across steps and restarts.
+
+The legacy ``snow_slide`` module supplies signed water and snow volumes per face. Crocus converts these to mass per area and uses their ratio for deposition when it lies between 50 and 917 kg m⁻³. The fallback is 400 kg m⁻³.
 
 In a SnowCast configuration using both PBSM3D and SnowSlide, replace ``FSM`` in the module list with ``Crocus`` and set the following entries. Preserve the other modules and their settings:
 
@@ -123,5 +125,5 @@ In a SnowCast configuration using both PBSM3D and SnowSlide, replace ``FSM`` in 
 These dependency overrides let the transport and canopy modules read the previous snow state. The reservation schedules PBSM3D before SnowSlide and debits wind erosion from SnowSlide's donor stock before avalanche routing. Crocus then applies both signed transfers once. Enable the reservation only when a module provides ``drift_mass``.
 
 For :doc:`snowslide_pde`, use ``snowslide_pde`` in the module list, dependency
-override and reservation setting. Crocus publishes its unlayered snowfall as
+override and reservation setting. Crocus publishes its unlayered snowfall and lateral deposits together as
 ``crocus_pending_snow`` (mm SWE) so the PDE can recognize trace-only faces.

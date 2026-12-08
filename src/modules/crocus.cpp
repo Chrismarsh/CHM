@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "crocus.hpp"
 #include "crocus_log_sink.hpp"
+#include "snow_redistribution.hpp"
 #include "snow_transport.hpp"
 
 #include <array>
@@ -52,9 +53,7 @@ Crocus::Crocus(config_file cfg)
     for (const auto* name :
          {"iswr_subcanopy", "ilwr_subcanopy", "rh_subcanopy", "ta_subcanopy", "p_snow_subcanopy", "p_rain_subcanopy"})
         optional(name);
-    optional("drift_mass");
-    optional("delta_avalanche_mass");
-    optional("delta_avalanche_snowdepth");
+    snow_redistribution::declare_inputs(*this);
     for (const auto* name : {"swe",
                              "crocus_pending_snow",
                              "snowdepthavg",
@@ -95,6 +94,8 @@ void Crocus::init(mesh& domain)
     const size_t count = domain->size_local_faces();
     state_.assign(count * crocus::field_count * layers_, 0.f);
     pending_.assign(count, 0.f);
+    pending_transport_mass_.assign(count, 0.f);
+    pending_transport_depth_.assign(count, 0.f);
     cumulative_subl_.assign(count, 0.);
     crocus::Fluxes bare{};
     bare.albedo = ground_.ground_albedo;
@@ -153,40 +154,36 @@ void Crocus::run(mesh_elem& face)
     m.cos_slope = std::max(.001, std::cos(face->slope()));
     m.solar_zenith = (90. - std::clamp((*face)["solar_el"_s], -90., 90.)) * std::numbers::pi / 180.;
     auto* column = state_.data() + i * crocus::field_count * layers_;
-    const auto transfer = [&](const char* name, auto key)
-    {
-        if (!has_optional(name))
-            return 0.;
-        const double value = (*face)[key];
-        return is_nan(value) ? 0. : value;
-    };
-    const double drift = transfer("drift_mass", "drift_mass"_s);
-    const double avalanche_volume = transfer("delta_avalanche_mass", "delta_avalanche_mass"_s);
-    double avalanche = 0.;
-    if (avalanche_volume != 0.)
-    {
-        const double area = face->get_area();
-        if (!(area > 0.) || !std::isfinite(area))
-            CHM_THROW_EXCEPTION(module_error, "Crocus avalanche transfer requires a positive face area");
-        avalanche = crocus::avalanche_mass_per_area(avalanche_volume, area);
-    }
-    const double erosion = -std::min(0., drift) - std::min(0., avalanche);
-    if (!crocus::erode(layers_, column, pending_[i], erosion))
+    const auto transfer = snow_redistribution::read(*this, face);
+    auto& trace_mass = pending_transport_mass_[i];
+    auto& trace_depth = pending_transport_depth_[i];
+    const float old_pending = pending_[i] + trace_mass;
+    float pending = old_pending;
+    if (!crocus::erode(layers_, column, pending, transfer.erosion()))
         CHM_THROW_EXCEPTION(module_error, "Transport exceeds available Crocus SWE on face " +
                                               std::to_string(face->cell_global_id) +
                                               ". With PBSM3D, enable reserve_drift_erosion on the avalanche module.");
-
-    const double wind_deposit = std::max(0., drift);
-    const double avalanche_deposit = std::max(0., avalanche);
-    m.transported_mass = wind_deposit + avalanche_deposit;
-    if (m.transported_mass > 0)
+    if (pending < old_pending)
     {
-        const double snow_volume = transfer("delta_avalanche_snowdepth", "delta_avalanche_snowdepth"_s);
-        // Both native avalanche deltas are signed net volumes. Use their ratio only
-        // when it describes a physical deposit. Otherwise use the FSM deposition density.
-        const double density = snow_volume > 0 ? 1000. * avalanche_volume / snow_volume : 0.;
-        const double avalanche_density = density >= 50. && density <= 917. ? density : 500.;
-        m.transported_density = m.transported_mass / (wind_deposit / 300. + avalanche_deposit / avalanche_density);
+        const float keep = pending / old_pending;
+        pending_[i] *= keep;
+        trace_mass *= keep;
+        trace_depth *= keep;
+    }
+    // Keep the mass and volume of sub-threshold lateral deposits until Crocus
+    // can form a layer at their supplied density, including across a restart.
+    const double incoming = trace_mass + transfer.incoming();
+    const double depth = trace_depth + transfer.incoming_depth();
+    if (crocus::chm_crocus_transport_ready(incoming, m.dt))
+    {
+        m.transported_mass = incoming;
+        m.transported_density = incoming / depth;
+        trace_mass = trace_depth = 0.f;
+    }
+    else
+    {
+        trace_mass = incoming;
+        trace_depth = depth;
     }
     const crocus::ColumnLogContext context{face->cell_global_id, global_param->timestep_counter, m};
     const crocus::LogScope log(crocus::log_to_chm, &context);
@@ -205,7 +202,8 @@ void Crocus::publish(mesh_elem& face)
     const size_t i = row(face);
     const auto* column = state_.data() + i * crocus::field_count * layers_;
     const auto& flux = fluxes_[i];
-    double swe = pending_[i];
+    const double unlayered = double(pending_[i]) + pending_transport_mass_[i];
+    double swe = unlayered;
     double depth = 0;
     int active = 0;
     while (active < layers_ && column[active] > 0)
@@ -215,7 +213,7 @@ void Crocus::publish(mesh_elem& face)
         ++active;
     }
     (*face)["swe"_s] = swe;
-    (*face)["crocus_pending_snow"_s] = pending_[i];
+    (*face)["crocus_pending_snow"_s] = unlayered;
     (*face)["snowdepthavg"_s] = depth;
     (*face)["snowdepthavg_vert"_s] = depth / std::max(.001, std::cos(face->slope()));
     (*face)["Nsnow"_s] = active;
@@ -252,6 +250,8 @@ void Crocus::checkpoint(mesh& domain, netcdf& checkpoint)
     state.putAtt("fields", "mass density heat diameter sphericity history age");
     state.putVar(state_.data());
     file.addVar("crocus_pending_snow", netCDF::ncFloat, faces).putVar(pending_.data());
+    file.addVar("crocus_pending_transport_mass", netCDF::ncFloat, faces).putVar(pending_transport_mass_.data());
+    file.addVar("crocus_pending_transport_depth", netCDF::ncFloat, faces).putVar(pending_transport_depth_.data());
     file.addVar("crocus_cumulative_subl", netCDF::ncDouble, faces).putVar(cumulative_subl_.data());
     auto diag = file.addVar("crocus_fluxes", netCDF::ncFloat, {faces, fluxes});
     diag.putAtt("fields", "albedo sensible latent lw_out runoff sublimation surface_melt basal_heat");
@@ -272,6 +272,18 @@ void Crocus::load_checkpoint(mesh& domain, netcdf& checkpoint)
         CHM_THROW_EXCEPTION(module_error, "Crocus checkpoint schema or fixed ground temperature differs from this run");
     state.getVar(state_.data());
     checkpoint_variable(file, "crocus_pending_snow", {n}, netCDF::ncFloat).getVar(pending_.data());
+    if (!file.getVar("crocus_pending_transport_mass").isNull())
+    {
+        checkpoint_variable(file, "crocus_pending_transport_mass", {n}, netCDF::ncFloat)
+            .getVar(pending_transport_mass_.data());
+        checkpoint_variable(file, "crocus_pending_transport_depth", {n}, netCDF::ncFloat)
+            .getVar(pending_transport_depth_.data());
+    }
+    else
+    {
+        std::fill(pending_transport_mass_.begin(), pending_transport_mass_.end(), 0.f);
+        std::fill(pending_transport_depth_.begin(), pending_transport_depth_.end(), 0.f);
+    }
     checkpoint_variable(file, "crocus_cumulative_subl", {n}, netCDF::ncDouble).getVar(cumulative_subl_.data());
     checkpoint_variable(file, "crocus_fluxes", {n, flux_count}, netCDF::ncFloat)
         .getVar(static_cast<void*>(fluxes_.data()));

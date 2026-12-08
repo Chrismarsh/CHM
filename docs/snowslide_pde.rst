@@ -25,8 +25,11 @@ reads the previous snow-column state, and Snobal consumes its increment once.
        }
    }
 
-Use the registered name ``FSM`` in place of ``snobal`` for FSM. On restart the
-module restores both the pending increments and the cumulative volume changes.
+Use the registered name of a coupled column module, ``snobal``, ``FSM`` or
+``Crocus``. The Lehning SNOWPACK 3.7 adapter accepts blowing-snow drift only.
+SnowSlide saves pending gross transfers,
+their density, and the cumulative volume changes in checkpoints. Older
+SnowSlide checkpoints deliver their pending transfer through the signed volumes.
 
 With Crocus and PBSM3D, put ``"snowslide_pde": "Crocus"`` in the existing
 ``remove_depency`` section and set ``config.snowslide_pde.reserve_drift_erosion``
@@ -37,7 +40,7 @@ increments once. Wind-deposited snow becomes eligible for release on the next
 CHM timestep. The reservation defaults to ``false`` and requires a provider
 of ``drift_mass`` when enabled.
 
-Crocus includes unlayered snowfall in ``swe`` and publishes that amount as
+Crocus includes unlayered snowfall and lateral deposits in ``swe`` and publishes their sum as
 ``crocus_pending_snow`` (mm SWE). A face with zero snow depth and only pending
 snow can receive avalanche deposits. Its trace snow stays in the column.
 
@@ -98,9 +101,27 @@ of 150 m. On a uniform grade :math:`g` with negligible snow-thickness gradients
 and unrestricted settling, :math:`\ell g` is the e-folding travel distance.
 The SnowSlide papers constrain release. Field runout or deposit footprints are
 needed to estimate this routing parameter. ``mobile_density`` (300 kg/m³)
-converts SWE to vertical mobile thickness. ``deposit_density`` (500 kg/m³)
-converts gross deposited SWE to slope-normal thickness, matching FSM's default
-avalanche deposition density.
+converts SWE to vertical mobile thickness. The default avalanche deposit density
+is **400 kg/m³**. SnowSlide uses the receiving face's deposit density for its
+remaining holding capacity, the settled snow surface, and the column update.
+
+* ``deposit_density_mode = "constant"`` uses ``deposit_density`` (400 kg/m³).
+* ``deposit_density_mode = "wet_dry"`` selects ``dry_deposit_density`` (350 kg/m³)
+  for a snow-covered face with zero retained surface liquid water or
+  ``wet_deposit_density`` (500 kg/m³) for positive water. Bare faces and missing
+  liquid-water data use ``deposit_density``. SnowSlide reads ``Sliq[0]`` once at
+  the start of the event. FSM and Crocus supply the retained water in their
+  top layer. Snobal apportions retained liquid by the surface layer's share of
+  total snow thickness, as in its refreezing calculation. Receiving-pack
+  wetness is an experimental proxy for avalanche-debris wetness.
+
+Each column removes gross avalanche release and wind erosion from the old pack.
+Incoming avalanche and wind SWE add independently. For a single incoming layer
+with masses :math:`m_a, m_w` and deposit densities :math:`\rho_a, \rho_w`, the
+added thickness is :math:`m_a/\rho_a + m_w/\rho_w` and its density is total
+incoming mass divided by that thickness. Wind deposition uses 300 kg/m³
+(Snobal uses its configured ``drift_density``). Atmospheric snowfall and rain
+retain their own inputs.
 
 Event timing and boundaries
 ---------------------------
@@ -161,6 +182,8 @@ Outputs
 
 * ``avalanche_release_swe`` and ``avalanche_deposit_swe`` are gross event
   release and deposition in mm SWE per face.
+* ``avalanche_deposit_density`` is the bulk density in kg/m³ assigned by
+  SnowSlide on that face for this CHM timestep.
 * ``avalanche_export_volume`` is water-equivalent volume exported at exterior
   edges, in m³ per face per CHM step.
 * ``delta_avalanche_mass`` is net deposited minus released water-equivalent

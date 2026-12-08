@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "snowslide_pde.hpp"
+#include "snow_redistribution.hpp"
 
 #include <chrono>
 #include <fmt/format.h>
@@ -69,7 +70,15 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
 
     mobility = cfg.get("mobility_length_m", 150.0);
     mobile_density = cfg.get("mobile_density", 300.0);
-    deposit_density = cfg.get("deposit_density", 500.0);
+    deposit_density = cfg.get("deposit_density", snow_redistribution::default_deposit_density);
+    const auto density_mode = cfg.get<std::string>("deposit_density_mode", "constant");
+    wet_dry = density_mode == "wet_dry";
+    if (!wet_dry && density_mode != "constant")
+        CHM_THROW_EXCEPTION(module_error, "Unknown snowslide_pde deposit_density_mode: " + density_mode);
+    dry_density = cfg.get("dry_deposit_density", 350.);
+    wet_density = cfg.get("wet_deposit_density", 500.);
+    if (wet_dry)
+        optional("Sliq[0]");
     multiplier = cfg.get("avalache_mult", 3178.4);
     exponent = cfg.get("avalache_pow", -1.998);
     max_step = cfg.get("event_step", 0.25);
@@ -80,7 +89,8 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
     tail_abs_tol = cfg.get("event_tail_abs_tol", abs_tol);
     if (cfg.get("log_timing", false))
         timing.emplace();
-    for (double v : {mobility, mobile_density, deposit_density, multiplier, max_step, min_step, abs_tol, rel_tol})
+    for (double v : {mobility, mobile_density, deposit_density, dry_density, wet_density, multiplier, max_step,
+                     min_step, abs_tol, rel_tol})
         if (!std::isfinite(v) || v <= 0)
             CHM_THROW_EXCEPTION(module_error, "snowslide_pde requires finite positive transport and step parameters");
     if (!std::isfinite(exponent) || min_step > max_step)
@@ -97,9 +107,10 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
     optional("crocus_pending_snow");
     for (auto key : coupling)
         provides(key);
-    for (auto key :
-         {"maxDepth", "avalanche_release_swe", "avalanche_deposit_swe", "avalanche_export_volume",
-          "snowslide_pde_mobile", "snowslide_pde_head", "snowslide_pde_gradient_x", "snowslide_pde_gradient_y"})
+    for (auto key : snow_redistribution::gross_fields)
+        provides(key);
+    for (auto key : {"maxDepth", "avalanche_export_volume", "snowslide_pde_mobile", "snowslide_pde_head",
+                     "snowslide_pde_gradient_x", "snowslide_pde_gradient_y"})
         provides(key);
 }
 
@@ -168,6 +179,8 @@ void snowslide_pde::init(mesh& domain)
         }
         for (auto key : coupling)
             (*f)[key] = 0.0;
+        (*f)["avalanche_release_swe"_s] = (*f)["avalanche_deposit_swe"_s] = 0.;
+        (*f)["avalanche_deposit_density"_s] = deposit_density;
     }
     if (global_max(domain, invalid) > 0)
         CHM_THROW_EXCEPTION(module_error, "Invalid snowslide_pde mesh geometry or holding depth");
@@ -198,7 +211,7 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
         // A negative halo value marks a no-flux water face.
         (*f)[mobile_key] = c.water ? -1.0 : trial[i];
         (*f)[head_key] = f->center().z() + c.source.vertical_left +
-                         initial[i].deposited / (deposit_density * c.cosine) + trial[i] / mobile_density;
+                         initial[i].deposited / (c.deposit_density * c.cosine) + trial[i] / mobile_density;
     }
     exchange_halo(domain, {mobile_key, head_key});
 
@@ -376,6 +389,7 @@ void snowslide_pde::run(mesh& domain)
     Field state(cells.size());
     double released = 0;
     bool invalid = false;
+    const bool use_liquid = wet_dry && has_optional("Sliq[0]");
     const bool has_pending_snow = has_optional("crocus_pending_snow");
     for (size_t i = 0; i < cells.size(); ++i)
     {
@@ -397,6 +411,13 @@ void snowslide_pde::run(mesh& domain)
             invalid = true;
             continue;
         }
+        c.deposit_density = deposit_density;
+        if (use_liquid && swe > 0 && normal > 0)
+        {
+            const double liquid = (*f)["Sliq[0]"_s]; // previous column state, kg/m² in the top layer
+            if (std::isfinite(liquid) && liquid >= 0)
+                c.deposit_density = liquid > 0 ? wet_density : dry_density;
+        }
         if (reserve_drift_erosion && swe > 0)
         {
             const double drift = (*f)["drift_mass"_s]; // kg/m² per CHM step, numerically equal to mm SWE
@@ -404,7 +425,7 @@ void snowslide_pde::run(mesh& domain)
                 snowslide::reserve_wind_erosion(drift, swe, normal, vertical);
         }
         c.source = snowslide::release(profile, c.slope, c.vegetation, multiplier, exponent, swe, normal, vertical,
-                                      deposit_density);
+                                      c.deposit_density);
         state[i].mobile = c.source.mass;
         released += c.area * c.source.mass;
     }
@@ -508,8 +529,9 @@ void snowslide_pde::run(mesh& domain)
         auto f = domain->face(i);
         const auto& c = cells[i];
         const double mass = c.area * (state[i].deposited - c.source.mass) / 1000.0;
-        const double depth = c.area * (state[i].deposited / deposit_density - c.source.normal_removed);
+        const double depth = c.area * (state[i].deposited / c.deposit_density - c.source.normal_removed);
         (*f)["maxDepth"_s] = c.source.max_depth;
+        (*f)["avalanche_deposit_density"_s] = c.deposit_density;
         (*f)["avalanche_release_swe"_s] = c.source.mass;
         (*f)["avalanche_deposit_swe"_s] = state[i].deposited;
         (*f)["avalanche_export_volume"_s] = c.area * state[i].exported / 1000.0;
@@ -537,21 +559,39 @@ void snowslide_pde::run(mesh& domain)
 
 void snowslide_pde::checkpoint(mesh& domain, netcdf& file)
 {
-    for (auto key : coupling)
+    const auto save = [&](const char* key)
     {
         const std::string name = std::string("snowslide_pde:") + key;
         file.create_variable1D(name, domain->size_local_faces());
         for (size_t i = 0; i < domain->size_local_faces(); ++i)
             file.put_var1D(name, i, (*domain->face(i))[key]);
-    }
+    };
+    for (auto key : coupling)
+        save(key);
+    for (auto key : snow_redistribution::gross_fields)
+        save(key);
 }
 
 void snowslide_pde::load_checkpoint(mesh& domain, netcdf& file)
 {
-    for (auto key : coupling)
+    const auto restore = [&](const char* key)
     {
         const std::string name = std::string("snowslide_pde:") + key;
         for (size_t i = 0; i < domain->size_local_faces(); ++i)
             (*domain->face(i))[key] = file.get_var1D(name, i);
+    };
+    for (auto key : coupling)
+        restore(key);
+    if (!file.get_ncfile().getVar("snowslide_pde:avalanche_deposit_density").isNull())
+    {
+        for (auto key : snow_redistribution::gross_fields)
+            restore(key);
+    }
+    else
+    {
+        // The next column update can consume the restored net volumes if it precedes the next slide.
+        for (size_t i = 0; i < domain->size_local_faces(); ++i)
+            for (auto key : snow_redistribution::gross_fields)
+                (*domain->face(i))[key] = -9999.;
     }
 }
