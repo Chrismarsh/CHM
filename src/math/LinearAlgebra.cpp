@@ -23,6 +23,8 @@
 
 #include "LinearAlgebra.hpp"
 
+#include <chrono>
+
 namespace math
 {
     namespace LinearAlgebra
@@ -232,10 +234,14 @@ namespace math
             m_rhs->sumIntoGlobalValue(global_idx, 0, val, true);
         }
 
-        SolveConverge NearestNeighborProblem::Solve(bool throw_on_failure)
+        SolveConverge NearestNeighborProblem::Solve(bool throw_on_failure, double* ilut_seconds)
         {
             m_matrix->fillComplete();
+            using Clock = std::chrono::steady_clock;
+            const auto start = ilut_seconds ? Clock::now() : Clock::time_point{};
             m_preconditioner->compute();
+            if (ilut_seconds)
+                *ilut_seconds += std::chrono::duration<double>(Clock::now() - start).count();
 
             // Solve the linear system.
             m_solver->reset(Belos::Problem);

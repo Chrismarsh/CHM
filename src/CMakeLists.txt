@@ -478,7 +478,7 @@ if (BUILD_TESTS)
             add_test(NAME snowslide_pde_mpi_${ranks}
                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${ranks} ${MPIEXEC_PREFLAGS}
                         $<TARGET_FILE:runUnitTests> ${MPIEXEC_POSTFLAGS}
-                        --gtest_filter=SnowSlidePhysics.*:Boundary/SnowSlideFan.*)
+                        --gtest_filter=SnowSlidePhysics.*:Boundary/SnowSlideFan.*:SnowSlideHalo.*)
             set_tests_properties(snowslide_pde_mpi_${ranks} PROPERTIES PROCESSORS ${ranks})
         endif()
     endforeach()
