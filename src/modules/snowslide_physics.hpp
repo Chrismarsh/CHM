@@ -104,6 +104,17 @@ inline Release release(Profile profile, double radians, double vegetation, doubl
             paper ? capacity / normal_density : normal_cap};
 }
 
+// The conservative SWE after transport is trial - residual. A relaxed mass-balance
+// tolerance must still detect a negative value before the final positivity clamp.
+// Both terms have SWE units. The caller scales the undershoot so one global maximum
+// can enforce the balance and positivity tolerances on every rank.
+inline double transport_defect(double trial, double residual, double undershoot_weight)
+{
+    if (!std::isfinite(residual))
+        return std::numeric_limits<double>::infinity();
+    return std::max(std::abs(residual), (residual - trial) * undershoot_weight);
+}
+
 struct Flux
 {
     // value is the edge-integrated mass flow in kg per unit event time. The two partial

@@ -97,15 +97,16 @@ class snowslide_pde : public module_base
         new_substep,
         shared_start
     };
-    // Returns the maximum absolute transport residual (mm SWE) over all ranks and leaves the
+    // Returns the maximum transport defect (mm SWE) over all ranks and leaves the
     // flux diagnostics and approximate Jacobian rows valid at the supplied trial state.
     double residual(mesh& domain, const Field& initial, const std::vector<double>& trial, double step,
-                    ResidualStage stage = ResidualStage::iterate);
+                    double undershoot_weight, ResidualStage stage = ResidualStage::iterate);
     void reconstruct_mobile(mesh& domain);
     void assemble_jacobian();
     void exchange_halo(mesh& domain, std::initializer_list<uint64_t> fields);
     // Advance transport and then settling over one event interval. Only a converged solve updates state.
-    bool advance(mesh& domain, Field& state, double step, ResidualStage start = ResidualStage::new_substep);
+    bool advance(mesh& domain, Field& state, double step, double balance_tol,
+                 ResidualStage start = ResidualStage::new_substep);
     std::vector<Cell> cells;
     std::vector<Surface> surfaces;
     std::vector<double> trial, candidate;
@@ -114,7 +115,7 @@ class snowslide_pde : public module_base
     std::unique_ptr<math::LinearAlgebra::NearestNeighborProblem> problem;
     snowslide::Profile profile;
     double mobility, shelter_length, mobile_density, deposit_density, dry_density, wet_density, multiplier, exponent;
-    double max_step, min_step, abs_tol, rel_tol;
+    double max_step, min_step, abs_tol, rel_tol, active_transport_tol;
     std::optional<double> tail_max_step;
     double tail_abs_tol, tail_rel_tol{1e-8}, min_land_area{};
     bool adaptive, reserve_drift_erosion, wet_dry;

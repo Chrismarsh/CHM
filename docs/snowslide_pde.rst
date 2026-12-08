@@ -105,8 +105,9 @@ The solver tries a diagonal update followed, when needed, by forward and
 backward Gauss–Seidel sweeps over each rank's local Jacobian rows. It checks
 each update against the full nonlinear residual across all ranks. If these
 corrections converge slowly, it switches to damped Newton using PBSM's
-one-layer nearest-neighbour graph, Belos GMRES and Ifpack2 ILUT. Both paths use a residual tolerance of
-:math:`10^{-9}` mm SWE and recover the accepted mass from the edge fluxes.
+one-layer nearest-neighbour graph, Belos GMRES and Ifpack2 ILUT. Both paths
+recover accepted mass from the edge fluxes. Their default absolute balance
+tolerance is :math:`10^{-9}` mm SWE.
 Each residual evaluation exchanges mobile SWE and surface elevation together,
 then exchanges both reconstructed gradient components together. A dry cell
 can reuse its previous zero residual and Jacobian row while all adjacent cells
@@ -186,6 +187,18 @@ draining track to complete at the selected mass and per-face error tolerances.
 Set ``event_tail_max_step`` to impose a fixed tail ceiling. Setting it equal
 to ``event_step`` keeps one cap throughout the event.
 
+For bursts that spend most of their time solving for mobile SWE,
+``event_transport_abs_tol`` controls how accurately the implicit solver balances
+each face within a trial interval (mm SWE). The default is ``1e-9``.
+For example, ``1e-5`` allows the solver to stop earlier during active adaptive
+transport. The corrected SWE obtained from the edge fluxes must still be
+nonnegative to within ``1e-9`` mm, or the requested tolerance if tighter.
+The inner tolerance is capped at the larger of ``1e-9`` mm and ``1e-4`` times
+``event_abs_tol``. Coarse and fine advances use the same tolerance. Fixed-step
+runs, releases already within their stopping budget, and intervals starting
+after 99.99% has settled or exited use ``1e-9`` mm or the requested value
+if tighter. The per-face time-error estimate and event mass budget still apply.
+
 At every adaptive interval, compare one full step against two half steps from
 the same initial state. The full step and first half step share the initial
 limited mobile-SWE reconstruction. For mobile SWE, the step's deposition and the step's
@@ -234,13 +247,17 @@ residual evaluations, diagonal updates, pairs of local Gauss–Seidel sweeps
 (``local_sweeps``) and global linear solves. The total module time, time in
 event halo exchanges, and time computing the ILUT
 factors are each reported in seconds on the slowest rank for that measurement.
-The log includes elapsed dimensionless event time, the next trial interval,
+The log includes the configured ``event_step``, the effective active balance
+tolerance (``active_transport_tol_mm``), elapsed dimensionless event time, the next trial interval,
 the current ceiling (``step_limit``), the largest accepted interval
 (``largest_step``), the fraction of accepted steps taken at their active
 ceiling (``cap_fraction``), and the first accepted step
 at which 99.99% of the release had settled or left the mesh (``step_99_99``
 is zero if that milestone was never reached). ``seconds_99_99`` reports wall
-time to that milestone, or zero when it was never reached. ``peak_mobile_mm``
+time to that milestone. ``residuals_99_99`` and ``linear_solves_99_99`` count
+the evaluations and global solves through that same accepted interval, including
+work on rejected trials. Subtract each from its event total to measure the tail.
+All three read zero if the milestone was never reached. ``peak_mobile_mm``
 reports the largest mobile SWE on any face just before the final in-place
 deposit. Progress lines at 1,000 and
 10,000 trials report the same event state, including released, remaining and
@@ -248,6 +265,13 @@ stopping masses in kg. ``rejected_accuracy`` counts failed full-step versus
 half-step comparisons. ``rejected_implicit`` counts trials in which one of
 the implicit advances failed. Timing is disabled by default. The 100,000-trial
 guard reports that state and peak mobile SWE even with timing disabled.
+
+A reproducible, opt-in burst benchmark releases about 173 million kg SWE
+on a synthetic connected valley. It runs the strict and relaxed (``1e-5`` mm)
+settings from the same snow state, logs both, checks the domain budget, and
+compares deposits face by face. From a test build, run::
+
+   mpiexec -n 3 build/tests/runUnitTests --gtest_also_run_disabled_tests --gtest_filter=SnowSlideEvent.DISABLED_ConnectedValleyBurst
 
 Domain edges and interfaces with water faces are closed. A positive face
 parameter ``snowslide_outlet`` opens its exterior edges to outward transport.
