@@ -96,9 +96,14 @@ inline Flux edge_flux(double mi, double mj, double head_drop, double transmissib
     return {velocity * upwind, std::max(0.0, velocity) + pressure, std::min(0.0, velocity) - pressure};
 }
 
-inline double deposit(double mobile, double step, double room, bool has_outflow)
+// Only the mobile layer above the lowest effective spill elevation is exposed
+// to a downslope route. Settling from that part is limited by the holding capacity.
+inline double deposit(double mobile, double settling_fraction, double room, double outward_head_drop,
+                      double mobile_density)
 {
-    const double settling = -std::expm1(-step) * mobile;
-    return has_outflow ? std::min(settling, std::max(0.0, room)) : settling;
+    const double exposed = std::clamp(mobile_density * outward_head_drop, 0., mobile);
+    const double sheltered_settling = settling_fraction * (mobile - exposed);
+    const double capacity_settling = std::min(settling_fraction * mobile, std::max(0., room));
+    return std::max(sheltered_settling, capacity_settling);
 }
 } // namespace snowslide

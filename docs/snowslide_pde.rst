@@ -91,11 +91,24 @@ Belos GMRES and Ifpack2 ILUT. Both paths use a residual tolerance of
 Each residual evaluation exchanges mobile SWE and surface elevation together,
 then exchanges both reconstructed gradient components together.
 
-After transport a fraction :math:`1-\exp(-\Delta s)` of the mobile layer can
-settle. A release-eligible face with a downslope route retains up to its remaining
-holding capacity. Low-angle faces under the paper profile and faces with no
-outward route can retain the whole settling fraction. Settled snow updates the
-stationary surface for the next substep. A closed depression can fill and spill.
+After transport a fraction :math:`q=1-\exp(-\Delta s)` of the mobile layer
+can settle. The reconstructed edge slopes give the largest outward head drop
+:math:`D\geq 0` (m) to a land neighbour or open outlet. Up to
+:math:`\rho_{\rm mobile}D` of the mobile SWE lies above that spill elevation.
+The sheltered part :math:`m_b=\max(0,m-\rho_{\rm mobile}D)` can settle
+even on a track that has reached its holding capacity. With remaining
+calibrated storage :math:`C\geq0`, the deposited SWE for the interval is
+
+.. math::
+
+   \max\!\left(qm_b,\,\min(qm,C)\right).
+
+A drop exceeding the mobile thickness exposes the whole layer, so the track
+retains up to its remaining storage. At zero drop the whole settling fraction
+can deposit. Settling varies continuously between these limits as adjacent
+snow surfaces approach the same elevation. Low-angle faces under the paper
+profile have unrestricted storage. Deposits update the stationary surface at
+the receiving density for the next substep.
 
 The new routing parameter ``mobility_length_m`` has an experimental default
 of 150 m. On a uniform grade :math:`g` with negligible snow-thickness gradients
@@ -146,7 +159,8 @@ export per unit area, take the maximum across faces and fields of
 
 Defaults are ``event_abs_tol`` = 0.1 mm SWE and ``event_rel_tol`` = 0.01.
 Accept the two-half-step result when :math:`E\leq 1`. Halve and retry on error
-or failed nonlinear convergence. Failure at ``min_event_step`` (default
+or failed nonlinear convergence. A successful retry caps the next trial at its
+accepted interval. Failure at ``min_event_step`` (default
 :math:`10^{-5}`) aborts the event before committing any coupling increments.
 With ``adaptive`` set to false, the solver uses ``event_step`` throughout unless
 a convergence failure requires subdivision. The larger tail cap applies only
@@ -179,8 +193,10 @@ ceiling (``cap_fraction``), and the first accepted step
 at which 99.99% of the release had settled or left the mesh (``step_99_99``
 is zero if that milestone was never reached). Progress lines at 1,000 and
 10,000 trials report the same event state, including released, remaining and
-stopping masses in kg. Timing is disabled by default. The 100,000-trial guard
-reports that state and peak mobile SWE even with timing disabled.
+stopping masses in kg. ``rejected_accuracy`` counts failed full-step versus
+half-step comparisons. ``rejected_implicit`` counts trials in which one of
+the implicit advances failed. Timing is disabled by default. The 100,000-trial
+guard reports that state and peak mobile SWE even with timing disabled.
 
 Domain edges and interfaces with water faces are closed. A positive face
 parameter ``snowslide_outlet`` opens its exterior edges to outward transport.
