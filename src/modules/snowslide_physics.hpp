@@ -16,9 +16,10 @@ enum class Profile
     chm_vionnet
 };
 
-// On the adaptive tail, open a larger interval only after the solution at the current
-// ceiling passes step doubling and the error estimate calls for growth. Saturate before
-// doubling would exceed the range of double. A user-specified ceiling stays fixed.
+// run() calls this after at least 90% of the release has settled or exited. A configured
+// tail ceiling stays fixed. The automatic ceiling can rise when an accepted interval reaches
+// it and its error estimate permits growth. The proposed larger step still undergoes the
+// full-step versus two-half-step check. Limit the doubling to the range of double.
 inline double tail_step_ceiling(double current, double accepted_step, double growth, std::optional<double> configured)
 {
     if (configured)
@@ -105,6 +106,8 @@ inline Release release(Profile profile, double radians, double vegetation, doubl
 
 struct Flux
 {
+    // value is the edge-integrated mass flow in kg per unit event time. The two partial
+    // derivatives are ordered by face (i, j), even when j supplies the upwind SWE.
     double value, donor_derivative, neighbour_derivative;
 };
 
@@ -116,8 +119,9 @@ inline Flux edge_flux(double mi, double mj, double head_drop, double transmissib
 {
     const double velocity = transmissibility * head_drop;
     const double upwind = velocity >= 0.0 ? own_scale * mi : peer_scale * mj;
-    // Both heads depend on mobile SWE through m/rho. Their derivatives enter with opposite signs.
-    // Linearize with the current upwind choice and freeze the limited nonorthogonal correction.
+    // Differentiate the product with the current donor and the limited skew correction held
+    // fixed. Because head contains m/rho, the centre drop contributes +pressure for mi and
+    // -pressure for mj. Differentiating the upwind SWE contributes only on the donor's side.
     const double pressure = transmissibility * upwind / mobile_density;
     return {velocity * upwind, std::max(0.0, velocity) * own_scale + pressure,
             std::min(0.0, velocity) * peer_scale - pressure};
@@ -138,6 +142,8 @@ inline double accessible_grade(double gradient, double projected, double outward
 inline double deposit(double mobile, double settling_fraction, double room, double downhill_grade,
                       double shelter_length, double mobile_density)
 {
+    // For a 1% grade over 50 m, the inferred relief is 0.5 m. At 300 kg/m³ this exposes
+    // up to 150 kg/m² of mobile SWE regardless of the spacing used to estimate that grade.
     const double exposed = std::clamp(mobile_density * shelter_length * downhill_grade, 0., mobile);
     const double sheltered_settling = settling_fraction * (mobile - exposed);
     const double capacity_settling = std::min(settling_fraction * mobile, std::max(0., room));
