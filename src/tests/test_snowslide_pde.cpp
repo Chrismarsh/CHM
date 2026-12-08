@@ -104,6 +104,19 @@ class FanMesh : public triangulation
     }
 };
 
+TEST(SnowSlideEvent, TailStepCeilingCanMatchOrExceedTheInitialCeiling)
+{
+    config_file cfg;
+    cfg.put("event_step", 8.);
+    cfg.put("event_tail_max_step", 4.);
+    EXPECT_THROW({ snowslide_pde slide(cfg); }, module_error);
+    cfg.put("event_tail_max_step", 8.);
+    EXPECT_NO_THROW({ snowslide_pde slide(cfg); });
+    cfg.put("event_step", 2048.);
+    cfg.erase("event_tail_max_step");
+    EXPECT_NO_THROW({ snowslide_pde slide(cfg); });
+}
+
 TEST(SnowSlideEvent, NearlyLevelRunoutBoundsTheRemainingDepositOnTheSmallerFace)
 {
     auto fan = std::make_shared<FanMesh>();
@@ -151,10 +164,9 @@ TEST(SnowSlideEvent, NearlyLevelRunoutBoundsTheRemainingDepositOnTheSmallerFace)
     }
     EXPECT_NEAR(boost::mpi::all_reduce(fan->_comm_world, net, std::plus<double>()), 0.0, 1e-12);
 
-    // With only the relative mass threshold the same event can drain arbitrarily slowly.
-    // A larger trial interval lets the reference reach that threshold on this two-face mesh.
+    // Drain to the strict relative threshold starting at the default 0.25 interval.
+    // Holding that cap throughout the tail would exhaust the 100,000-trial guard.
     cfg.put("event_tail_abs_tol", 0.0);
-    cfg.put("event_step", 1000.0);
     snowslide_pde reference(cfg);
     reference.global_param = slide.global_param;
     reference.init(domain);

@@ -5,6 +5,7 @@
 #include "module_base.hpp"
 #include "snowslide_physics.hpp"
 
+#include <limits>
 #include <optional>
 
 /** \ingroup modules snow
@@ -23,14 +24,26 @@ class snowslide_pde : public module_base
     void load_checkpoint(mesh& domain, netcdf& file) override;
 
   private:
+    // CHM allocates these four halo fields on each owned and ghost face before module init.
+    struct Surface
+    {
+        size_t global_id;
+        double& mobile;
+        double& head;
+        double& gx;
+        double& gy;
+    };
+    static constexpr size_t exterior = std::numeric_limits<size_t>::max();
     struct Edge
     {
-        double dx{}, dy{}, nx{}, ny{}, length{}, normal_distance{};
+        size_t neighbour = exterior;
+        double grad_x{}, grad_y{}; // least-squares weights for the neighbour's head difference
+        double offset_x{}, offset_y{}, distance{}, normal_distance{}, transmissibility{};
     };
     struct Cell
     {
         std::array<Edge, 3> edges;
-        double area{}, slope{}, cosine{}, vegetation{}, deposit_density{};
+        double bed{}, area{}, slope{}, cosine{}, vegetation{}, deposit_density{};
         bool outlet{}, water{};
         snowslide::Release source{};
     };
@@ -46,22 +59,24 @@ class snowslide_pde : public module_base
     };
     struct EventTiming
     {
-        size_t residuals{}, linear_solves{};
+        size_t residuals{}, linear_solves{}, diagonal_sweeps{};
         double halo_seconds{}, ilut_seconds{};
     };
     using Field = std::vector<State>;
     // Each evaluation replaces the flux diagnostics and Jacobian coefficients for the trial state.
     double residual(mesh& domain, const Field& initial, const std::vector<double>& trial, double step);
-    void assemble_jacobian(mesh& domain);
+    void assemble_jacobian();
     void exchange_halo(mesh& domain, std::initializer_list<uint64_t> fields);
     bool advance(mesh& domain, Field& state, double step);
     std::vector<Cell> cells;
+    std::vector<Surface> surfaces;
+    std::vector<double> trial, candidate;
     std::vector<ResidualRow> residual_rows;
     std::optional<EventTiming> timing;
     std::unique_ptr<math::LinearAlgebra::NearestNeighborProblem> problem;
     snowslide::Profile profile;
     double mobility, mobile_density, deposit_density, dry_density, wet_density, multiplier, exponent;
-    double max_step, min_step, abs_tol, rel_tol;
+    double max_step, tail_max_step, min_step, abs_tol, rel_tol;
     double tail_abs_tol, min_land_area{};
     bool adaptive, reserve_drift_erosion, wet_dry;
 };

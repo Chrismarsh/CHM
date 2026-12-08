@@ -5,6 +5,7 @@
 #include <chrono>
 #include <fmt/format.h>
 #include <string_view>
+#include <unordered_map>
 
 REGISTER_MODULE_CPP(snowslide_pde);
 
@@ -82,6 +83,7 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
     multiplier = cfg.get("avalache_mult", 3178.4);
     exponent = cfg.get("avalache_pow", -1.998);
     max_step = cfg.get("event_step", 0.25);
+    tail_max_step = cfg.get("event_tail_max_step", std::max(1024.0, max_step));
     min_step = cfg.get("min_event_step", 1e-5);
     adaptive = cfg.get("adaptive", true);
     abs_tol = cfg.get("event_abs_tol", 0.1);
@@ -95,6 +97,8 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
             CHM_THROW_EXCEPTION(module_error, "snowslide_pde requires finite positive transport and step parameters");
     if (!std::isfinite(exponent) || min_step > max_step)
         CHM_THROW_EXCEPTION(module_error, "Invalid snowslide_pde exponent or event step bounds");
+    if (!std::isfinite(tail_max_step) || tail_max_step < max_step)
+        CHM_THROW_EXCEPTION(module_error, "snowslide_pde event_tail_max_step must be finite and at least event_step");
     if (!std::isfinite(tail_abs_tol) || tail_abs_tol < 0)
         CHM_THROW_EXCEPTION(module_error, "snowslide_pde event_tail_abs_tol must be finite and nonnegative");
 
@@ -118,8 +122,22 @@ void snowslide_pde::init(mesh& domain)
 {
     const bool geographic = domain->is_geographic();
     const size_t count = domain->size_local_faces();
-    cells.resize(count);
+    cells.assign(count, {});
     residual_rows.resize(count);
+    surfaces.clear();
+    surfaces.reserve(count);
+    std::unordered_map<size_t, size_t> ghost_indices;
+    const auto add_surface = [&](mesh_elem f)
+    { surfaces.push_back({f->cell_global_id, (*f)[mobile_key], (*f)[head_key], (*f)[gx_key], (*f)[gy_key]}); };
+    for (size_t i = 0; i < count; ++i)
+    {
+        auto f = domain->face(i);
+        add_surface(f); // owned indices match CHM's local face and event-state order
+        cells[i].water = is_water(f);
+        surfaces[i].mobile = cells[i].water ? -1. : 0.;
+    }
+    // Build every stencil using the owner's water mask, including across a partition.
+    domain->ghost_neighbors_communicate_variable(mobile_key);
     bool invalid = false;
     min_land_area = std::numeric_limits<double>::infinity();
     for (size_t i = 0; i < count; ++i)
@@ -129,7 +147,7 @@ void snowslide_pde::init(mesh& domain)
         c.area = f->get_area();
         c.slope = f->slope();
         c.cosine = std::max(0.001, std::cos(c.slope));
-        c.water = is_water(f);
+        c.bed = f->center().z();
         if (!c.water)
             min_land_area = std::min(min_land_area, c.area);
         c.vegetation = 0.0;
@@ -153,6 +171,7 @@ void snowslide_pde::init(mesh& domain)
         invalid |= !(c.area > 0 && std::isfinite(c.area) && std::isfinite(c.slope) && c.vegetation >= 0 &&
                      std::isfinite(c.vegetation)) ||
                    (geographic && !f->has_parameter("area"_s));
+        double xx = 0., xy = 0., yy = 0.;
         for (int j = 0; j < 3; ++j)
         {
             auto n = f->neighbor(j);
@@ -164,18 +183,55 @@ void snowslide_pde::init(mesh& domain)
             const XY delta = n != nullptr ? displacement(f->center(), n->center(), geographic, lat)
                                           : XY{(to_a.x + to_b.x) * 0.5, (to_a.y + to_b.y) * 0.5};
             auto& e = c.edges[j];
-            e.dx = delta.x;
-            e.dy = delta.y;
-            e.length = std::hypot(tangent.x, tangent.y);
-            e.nx = tangent.y / e.length;
-            e.ny = -tangent.x / e.length;
-            if (e.nx * e.dx + e.ny * e.dy < 0)
-            {
-                e.nx = -e.nx;
-                e.ny = -e.ny;
-            }
-            e.normal_distance = e.nx * e.dx + e.ny * e.dy;
+            const double length = std::hypot(tangent.x, tangent.y);
+            XY normal{tangent.y / length, -tangent.x / length};
+            if (normal.x * delta.x + normal.y * delta.y < 0)
+                normal = {-normal.x, -normal.y};
+            e.normal_distance = normal.x * delta.x + normal.y * delta.y;
+            e.distance = std::hypot(delta.x, delta.y);
             invalid |= !(e.normal_distance > 0 && std::isfinite(e.normal_distance));
+            e.transmissibility = mobility * length / e.normal_distance;
+            if (n == nullptr)
+            {
+                // Extrapolate an exterior head drop from the reconstructed interior gradient.
+                e.offset_x = -e.normal_distance * normal.x;
+                e.offset_y = -e.normal_distance * normal.y;
+                continue;
+            }
+            e.neighbour = n->cell_local_id;
+            if (n->is_ghost)
+            {
+                const auto [it, inserted] = ghost_indices.try_emplace(n->cell_global_id, surfaces.size());
+                if (inserted)
+                    add_surface(n);
+                e.neighbour = it->second;
+            }
+            e.offset_x = delta.x - e.normal_distance * normal.x;
+            e.offset_y = delta.y - e.normal_distance * normal.y;
+            if (surfaces[e.neighbour].mobile < 0)
+                continue;
+            const double w = 1. / (delta.x * delta.x + delta.y * delta.y);
+            e.grad_x = w * delta.x;
+            e.grad_y = w * delta.y;
+            xx += e.grad_x * delta.x;
+            xy += e.grad_x * delta.y;
+            yy += e.grad_y * delta.y;
+        }
+        // Apply the fixed least-squares inverse once. Each residual still uses the current heads.
+        const double det = xx * yy - xy * xy, trace = xx + yy;
+        for (auto& e : c.edges)
+        {
+            const double wx = e.grad_x, wy = e.grad_y;
+            if (det > 1e-12 * trace * trace)
+            {
+                e.grad_x = (yy * wx - xy * wy) / det;
+                e.grad_y = (xx * wy - xy * wx) / det;
+            }
+            else if (trace > 0.)
+            {
+                e.grad_x /= trace;
+                e.grad_y /= trace;
+            }
         }
         for (auto key : coupling)
             (*f)[key] = 0.0;
@@ -206,53 +262,35 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
         ++timing->residuals;
     for (size_t i = 0; i < cells.size(); ++i)
     {
-        auto f = domain->face(i);
         const auto& c = cells[i];
-        // A negative halo value marks a no-flux water face.
-        (*f)[mobile_key] = c.water ? -1.0 : trial[i];
-        (*f)[head_key] = f->center().z() + c.source.vertical_left +
-                         initial[i].deposited / (c.deposit_density * c.cosine) + trial[i] / mobile_density;
+        auto& f = surfaces[i];
+        f.mobile = c.water ? -1. : trial[i];
+        f.head = c.bed + c.source.vertical_left + initial[i].deposited / (c.deposit_density * c.cosine) +
+                 trial[i] / mobile_density;
     }
     exchange_halo(domain, {mobile_key, head_key});
 
-    // Weighted least-squares gradient; a lone neighbour resolves just the along-centre component.
     for (size_t i = 0; i < cells.size(); ++i)
     {
-        auto f = domain->face(i);
-        double xx = 0, xy = 0, yy = 0, bx = 0, by = 0;
-        for (int j = 0; j < 3; ++j)
+        auto& f = surfaces[i];
+        double gx = 0., gy = 0.;
+        for (const auto& e : cells[i].edges)
         {
-            auto n = f->neighbor(j);
-            if (n == nullptr || (*n)[mobile_key] < 0)
+            if (e.neighbour == exterior || surfaces[e.neighbour].mobile < 0.)
                 continue;
-            const auto& e = cells[i].edges[j];
-            const double w = 1.0 / (e.dx * e.dx + e.dy * e.dy);
-            const double dh = (*n)[head_key] - (*f)[head_key];
-            xx += w * e.dx * e.dx;
-            xy += w * e.dx * e.dy;
-            yy += w * e.dy * e.dy;
-            bx += w * e.dx * dh;
-            by += w * e.dy * dh;
+            const double dh = surfaces[e.neighbour].head - f.head;
+            gx += e.grad_x * dh;
+            gy += e.grad_y * dh;
         }
-        const double det = xx * yy - xy * xy;
-        const double trace = xx + yy;
-        if (det > 1e-12 * trace * trace)
-        {
-            (*f)[gx_key] = (yy * bx - xy * by) / det;
-            (*f)[gy_key] = (xx * by - xy * bx) / det;
-        }
-        else
-        {
-            (*f)[gx_key] = trace > 0 ? bx / trace : 0.0;
-            (*f)[gy_key] = trace > 0 ? by / trace : 0.0;
-        }
+        f.gx = gx;
+        f.gy = gy;
     }
     exchange_halo(domain, {gx_key, gy_key});
 
     double worst = 0;
     for (size_t i = 0; i < cells.size(); ++i)
     {
-        auto f = domain->face(i);
+        const auto& f = surfaces[i];
         const auto& c = cells[i];
         auto& row = residual_rows[i];
         row = {};
@@ -261,31 +299,28 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
         for (int j = 0; j < 3; ++j)
         {
             const auto& e = c.edges[j];
-            auto n = f->neighbor(j);
-            if (c.water || (n != nullptr && (*n)[mobile_key] < 0))
+            if (c.water)
                 continue;
-            if (n == nullptr)
+            if (e.neighbour == exterior)
             {
                 if (c.outlet)
                 {
-                    const double speed =
-                        mobility * e.length * std::max(0.0, -((*f)[gx_key] * e.nx + (*f)[gy_key] * e.ny));
+                    const double speed = e.transmissibility * std::max(0., f.gx * e.offset_x + f.gy * e.offset_y);
                     row.export_rate += speed * trial[i] / c.area;
                     row.diagonal += step * speed;
                     row.outflow |= speed > 0;
                 }
                 continue;
             }
-            const double gx = 0.5 * ((*f)[gx_key] + (*n)[gx_key]);
-            const double gy = 0.5 * ((*f)[gy_key] + (*n)[gy_key]);
-            const double drop = (*f)[head_key] - (*n)[head_key];
-            const double skew = gx * (e.dx - e.normal_distance * e.nx) + gy * (e.dy - e.normal_distance * e.ny);
-            // Bound the reconstructed normal slope by the resolved gradient magnitude.
-            const double limit =
-                e.normal_distance * std::max(std::hypot(gx, gy), std::abs(drop) / std::hypot(e.dx, e.dy));
+            const auto& n = surfaces[e.neighbour];
+            if (n.mobile < 0.)
+                continue;
+            const double gx = 0.5 * (f.gx + n.gx), gy = 0.5 * (f.gy + n.gy);
+            const double drop = f.head - n.head;
+            const double skew = gx * e.offset_x + gy * e.offset_y;
+            const double limit = e.normal_distance * std::max(std::hypot(gx, gy), std::abs(drop) / e.distance);
             const double corrected = std::clamp(drop + skew, -limit, limit);
-            const auto flux = snowslide::edge_flux(trial[i], (*n)[mobile_key], corrected,
-                                                   mobility * e.length / e.normal_distance, mobile_density);
+            const auto flux = snowslide::edge_flux(trial[i], n.mobile, corrected, e.transmissibility, mobile_density);
             net += flux.value;
             row.outflow |= corrected > 0;
             row.diagonal += step * flux.donor_derivative;
@@ -297,30 +332,56 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
     return global_max(domain, worst);
 }
 
-void snowslide_pde::assemble_jacobian(mesh& domain)
+void snowslide_pde::assemble_jacobian()
 {
     problem->zeroSystem();
     for (size_t i = 0; i < cells.size(); ++i)
     {
-        auto f = domain->face(i);
+        const auto gid = surfaces[i].global_id;
         const auto& row = residual_rows[i];
         for (int j = 0; j < 3; ++j)
             if (row.off_diagonal[j] != 0.)
-                problem->matrixSumIntoGlobalValues(f->cell_global_id, f->neighbor(j)->cell_global_id,
+                problem->matrixSumIntoGlobalValues(gid, surfaces[cells[i].edges[j].neighbour].global_id,
                                                    row.off_diagonal[j]);
-        problem->matrixReplaceGlobalValues(f->cell_global_id, f->cell_global_id, row.diagonal);
-        problem->rhsSumIntoGlobalValue(f->cell_global_id, -cells[i].area * row.swe);
+        problem->matrixReplaceGlobalValues(gid, gid, row.diagonal);
+        problem->rhsSumIntoGlobalValue(gid, -cells[i].area * row.swe);
     }
 }
 
 bool snowslide_pde::advance(mesh& domain, Field& state, double step)
 {
-    std::vector<double> trial(state.size()), candidate(state.size());
+    trial.resize(state.size());
+    candidate.resize(state.size());
     for (size_t i = 0; i < state.size(); ++i)
         trial[i] = state[i].mobile;
 
     constexpr double newton_tol = 1e-9; // residual in kg/m2, independent of the event error tolerance
     double norm = residual(domain, state, trial, step);
+    // When the local storage term dominates, diagonal iterations can solve the
+    // same backward-Euler residual without assembling or factoring a matrix.
+    // Accept each predictor against the full nonlinear, MPI-wide residual.
+    for (int sweep = 0; sweep < 12 && std::isfinite(norm) && norm > newton_tol; ++sweep)
+    {
+        for (size_t i = 0; i < state.size(); ++i)
+        {
+            const auto& row = residual_rows[i];
+            candidate[i] = std::max(0., trial[i] - row.swe * (cells[i].area / row.diagonal));
+        }
+        if (timing)
+            ++timing->diagonal_sweeps;
+        const double before = norm;
+        const double after = residual(domain, state, candidate, step);
+        if (after >= before)
+        {
+            // Rebuild the coefficients at the better iterate for the Newton solve.
+            norm = residual(domain, state, trial, step);
+            break;
+        }
+        trial.swap(candidate);
+        norm = after;
+        if (after > 0.5 * before)
+            break;
+    }
     for (int iteration = 0; iteration < 30; ++iteration)
     {
         if (norm <= newton_tol)
@@ -346,7 +407,7 @@ bool snowslide_pde::advance(mesh& domain, Field& state, double step)
         }
         if (!std::isfinite(norm))
             return false;
-        assemble_jacobian(domain);
+        assemble_jacobian();
         if (timing)
             ++timing->linear_solves;
         const auto result = problem->Solve(false, timing ? &timing->ilut_seconds : nullptr);
@@ -359,7 +420,7 @@ bool snowslide_pde::advance(mesh& domain, Field& state, double step)
             bool invalid = false;
             for (size_t i = 0; i < state.size(); ++i)
             {
-                candidate[i] = trial[i] + damping * update[domain->face(i)->cell_local_id];
+                candidate[i] = trial[i] + damping * update[i];
                 invalid |= !std::isfinite(candidate[i]) || candidate[i] < -newton_tol;
                 candidate[i] = std::max(0.0, candidate[i]);
             }
@@ -436,15 +497,18 @@ void snowslide_pde::run(mesh& domain)
     // deposit could be at most remaining / min_land_area mm SWE for this event.
     const double target_mass = std::max(released * 1e-8, tail_abs_tol * min_land_area);
     double remaining = released, step = max_step;
-    double event_time = 0;
+    double event_time = 0., step_limit = max_step, largest_step = 0.;
     size_t accepted_steps = 0, rejected_steps = 0, steps_at_cap = 0, step_99_99 = 0;
     const auto event_status = [&]
     {
-        return fmt::format("event_time={:.6g} next_step={:.6g} cap_fraction={:.4f} step_99_99={} "
+        return fmt::format("event_time={:.6g} next_step={:.6g} step_limit={:.6g} largest_step={:.6g} "
+                           "cap_fraction={:.4f} step_99_99={} "
                            "released_kg={:.9g} remaining_kg={:.9g} target_kg={:.9g}",
-                           event_time, step, accepted_steps ? static_cast<double>(steps_at_cap) / accepted_steps : 0.,
-                           step_99_99, released, remaining, target_mass);
+                           event_time, step, step_limit, largest_step,
+                           accepted_steps ? static_cast<double>(steps_at_cap) / accepted_steps : 0., step_99_99,
+                           released, remaining, target_mass);
     };
+    Field next, fine;
     while (released > 0 && (accepted_steps == 0 || remaining > target_mass))
     {
         const auto attempts = accepted_steps + rejected_steps;
@@ -467,12 +531,12 @@ void snowslide_pde::run(mesh& domain)
                 SPDLOG_INFO("[snowslide_pde] in progress accepted={} rejected={} {}", accepted_steps, rejected_steps,
                             event_status());
         }
-        Field next = state;
+        next = state;
         bool ok = advance(domain, next, step);
         double error = 0;
         if (ok && adaptive)
         {
-            Field fine = state;
+            fine = state;
             ok = advance(domain, fine, step * 0.5) && advance(domain, fine, step * 0.5);
             if (ok)
             {
@@ -507,11 +571,19 @@ void snowslide_pde::run(mesh& domain)
         remaining = global_sum(domain, remaining);
         ++accepted_steps;
         event_time += step;
-        steps_at_cap += step == max_step;
+        largest_step = std::max(largest_step, step);
+        steps_at_cap += step == step_limit;
         if (step_99_99 == 0 && remaining <= released * 1e-4)
             step_99_99 = accepted_steps;
         if (adaptive)
-            step = std::clamp(step * std::clamp(0.9 / std::sqrt(std::max(1e-12, error)), 0.5, 2.0), min_step, max_step);
+        {
+            // Allow longer intervals once most of the release has settled or exited.
+            // Step doubling still checks every receiving face and outlet on every trial.
+            if (remaining <= 0.1 * released)
+                step_limit = tail_max_step;
+            step =
+                std::clamp(step * std::clamp(0.9 / std::sqrt(std::max(1e-12, error)), 0.5, 2.0), min_step, step_limit);
+        }
     }
 
     // Settle the tolerance-sized tail in place and check the event before publishing any delta.
@@ -550,10 +622,10 @@ void snowslide_pde::run(mesh& domain)
         if (domain->_comm_world.rank() != 0)
             return;
 #endif
-        SPDLOG_INFO("[snowslide_pde] accepted={} rejected={} residuals={} linear_solves={} "
+        SPDLOG_INFO("[snowslide_pde] accepted={} rejected={} residuals={} linear_solves={} diagonal_sweeps={} "
                     "max_seconds total={:.6f} halo={:.6f} ilut={:.6f} {}",
-                    accepted_steps, rejected_steps, timing->residuals, timing->linear_solves, maxima[0], maxima[1],
-                    maxima[2], event_status());
+                    accepted_steps, rejected_steps, timing->residuals, timing->linear_solves, timing->diagonal_sweeps,
+                    maxima[0], maxima[1], maxima[2], event_status());
     }
 }
 

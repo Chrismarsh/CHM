@@ -80,15 +80,16 @@ be dimensionless event time. The mobile layer satisfies
 
 CHM supplies the original stationary depths. In each event substep a backward
 Euler finite-volume solve transports the mobile inventory with an upwind flux.
-The unknown at each Newton iteration is the end-of-substep mobile mass on
-every face. Each trial updates the snow surface and the limited, nonorthogonal
-edge slopes. The stationary surface stays fixed during this solve. The
-approximate Jacobian uses PBSM's one-layer nearest-neighbour graph, Belos GMRES
-and Ifpack2 ILUT. A line search requires a decreasing full residual and
-nonnegative trial masses. The next Newton iteration uses the accepted trial's
-residual and edge coefficients. Each residual evaluation exchanges mobile SWE
-and surface elevation together, then exchanges both reconstructed gradient
-components together.
+The unknown is the end-of-substep mobile mass on every face. Each trial updates
+the snow surface and the limited, nonorthogonal edge slopes using geometry and
+gradient weights computed at initialization. The stationary surface stays fixed
+during this solve. The solver first tries diagonal updates and checks the full
+nonlinear residual across all MPI ranks. If these updates converge slowly, the
+solver switches to damped Newton using PBSM's one-layer nearest-neighbour graph,
+Belos GMRES and Ifpack2 ILUT. Both paths use a residual tolerance of
+:math:`10^{-9}` mm SWE and recover the accepted mass from the edge fluxes.
+Each residual evaluation exchanges mobile SWE and surface elevation together,
+then exchanges both reconstructed gradient components together.
 
 After transport a fraction :math:`1-\exp(-\Delta s)` of the mobile layer can
 settle. A release-eligible face with a downslope route retains up to its remaining
@@ -126,11 +127,17 @@ retain their own inputs.
 Event timing and boundaries
 ---------------------------
 
-One CHM call runs a released event to completion. Event time does not advance
-the forcing clock. The initial and maximum trial interval is ``event_step``
-(0.25). With ``adaptive`` enabled (default), compare one full step against two
-half steps from the same initial state. For mobile SWE, the step's deposition
-and the step's export per unit area, take the maximum across faces and fields of
+One CHM call runs a released event to completion. The solver advances a
+dimensionless event clock within that CHM timestep. The first trial interval is
+``event_step`` (default 0.25). It also caps the interval until 90% of the
+released mass has settled or left the domain. With ``adaptive`` enabled (default),
+subsequent intervals can grow by up to a factor of two per accepted step,
+up to ``event_tail_max_step`` (default: the larger of 1024 and ``event_step``).
+Set both options to the same value to keep one cap throughout the event.
+
+At every adaptive interval, compare one full step against two half steps from
+the same initial state. For mobile SWE, the step's deposition and the step's
+export per unit area, take the maximum across faces and fields of
 
 .. math::
 
@@ -141,8 +148,9 @@ Defaults are ``event_abs_tol`` = 0.1 mm SWE and ``event_rel_tol`` = 0.01.
 Accept the two-half-step result when :math:`E\leq 1`. Halve and retry on error
 or failed nonlinear convergence. Failure at ``min_event_step`` (default
 :math:`10^{-5}`) aborts the event before committing any coupling increments.
-Setting ``adaptive`` to false disables the step comparison. Solver failure still
-triggers subdivision.
+With ``adaptive`` set to false, the solver uses ``event_step`` throughout unless
+a convergence failure requires subdivision. The larger tail cap applies only
+to adaptive integration.
 
 Each positive release takes at least one accepted interval. The event then
 settles the remaining mobile mass in place and checks the water budget when
@@ -161,11 +169,13 @@ the selected SWE tolerance.
 
 Set ``config.snowslide_pde.log_timing`` to ``true`` to write one timing line
 on rank zero per completed CHM timestep. It reports accepted and rejected event steps,
-residual evaluations and linear solves. The total module time, time in the two
+residual evaluations, diagonal sweeps and linear solves. The total module time, time in the two
 halo exchanges across all residual evaluations, and time computing the ILUT
 factors are each reported in seconds on the slowest rank for that measurement.
 The log includes elapsed dimensionless event time, the next trial interval,
-the fraction of accepted steps taken at the cap, and the first accepted step
+the current ceiling (``step_limit``), the largest accepted interval
+(``largest_step``), the fraction of accepted steps taken at their active
+ceiling (``cap_fraction``), and the first accepted step
 at which 99.99% of the release had settled or left the mesh (``step_99_99``
 is zero if that milestone was never reached). Progress lines at 1,000 and
 10,000 trials report the same event state, including released, remaining and
