@@ -194,10 +194,36 @@ For example, ``1e-5`` allows the solver to stop earlier during active adaptive
 transport. The corrected SWE obtained from the edge fluxes must still be
 nonnegative to within ``1e-9`` mm, or the requested tolerance if tighter.
 The inner tolerance is capped at the larger of ``1e-9`` mm and ``1e-4`` times
-``event_abs_tol``. Coarse and fine advances use the same tolerance. Fixed-step
-runs, releases already within their stopping budget, and intervals starting
-after 99.99% has settled or exited use ``1e-9`` mm or the requested value
-if tighter. The per-face time-error estimate and event mass budget still apply.
+``event_abs_tol``. Fixed-step runs and releases already within the stopping
+budget use ``1e-9`` mm or the active setting if tighter.
+
+Once 99.99% of the release has settled or exited, the default balance tolerance
+returns to ``1e-9`` mm or the active setting if tighter. Set
+``event_tail_transport_abs_tol`` to opt into a larger per-face ceiling for the
+remaining implicit solves. For example, ``1e-5`` mm allows a wet face to use up
+to that much balance defect. Faces dry at the start of the full trial retain the strict
+tolerance. Each face uses its own starting mobile SWE :math:`m_i` (kg/m²) to
+set the allowance. For a tail ceiling :math:`b` above the strict floor
+:math:`s=10^{-9}` mm, a trial starting with domain mobile mass :math:`M`
+and stopping mass :math:`M_*` uses
+
+.. math::
+
+   b_i = \max\!\left(s,\min\!\left(b,\;m_i\,\min(1,r)\,M_* / M\right)\right),
+
+where :math:`r` is ``event_rel_tol``. Multiplication by plan area and summation
+bounds the additional balance allowance above the strict floor by
+:math:`\min(1,r)M_*` kg per implicit advance. For a 57.55 kg
+stopping target and ``event_rel_tol=0.01`` this is about 0.58 kg. The full step and both half
+steps use the same allocation from the start of the trial. The ceiling
+has the same upper limit relative to ``event_abs_tol`` as the active setting.
+A ceiling at or below the strict floor is used uniformly.
+
+The solver recovers transported SWE from the conservative edge fluxes and
+enforces the strict positivity bound throughout. The per-face time-error test
+and the released-mass stopping test still apply. The allowance bounds the
+implicit equation defect for one solve. Compare final deposits and outlet
+export when assessing its effect over an event.
 
 At every adaptive interval, compare one full step against two half steps from
 the same initial state. The full step and first half step share the initial
@@ -248,7 +274,8 @@ residual evaluations, diagonal updates, pairs of local Gauss–Seidel sweeps
 event halo exchanges, and time computing the ILUT
 factors are each reported in seconds on the slowest rank for that measurement.
 The log includes the configured ``event_step``, the effective active balance
-tolerance (``active_transport_tol_mm``), elapsed dimensionless event time, the next trial interval,
+tolerance (``active_transport_tol_mm``), the tail ceiling (``tail_transport_tol_mm``),
+elapsed dimensionless event time, the next trial interval,
 the current ceiling (``step_limit``), the largest accepted interval
 (``largest_step``), the fraction of accepted steps taken at their active
 ceiling (``cap_fraction``), and the first accepted step
@@ -266,10 +293,31 @@ half-step comparisons. ``rejected_implicit`` counts trials in which one of
 the implicit advances failed. Timing is disabled by default. The 100,000-trial
 guard reports that state and peak mobile SWE even with timing disabled.
 
+For runtime attribution, the following rank-zero wall times sum to
+``r0_total_s`` to the precision of the log. They refer to the same rank.
+The previously described per-field maxima can come from different ranks.
+
+* ``r0_residual_s`` measures the nonlinear residual work, including its
+  maximum-defect MPI reduction, after deducting face-field halo exchanges.
+* ``r0_halo_s`` measures those exchanges, including packing and unpacking.
+* ``r0_matrix_s`` measures the rest of linear-system setup and bookkeeping,
+  including Jacobian and RHS assembly and Tpetra matrix finalization.
+* ``r0_ilut_s`` measures numeric preconditioner construction.
+* ``r0_gmres_s`` measures the Belos reset and solve, including Krylov reductions.
+* ``r0_other_s`` includes the local sweeps, error controller, other collectives,
+  event initialization and final deposition and coupling.
+
+``gmres_iterations`` counts Krylov iterations across all global linear solves.
+``gmres_max_iterations`` is the largest count in a single solve.
+``gmres_iterations_99_99`` and ``r0_gmres_99_99_s`` record the count and
+rank-zero GMRES time up to the 99.99% milestone. Milestone times cover part
+of the event and overlap the operation timings above.
+
 A reproducible, opt-in burst benchmark releases about 173 million kg SWE
-on a synthetic connected valley. It runs the strict and relaxed (``1e-5`` mm)
-settings from the same snow state, logs both, checks the domain budget, and
-compares deposits face by face. From a test build, run::
+on a synthetic connected valley. It runs strict transport, relaxed active
+transport, and relaxed active and tail transport (ceilings of ``1e-5`` mm)
+from the same snow state. It logs solver costs, checks the domain budget
+and compares deposits face by face between successive settings. From a test build, run::
 
    mpiexec -n 3 build/tests/runUnitTests --gtest_also_run_disabled_tests --gtest_filter=SnowSlideEvent.DISABLED_ConnectedValleyBurst
 

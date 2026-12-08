@@ -85,7 +85,9 @@ class snowslide_pde : public module_base
     struct EventTiming
     {
         size_t residuals{}, linear_solves{}, diagonal_sweeps{}, local_sweeps{};
-        double halo_seconds{}, ilut_seconds{};
+        size_t gmres_iterations{};
+        int gmres_max_iterations{};
+        double residual_seconds{}, halo_seconds{}, linear_seconds{}, ilut_seconds{}, gmres_seconds{};
     };
     using Field = std::vector<State>;
     // new_substep reconstructs the donor profiles. shared_start is the first half step taken from
@@ -110,12 +112,14 @@ class snowslide_pde : public module_base
     std::vector<Cell> cells;
     std::vector<Surface> surfaces;
     std::vector<double> trial, candidate;
+    // Allocated on demand for a mass-weighted tail solve. Empty selects a uniform balance tolerance.
+    std::vector<double> tail_weights;
     std::vector<ResidualRow> residual_rows;
     std::optional<EventTiming> timing;
     std::unique_ptr<math::LinearAlgebra::NearestNeighborProblem> problem;
     snowslide::Profile profile;
     double mobility, shelter_length, mobile_density, deposit_density, dry_density, wet_density, multiplier, exponent;
-    double max_step, min_step, abs_tol, rel_tol, active_transport_tol;
+    double max_step, min_step, abs_tol, rel_tol, active_transport_tol, tail_transport_tol;
     std::optional<double> tail_max_step;
     double tail_abs_tol, tail_rel_tol{1e-8}, min_land_area{};
     bool adaptive, reserve_drift_erosion, wet_dry;

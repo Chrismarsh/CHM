@@ -234,7 +234,7 @@ namespace math
             m_rhs->sumIntoGlobalValue(global_idx, 0, val, true);
         }
 
-        SolveConverge NearestNeighborProblem::Solve(bool throw_on_failure, double* ilut_seconds)
+        SolveConverge NearestNeighborProblem::Solve(bool throw_on_failure, double* ilut_seconds, double* gmres_seconds)
         {
             m_matrix->fillComplete();
             using Clock = std::chrono::steady_clock;
@@ -243,9 +243,12 @@ namespace math
             if (ilut_seconds)
                 *ilut_seconds += std::chrono::duration<double>(Clock::now() - start).count();
 
-            // Solve the linear system.
+            // This includes the Krylov iterations and their reductions, measured after ILUT.
+            const auto gmres_start = gmres_seconds ? Clock::now() : Clock::time_point{};
             m_solver->reset(Belos::Problem);
             const bool converged = m_solver->solve() == Belos::Converged;
+            if (gmres_seconds)
+                *gmres_seconds += std::chrono::duration<double>(Clock::now() - gmres_start).count();
             if (!converged && throw_on_failure)
                 CHM_THROW_EXCEPTION(module_error, "Belos solver failed to converge");
 

@@ -73,6 +73,34 @@ TEST(SnowSlidePhysics, ARelaxedBalanceToleranceStillDetectsNegativeTransportedSw
     EXPECT_TRUE(std::isinf(snowslide::transport_defect(0., std::numeric_limits<double>::quiet_NaN(), weight)));
 }
 
+TEST(SnowSlidePhysics, TailBalanceAllowanceRespectsTheMassBudgetOnUnequalFaces)
+{
+    constexpr double strict = 1e-9, ceiling = 1e-5, fraction = 1e-6;
+    const std::array mobile{0., 1e-5, 3., 500.};    // mm SWE at the start of the trial
+    const std::array area{6000., 4000., 500., 50.}; // m² plan area
+    const std::array expected{strict, strict, 3e-6, ceiling};
+    double extra_kg = 0., mobile_kg = 0.;
+    for (size_t i = 0; i < mobile.size(); ++i)
+    {
+        const double tolerance = snowslide::tail_face_tolerance(mobile[i], fraction, strict, ceiling);
+        EXPECT_DOUBLE_EQ(tolerance, expected[i]);
+        extra_kg += area[i] * (tolerance - strict);
+        mobile_kg += area[i] * mobile[i];
+    }
+    EXPECT_LE(extra_kg, fraction * mobile_kg);
+}
+
+TEST(SnowSlidePhysics, TailDefectRespectsBothTheLocalBalanceAndPositivity)
+{
+    constexpr double ceiling = 1e-5, strict = 1e-9, local = 2e-7;
+    EXPECT_LE(snowslide::transport_defect(.5, .9 * local, ceiling / strict, ceiling / local), ceiling);
+    EXPECT_GT(snowslide::transport_defect(.5, 1.1 * local, ceiling / strict, ceiling / local), ceiling);
+    // Dry at the start of the substep, now receiving snow. Its balance remains strict.
+    EXPECT_GT(snowslide::transport_defect(.5, 2. * strict, ceiling / strict, ceiling / strict), ceiling);
+    // Even a wet face cannot accept a flux projection below -1e-9 mm.
+    EXPECT_GT(snowslide::transport_defect(1e-8, 2e-8, ceiling / strict, ceiling / local), ceiling);
+}
+
 TEST(SnowSlidePhysics, TrackHoldsOnlyItsRemainingCapacity)
 {
     // A 1% grade over a 100 m physical reach exposes the entire 1/3 m mobile layer.
@@ -438,6 +466,9 @@ TEST(SnowSlideEvent, NearlyLevelRunoutBoundsTheRemainingDepositOnTheSmallerFace)
     // Drain to the strict relative threshold starting at the default 0.25 interval.
     // Holding that cap throughout the tail would exhaust the 100,000-trial guard.
     cfg.put("event_tail_abs_tol", 0.0);
+    // This 7.8e-8 kg target gives each face less than the strict SWE floor even with
+    // a relaxed tail ceiling. The smaller face must still receive its full deposit.
+    cfg.put("event_tail_transport_abs_tol", 1e-5);
     snowslide_pde reference(cfg);
     reference.global_param = slide.global_param;
     reference.init(domain);
@@ -529,39 +560,43 @@ void compare_transport_tolerances(pt::ptree spec, config_file cfg, SnowField sno
             {(*f)["avalanche_release_swe"_s], (*f)["avalanche_deposit_swe"_s], (*f)["avalanche_export_volume"_s]});
     }
 
-    // The snow column has not consumed either flux. Replay the identical input and check
-    // each face as well as the independently accumulated MPI budget, including open export.
-    cfg.put("event_transport_abs_tol", 1e-5);
-    snowslide_pde relaxed(cfg);
-    relaxed.global_param = reference.global_param;
-    relaxed.init(domain);
-    relaxed.run(domain);
-    double balance = 0., exported = 0., released = 0., max_deposit_difference = 0.;
-    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    // Reuse the meteorological-step input. Compare strict versus relaxed active solves,
+    // then change only the tail tolerance. Check every face and the MPI-integrated budget.
+    for (const auto key : {"event_transport_abs_tol", "event_tail_transport_abs_tol"})
     {
-        auto f = fan->face(i);
-        const double release = (*f)["avalanche_release_swe"_s], deposit = (*f)["avalanche_deposit_swe"_s];
-        const double out = (*f)["avalanche_export_volume"_s]; // m³ of water
-        EXPECT_EQ(release, expected[i][0]);
-        EXPECT_GE(deposit, 0.);
-        EXPECT_GE(out, 0.);
-        EXPECT_NEAR(deposit, expected[i][1], deposit_tolerance); // mm SWE
-        EXPECT_NEAR(1000. * (out - expected[i][2]) / f->get_area(), 0., deposit_tolerance);
-        max_deposit_difference = std::max(max_deposit_difference, std::abs(deposit - expected[i][1]));
-        released += f->get_area() * release;
-        exported += out;
-        balance += f->get_area() * (deposit - release) + 1000. * out;
-    }
-    const auto& comm = fan->_comm_world;
-    const double mass = boost::mpi::all_reduce(comm, released, std::plus<double>());
-    EXPECT_GT(mass, 0.);
-    EXPECT_EQ(boost::mpi::all_reduce(comm, exported, std::plus<double>()) > 0., outlet);
-    EXPECT_NEAR(boost::mpi::all_reduce(comm, balance, std::plus<double>()), 0., 1e-11 * mass);
-    if (cfg.get("log_timing", false))
-    {
-        const double maximum = boost::mpi::all_reduce(comm, max_deposit_difference, boost::mpi::maximum<double>());
-        if (comm.rank() == 0)
-            SPDLOG_INFO("[snowslide_pde benchmark] max_deposit_difference_mm={:.9g}", maximum);
+        cfg.put(key, 1e-5);
+        snowslide_pde relaxed(cfg);
+        relaxed.global_param = reference.global_param;
+        relaxed.init(domain);
+        relaxed.run(domain);
+        double balance = 0., exported = 0., released = 0., max_deposit_difference = 0.;
+        for (size_t i = 0; i < fan->size_local_faces(); ++i)
+        {
+            auto f = fan->face(i);
+            const double release = (*f)["avalanche_release_swe"_s], deposit = (*f)["avalanche_deposit_swe"_s];
+            const double out = (*f)["avalanche_export_volume"_s]; // m³ of water
+            EXPECT_EQ(release, expected[i][0]);
+            EXPECT_GE(deposit, 0.);
+            EXPECT_GE(out, 0.);
+            EXPECT_NEAR(deposit, expected[i][1], deposit_tolerance); // mm SWE
+            EXPECT_NEAR(1000. * (out - expected[i][2]) / f->get_area(), 0., deposit_tolerance);
+            max_deposit_difference = std::max(max_deposit_difference, std::abs(deposit - expected[i][1]));
+            expected[i] = {release, deposit, out};
+            released += f->get_area() * release;
+            exported += out;
+            balance += f->get_area() * (deposit - release) + 1000. * out;
+        }
+        const auto& comm = fan->_comm_world;
+        const double mass = boost::mpi::all_reduce(comm, released, std::plus<double>());
+        EXPECT_GT(mass, 0.);
+        EXPECT_EQ(boost::mpi::all_reduce(comm, exported, std::plus<double>()) > 0., outlet);
+        EXPECT_NEAR(boost::mpi::all_reduce(comm, balance, std::plus<double>()), 0., 1e-11 * mass);
+        if (cfg.get("log_timing", false))
+        {
+            const double maximum = boost::mpi::all_reduce(comm, max_deposit_difference, boost::mpi::maximum<double>());
+            if (comm.rank() == 0)
+                SPDLOG_INFO("[snowslide_pde benchmark] changed={} max_deposit_difference_mm={:.9g}", key, maximum);
+        }
     }
 }
 
@@ -574,6 +609,9 @@ TEST(SnowSlideEvent, TransportTolerancePreservesTheFanDepositAndOutletBudget)
     cfg.put("event_transport_abs_tol", 0.);
     EXPECT_THROW({ snowslide_pde invalid(cfg); }, module_error);
     cfg.erase("event_transport_abs_tol");
+    cfg.put("event_tail_transport_abs_tol", "invalid");
+    EXPECT_THROW({ snowslide_pde invalid(cfg); }, module_error);
+    cfg.erase("event_tail_transport_abs_tol");
     compare_transport_tolerances(
         spec, cfg, [](mesh_elem f) { return f->cell_global_id == 0 || f->cell_global_id == 2 ? 500. : 0.; }, true, .01);
 }

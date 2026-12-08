@@ -99,14 +99,21 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
     // An active slide can require thousands of step-doubling comparisons. Allow a separate
     // budget for each implicit solve within those comparisons. Leave four orders of magnitude
     // between the inner defect and the absolute allowance for the full-step/half-step difference.
-    active_transport_tol = strict_transport_tol;
-    if (const auto tol = cfg.get_child_optional("event_transport_abs_tol"))
+    const double transport_ceiling = std::max(strict_transport_tol, 1e-4 * abs_tol);
+    const auto read_transport_tol = [&](const char* key, double fallback)
     {
-        const double requested = tol->get_value<double>(std::numeric_limits<double>::quiet_NaN());
-        if (!std::isfinite(requested) || requested <= 0.)
-            CHM_THROW_EXCEPTION(module_error, "snowslide_pde event_transport_abs_tol must be finite and positive");
-        active_transport_tol = std::min(requested, std::max(strict_transport_tol, 1e-4 * abs_tol));
-    }
+        if (const auto tol = cfg.get_child_optional(key))
+        {
+            const double requested = tol->get_value<double>(std::numeric_limits<double>::quiet_NaN());
+            if (!std::isfinite(requested) || requested <= 0.)
+                CHM_THROW_EXCEPTION(module_error, fmt::format("snowslide_pde {} must be finite and positive", key));
+            return std::min(requested, transport_ceiling);
+        }
+        return fallback;
+    };
+    active_transport_tol = read_transport_tol("event_transport_abs_tol", strict_transport_tol);
+    tail_transport_tol =
+        read_transport_tol("event_tail_transport_abs_tol", std::min(strict_transport_tol, active_transport_tol));
     tail_abs_tol = cfg.get("event_tail_abs_tol", abs_tol);
     if (const auto tol = cfg.get_child_optional("event_tail_rel_tol"))
         tail_rel_tol = tol->get_value<double>(std::numeric_limits<double>::quiet_NaN());
@@ -397,6 +404,7 @@ void snowslide_pde::reconstruct_mobile(mesh& domain)
 double snowslide_pde::residual(mesh& domain, const Field& initial, const std::vector<double>& trial, double step,
                                double undershoot_weight, ResidualStage stage)
 {
+    const auto start = timing ? Clock::now() : Clock::time_point{};
     if (timing)
         ++timing->residuals;
     // The unknown is end-of-substep mobile SWE on each face. Recompute the mobile thickness and
@@ -509,9 +517,13 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
         // Backward Euler balances the change in storage against outward interior and boundary
         // fluxes, all expressed as kg/m² over this interval. Settling follows transport in advance().
         row.swe = (trial[i] - initial[i].mobile) + step * (net / c.area + row.export_rate);
-        worst = std::max(worst, snowslide::transport_defect(trial[i], row.swe, undershoot_weight));
+        worst = std::max(worst, snowslide::transport_defect(trial[i], row.swe, undershoot_weight,
+                                                            tail_weights.empty() ? 1. : tail_weights[i]));
     }
-    return global_max(domain, worst);
+    worst = global_max(domain, worst);
+    if (timing)
+        timing->residual_seconds += std::chrono::duration<double>(Clock::now() - start).count();
+    return worst;
 }
 
 void snowslide_pde::assemble_jacobian()
@@ -635,10 +647,17 @@ bool snowslide_pde::advance(mesh& domain, Field& state, double step, double bala
         }
         if (!std::isfinite(norm))
             return false;
+        const auto linear_start = timing ? Clock::now() : Clock::time_point{};
         assemble_jacobian();
+        const auto result =
+            problem->Solve(false, timing ? &timing->ilut_seconds : nullptr, timing ? &timing->gmres_seconds : nullptr);
         if (timing)
+        {
+            timing->linear_seconds += std::chrono::duration<double>(Clock::now() - linear_start).count();
             ++timing->linear_solves;
-        const auto result = problem->Solve(false, timing ? &timing->ilut_seconds : nullptr);
+            timing->gmres_iterations += result.numIters;
+            timing->gmres_max_iterations = std::max(timing->gmres_max_iterations, result.numIters);
+        }
         if (global_max(domain, !result.converged) > 0)
             return false;
         const auto update = problem->getSolutionView();
@@ -734,19 +753,21 @@ void snowslide_pde::run(mesh& domain)
     const double target_mass = std::max(released * tail_rel_tol, tail_abs_tol * min_land_area);
     double remaining = released, step = max_step;
     double event_time = 0., step_limit = max_step, largest_step = 0.;
-    double seconds_99_99 = 0.;
+    double seconds_99_99 = 0., gmres_seconds_99_99 = 0.;
     size_t accepted_steps = 0, rejected_steps = 0, steps_at_cap = 0, step_99_99 = 0;
-    size_t accuracy_rejections = 0, residuals_99_99 = 0, linear_solves_99_99 = 0;
+    size_t accuracy_rejections = 0, residuals_99_99 = 0, linear_solves_99_99 = 0, gmres_iterations_99_99 = 0;
     bool retrying = false;
     const auto event_status = [&]
     {
-        return fmt::format("event_step={:.6g} active_transport_tol_mm={:.6g} event_time={:.6g} next_step={:.6g} "
+        return fmt::format("event_step={:.6g} active_transport_tol_mm={:.6g} tail_transport_tol_mm={:.6g} "
+                           "event_time={:.6g} next_step={:.6g} "
                            "step_limit={:.6g} largest_step={:.6g} "
                            "cap_fraction={:.4f} step_99_99={} rejected_accuracy={} rejected_implicit={} "
                            "released_kg={:.9g} remaining_kg={:.9g} target_kg={:.9g}",
-                           max_step, active_transport_tol, event_time, step, step_limit, largest_step,
-                           accepted_steps ? static_cast<double>(steps_at_cap) / accepted_steps : 0., step_99_99,
-                           accuracy_rejections, rejected_steps - accuracy_rejections, released, remaining, target_mass);
+                           max_step, active_transport_tol, tail_transport_tol, event_time, step, step_limit,
+                           largest_step, accepted_steps ? static_cast<double>(steps_at_cap) / accepted_steps : 0.,
+                           step_99_99, accuracy_rejections, rejected_steps - accuracy_rejections, released, remaining,
+                           target_mass);
     };
     Field next, fine;
     // Give every positive release one opportunity to move, even when it starts below target_mass.
@@ -774,11 +795,28 @@ void snowslide_pde::run(mesh& domain)
         }
         // Start both integrations from the last accepted state. A failed transport solve or
         // accuracy check discards the whole trial, including its deposits and outlet export.
-        // Compare coarse and fine advances at the same inner tolerance. Fixed-step runs lack
-        // the independent time-error estimate. The final tail can take very large, stiff
-        // steps to drain a few kg. Use the strict balance tolerance in both cases.
-        const bool active = adaptive && remaining > std::max(target_mass, released * milestone_fraction);
-        const double balance_tol = active ? active_transport_tol : std::min(active_transport_tol, strict_transport_tol);
+        // Fixed-step runs and the first advance of an already-small release keep the strict
+        // balance tolerance. The two adaptive regimes have independent balance ceilings.
+        const bool adaptive_transport = adaptive && remaining > target_mass;
+        const bool tail = adaptive_transport && remaining <= released * milestone_fraction;
+        double balance_tol = std::min(active_transport_tol, strict_transport_tol);
+        if (adaptive_transport)
+            balance_tol = tail ? tail_transport_tol : active_transport_tol;
+        if (tail && balance_tol > strict_transport_tol)
+        {
+            // Allocate this trial's extra defect allowance in proportion to the mobile mass
+            // on each face. The area integral of the extra allowance for one implicit solve
+            // is then at most min(rel_tol, 1) * target_mass kg. Reuse these weights for the
+            // full step, both half steps and every line search. Dry receivers stay strict
+            // throughout the comparison, even after the first half step moves snow onto them.
+            const double fraction = std::min(1., rel_tol) * (target_mass / remaining);
+            tail_weights.resize(state.size());
+            for (size_t i = 0; i < state.size(); ++i)
+                tail_weights[i] = balance_tol / snowslide::tail_face_tolerance(state[i].mobile, fraction,
+                                                                               strict_transport_tol, balance_tol);
+        }
+        else
+            tail_weights.clear();
         next = state;
         bool ok = advance(domain, next, step, balance_tol);
         double error = 0;
@@ -840,6 +878,8 @@ void snowslide_pde::run(mesh& domain)
                 seconds_99_99 = std::chrono::duration<double>(Clock::now() - start).count();
                 residuals_99_99 = timing->residuals;
                 linear_solves_99_99 = timing->linear_solves;
+                gmres_iterations_99_99 = timing->gmres_iterations;
+                gmres_seconds_99_99 = timing->gmres_seconds;
             }
         }
         if (adaptive)
@@ -898,13 +938,22 @@ void snowslide_pde::run(mesh& domain)
         if (domain->_comm_world.rank() != 0)
             return;
 #endif
+        // Form disjoint wall-time buckets on rank zero. The older per-field maxima above
+        // can come from different ranks. Milestone measurements overlap these buckets.
+        const double residual_work = timing->residual_seconds - timing->halo_seconds;
+        const double matrix_work = timing->linear_seconds - timing->ilut_seconds - timing->gmres_seconds;
+        const double other_work = local[0] - timing->residual_seconds - timing->linear_seconds;
         SPDLOG_INFO(
             "[snowslide_pde] accepted={} rejected={} residuals={} linear_solves={} diagonal_sweeps={} local_sweeps={} "
             "max_seconds total={:.6f} halo={:.6f} ilut={:.6f} seconds_99_99={:.6f} residuals_99_99={} "
-            "linear_solves_99_99={} peak_mobile_mm={:.9g} {}",
+            "linear_solves_99_99={} peak_mobile_mm={:.9g} {} gmres_iterations={} gmres_max_iterations={} "
+            "gmres_iterations_99_99={} r0_gmres_99_99_s={:.6f} r0_total_s={:.6f} r0_residual_s={:.6f} "
+            "r0_halo_s={:.6f} r0_matrix_s={:.6f} r0_ilut_s={:.6f} r0_gmres_s={:.6f} r0_other_s={:.6f}",
             accepted_steps, rejected_steps, timing->residuals, timing->linear_solves, timing->diagonal_sweeps,
             timing->local_sweeps, maxima[0], maxima[1], maxima[2], maxima[3], residuals_99_99, linear_solves_99_99,
-            maxima[4], event_status());
+            maxima[4], event_status(), timing->gmres_iterations, timing->gmres_max_iterations, gmres_iterations_99_99,
+            gmres_seconds_99_99, local[0], residual_work, timing->halo_seconds, matrix_work, timing->ilut_seconds,
+            timing->gmres_seconds, other_work);
     }
 }
 
