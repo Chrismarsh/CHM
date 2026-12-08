@@ -219,6 +219,30 @@ steps use the same allocation from the start of the trial. The ceiling
 has the same upper limit relative to ``event_abs_tol`` as the active setting.
 A ceiling at or below the strict floor is used uniformly.
 
+The solver uses the largest scaled face defect to check convergence and
+decide when a local correction needs GMRES. A change in the relative weights
+of wet and dry faces can move that maximum to a different face. In a tail
+solve, a correction can reduce the SWE imbalance on many faces and still
+make little progress in this norm.
+
+``event_tail_batched_sweeps`` (default ``true``) applies three local
+forward/backward Gauss–Seidel pairs to the same Jacobian and right-hand
+side before evaluating a corrected state. These extra local passes use the
+latest owned increments and require no communication. Each candidate then
+takes the full MPI residual and positivity check. If the candidate reduces
+the defect, the solver tests for convergence immediately and requires at
+least a factor-of-two decrease over three such updates to keep iterating
+locally. A stalled local update hands off to GMRES immediately. The limit
+of twelve candidates includes the initial diagonal correction.
+
+Setting this option to ``false`` uses one local pair per candidate and
+tests for a factor-of-two decrease after each local update. This provides a
+same-build timing comparison. Hold both inner tolerances, the time-error
+settings and the two event stopping tolerances fixed. Both methods use the
+same conservative flux, nonlinear balance, positivity and time-error tests.
+The adaptive controller can select different accepted intervals, so compare
+final face deposits and outlet export in the replay.
+
 The solver recovers transported SWE from the conservative edge fluxes and
 enforces the strict positivity bound throughout. The per-face time-error test
 and the released-mass stopping test still apply. The allowance bounds the
@@ -293,6 +317,15 @@ half-step comparisons. ``rejected_implicit`` counts trials in which one of
 the implicit advances failed. Timing is disabled by default. The 100,000-trial
 guard reports that state and peak mobile SWE even with timing disabled.
 
+The timing line records ``tail_batched_sweeps`` and the reason each tail
+implicit advance first entered GMRES. ``tail_gmres_stalled`` counts local
+updates that failed to reduce the defect, ``tail_gmres_slow`` counts
+insufficient progress over the assessment window, and ``tail_gmres_limit``
+counts advances that exhausted their candidate allowance. Their sum counts
+the tail advances that used GMRES. Each advance can require several Newton
+corrections and hence several global solves. ``local_sweeps`` counts
+forward/backward pairs, including the pairs that share a residual evaluation.
+
 For runtime attribution, the following rank-zero wall times sum to
 ``r0_total_s`` to the precision of the log. They refer to the same rank.
 The previously described per-field maxima can come from different ranks.
@@ -320,6 +353,13 @@ from the same snow state. It logs solver costs, checks the domain budget
 and compares deposits face by face between successive settings. From a test build, run::
 
    mpiexec -n 3 build/tests/runUnitTests --gtest_also_run_disabled_tests --gtest_filter=SnowSlideEvent.DISABLED_ConnectedValleyBurst
+
+A second replay compares both local sweep methods on a larger valley release
+with the inner tolerances held at ``1e-5`` mm. It runs each method to the
+same 57.55 kg target, repeats at 46,084.33 kg, checks the mass budget, and
+compares the final deposits on every face::
+
+   mpiexec -n 3 build/tests/runUnitTests --gtest_also_run_disabled_tests --gtest_filter=SnowSlideEvent.DISABLED_ConnectedValleyTail
 
 Domain edges and interfaces with water faces are closed. A positive face
 parameter ``snowslide_outlet`` opens its exterior edges to outward transport.

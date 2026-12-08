@@ -92,6 +92,7 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
         tail_max_step = cap->get_value<double>(std::numeric_limits<double>::quiet_NaN());
     min_step = cfg.get("min_event_step", 1e-5);
     adaptive = cfg.get("adaptive", true);
+    batch_tail_sweeps = cfg.get("event_tail_batched_sweeps", true);
     // abs_tol (mm SWE) and rel_tol scale the per-face error in a trial interval.
     // The tail tolerances determine when the event's remaining mass can settle in place.
     abs_tol = cfg.get("event_abs_tol", 0.1);
@@ -545,7 +546,7 @@ void snowslide_pde::assemble_jacobian()
     }
 }
 
-bool snowslide_pde::advance(mesh& domain, Field& state, double step, double balance_tol, ResidualStage start)
+bool snowslide_pde::advance(mesh& domain, Field& state, double step, double balance_tol, bool tail, ResidualStage start)
 {
     trial.resize(state.size());
     candidate.resize(state.size());
@@ -560,7 +561,19 @@ bool snowslide_pde::advance(mesh& domain, Field& state, double step, double bala
     double norm = residual(domain, state, trial, step, undershoot_weight, start);
     // Start with a diagonal correction. Local Gauss-Seidel sweeps can then propagate a
     // correction between adjacent cells before paying for a global Newton–GMRES solve.
-    // Every candidate is checked against the same nonlinear mass balance at the chosen interval.
+    // In the tail the weighted maximum can move between wet and dry faces. Let corrections
+    // propagate through the owned stencil before testing how much the global defect fell.
+    // Three local pairs share one frozen Jacobian and require no intermediate halo exchange.
+    const int pairs_per_update = tail && batch_tail_sweeps ? 3 : 1;
+    const int progress_window = tail && batch_tail_sweeps ? 3 : 1;
+    double window_start = norm;
+    enum class Handoff
+    {
+        stalled,
+        slow,
+        limit
+    };
+    auto handoff = Handoff::limit;
     for (int sweep = 0; sweep < 12 && std::isfinite(norm) && norm > balance_tol; ++sweep)
     {
         if (sweep == 0)
@@ -575,10 +588,12 @@ bool snowslide_pde::advance(mesh& domain, Field& state, double step, double bala
         }
         else
         {
-            // During the two sweeps candidate holds SWE increments δm. Solve each row as
+            // During local sweeps candidate holds SWE increments δm. Solve each row as
             // J_ii δm_i = -area_i R_i - sum(J_ij δm_j), using the latest owned increments.
             // Ghost increments are fixed at zero for this local solve. The next full residual
             // exchanges the updated SWE and head gradients and includes every partition-edge flux.
+            if ((sweep - 1) % progress_window == 0)
+                window_start = norm;
             std::fill(candidate.begin(), candidate.end(), 0.);
             const auto relax = [&](size_t i)
             {
@@ -592,16 +607,20 @@ bool snowslide_pde::advance(mesh& domain, Field& state, double step, double bala
                 }
                 candidate[i] = rhs / row.diagonal;
             };
-            for (size_t i = 0; i < state.size(); ++i)
-                relax(i);
-            // Reverse the traversal so either direction of the local face numbering can
-            // pass an increment to its neighbour before candidate is converted back to SWE.
-            for (size_t i = state.size(); i > 0; --i)
-                relax(i - 1);
+            // Each pass solves the same local linear correction with the newest owned
+            // increments. Keep those increments between passes. Only the final candidate
+            // is projected to nonnegative SWE and tested against the full distributed PDE.
+            for (int pair = 0; pair < pairs_per_update; ++pair)
+            {
+                for (size_t i = 0; i < state.size(); ++i)
+                    relax(i);
+                for (size_t i = state.size(); i > 0; --i)
+                    relax(i - 1);
+            }
             for (size_t i = 0; i < state.size(); ++i)
                 candidate[i] = std::max(0., trial[i] + candidate[i]);
             if (timing)
-                ++timing->local_sweeps;
+                timing->local_sweeps += pairs_per_update;
         }
         const double before = norm;
         const double after = residual(domain, state, candidate, step, undershoot_weight);
@@ -612,14 +631,28 @@ bool snowslide_pde::advance(mesh& domain, Field& state, double step, double bala
             norm = residual(domain, state, trial, step, undershoot_weight);
             if (sweep == 0)
                 continue;
+            handoff = Handoff::stalled;
             break;
         }
         trial.swap(candidate);
         norm = after;
-        // Keep an improved iterate even when a local sweep removes less than half the
-        // residual. Use it as Newton's starting point if further correction is needed.
-        if (sweep > 0 && after > 0.5 * before)
+        // Always test convergence after this update. Judge slower but improving updates
+        // over a short window so a single change in the worst face need not trigger GMRES.
+        // The cap of twelve candidate updates includes the initial diagonal correction.
+        if (sweep > 0 && sweep % progress_window == 0 && after > 0.5 * window_start)
+        {
+            handoff = Handoff::slow;
             break;
+        }
+    }
+    if (timing && tail && std::isfinite(norm) && norm > balance_tol)
+    {
+        if (handoff == Handoff::stalled)
+            ++timing->tail_gmres_stalled;
+        else if (handoff == Handoff::slow)
+            ++timing->tail_gmres_slow;
+        else
+            ++timing->tail_gmres_limit;
     }
     for (int iteration = 0; iteration < 30; ++iteration)
     {
@@ -818,15 +851,15 @@ void snowslide_pde::run(mesh& domain)
         else
             tail_weights.clear();
         next = state;
-        bool ok = advance(domain, next, step, balance_tol);
+        bool ok = advance(domain, next, step, balance_tol, tail);
         double error = 0;
         if (ok && adaptive)
         {
             fine = state;
             // The full step and the first half start with identical SWE, so their limited
             // edge-to-mean ratios are identical. The second half needs a fresh reconstruction.
-            ok = advance(domain, fine, step * 0.5, balance_tol, ResidualStage::shared_start) &&
-                 advance(domain, fine, step * 0.5, balance_tol);
+            ok = advance(domain, fine, step * 0.5, balance_tol, tail, ResidualStage::shared_start) &&
+                 advance(domain, fine, step * 0.5, balance_tol, tail);
             if (ok)
             {
                 // Compare mobile SWE and this interval's deposit and export on each face.
@@ -948,12 +981,14 @@ void snowslide_pde::run(mesh& domain)
             "max_seconds total={:.6f} halo={:.6f} ilut={:.6f} seconds_99_99={:.6f} residuals_99_99={} "
             "linear_solves_99_99={} peak_mobile_mm={:.9g} {} gmres_iterations={} gmres_max_iterations={} "
             "gmres_iterations_99_99={} r0_gmres_99_99_s={:.6f} r0_total_s={:.6f} r0_residual_s={:.6f} "
-            "r0_halo_s={:.6f} r0_matrix_s={:.6f} r0_ilut_s={:.6f} r0_gmres_s={:.6f} r0_other_s={:.6f}",
+            "r0_halo_s={:.6f} r0_matrix_s={:.6f} r0_ilut_s={:.6f} r0_gmres_s={:.6f} r0_other_s={:.6f} "
+            "tail_batched_sweeps={} tail_gmres_stalled={} tail_gmres_slow={} tail_gmres_limit={}",
             accepted_steps, rejected_steps, timing->residuals, timing->linear_solves, timing->diagonal_sweeps,
             timing->local_sweeps, maxima[0], maxima[1], maxima[2], maxima[3], residuals_99_99, linear_solves_99_99,
             maxima[4], event_status(), timing->gmres_iterations, timing->gmres_max_iterations, gmres_iterations_99_99,
             gmres_seconds_99_99, local[0], residual_work, timing->halo_seconds, matrix_work, timing->ilut_seconds,
-            timing->gmres_seconds, other_work);
+            timing->gmres_seconds, other_work, batch_tail_sweeps, timing->tail_gmres_stalled, timing->tail_gmres_slow,
+            timing->tail_gmres_limit);
     }
 }
 

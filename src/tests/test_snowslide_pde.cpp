@@ -3,8 +3,10 @@
 #include "snowslide_pde.hpp"
 #include <boost/property_tree/json_parser.hpp>
 #include <gtest/gtest.h>
+#include <initializer_list>
 #include <iterator>
 #include <numeric>
+#include <utility>
 
 namespace
 {
@@ -527,9 +529,10 @@ pt::ptree fan_spec()
     return spec;
 }
 
+using ConfigChanges = std::initializer_list<std::pair<const char*, const char*>>;
 template <typename SnowField>
-void compare_transport_tolerances(pt::ptree spec, config_file cfg, SnowField snow_swe, bool outlet,
-                                  double deposit_tolerance)
+void compare_event_runs(pt::ptree spec, config_file cfg, SnowField snow_swe, bool outlet, double deposit_tolerance,
+                        ConfigChanges changes)
 {
     auto fan = std::make_shared<FanMesh>();
     if (fan->_comm_world.size() > spec.get<int>("mesh.nelem"))
@@ -560,15 +563,15 @@ void compare_transport_tolerances(pt::ptree spec, config_file cfg, SnowField sno
             {(*f)["avalanche_release_swe"_s], (*f)["avalanche_deposit_swe"_s], (*f)["avalanche_export_volume"_s]});
     }
 
-    // Reuse the meteorological-step input. Compare strict versus relaxed active solves,
-    // then change only the tail tolerance. Check every face and the MPI-integrated budget.
-    for (const auto key : {"event_transport_abs_tol", "event_tail_transport_abs_tol"})
+    // Each replay uses the same initial column. Change one setting at a time and
+    // compare every face and the MPI-integrated mass budget with the preceding run.
+    for (const auto& [key, value] : changes)
     {
-        cfg.put(key, 1e-5);
-        snowslide_pde relaxed(cfg);
-        relaxed.global_param = reference.global_param;
-        relaxed.init(domain);
-        relaxed.run(domain);
+        cfg.put(key, value);
+        snowslide_pde replay(cfg);
+        replay.global_param = reference.global_param;
+        replay.init(domain);
+        replay.run(domain);
         double balance = 0., exported = 0., released = 0., max_deposit_difference = 0.;
         for (size_t i = 0; i < fan->size_local_faces(); ++i)
         {
@@ -612,13 +615,17 @@ TEST(SnowSlideEvent, TransportTolerancePreservesTheFanDepositAndOutletBudget)
     cfg.put("event_tail_transport_abs_tol", "invalid");
     EXPECT_THROW({ snowslide_pde invalid(cfg); }, module_error);
     cfg.erase("event_tail_transport_abs_tol");
-    compare_transport_tolerances(
-        spec, cfg, [](mesh_elem f) { return f->cell_global_id == 0 || f->cell_global_id == 2 ? 500. : 0.; }, true, .01);
+    cfg.put("event_tail_batched_sweeps", false);
+    compare_event_runs(spec, cfg, [](mesh_elem f)
+                       { return f->cell_global_id == 0 || f->cell_global_id == 2 ? 500. : 0.; }, true, .01,
+                       {{"event_transport_abs_tol", "1e-5"},
+                        {"event_tail_transport_abs_tol", "1e-5"},
+                        {"event_tail_batched_sweeps", "true"}});
 }
 
 // Opt-in timing case. A connected 672-face valley with a finite hillslope release and a
 // transition from 40 m to 22 m columns exercises the many short steps seen in large bursts.
-TEST(SnowSlideEvent, DISABLED_ConnectedValleyBurst)
+void replay_connected_valley(double scale, config_file cfg, double deposit_tolerance, ConfigChanges changes)
 {
     constexpr int nx = 28, ny = 12;
     std::vector<int> xs{0};
@@ -631,12 +638,14 @@ TEST(SnowSlideEvent, DISABLED_ConnectedValleyBurst)
         const double x = (coordinate++)->second.get_value<double>();
         const double y = (coordinate++)->second.get_value<double>() - 220.;
         coordinate->second.put_value(1700. - .78 * std::min(x, 440.) - .14 * std::max(x - 440., 0.) + .001 * (y * y));
+        if (scale != 1.)
+            for (auto& v : vertex.second)
+                v.second.put_value(scale * v.second.get_value<double>());
     }
-    config_file cfg;
     cfg.put("event_step", 8.);
     cfg.put("release_profile", "chm_vionnet_2021");
     cfg.put("log_timing", true);
-    compare_transport_tolerances(
+    compare_event_runs(
         spec, cfg,
         [](mesh_elem f)
         {
@@ -646,7 +655,30 @@ TEST(SnowSlideEvent, DISABLED_ConnectedValleyBurst)
                 return capacity + (1250. + 180. * std::sin(ix + .2 * iy));
             return .75 * capacity;
         },
-        false, .1);
+        false, deposit_tolerance, changes);
+}
+
+TEST(SnowSlideEvent, DISABLED_ConnectedValleyBurst)
+{
+    replay_connected_valley(1., {}, .1,
+                            {{"event_transport_abs_tol", "1e-5"}, {"event_tail_transport_abs_tol", "1e-5"}});
+}
+
+TEST(SnowSlideEvent, DISABLED_ConnectedValleyTail)
+{
+    // Scale all three coordinates together to retain the release slopes while raising
+    // the event mass to about 4.61 billion kg. The smallest triangle was 440 m².
+    constexpr double scale = 5.16064367;
+    config_file cfg;
+    cfg.put("event_transport_abs_tol", 1e-5);
+    cfg.put("event_tail_transport_abs_tol", 1e-5);
+    cfg.put("event_tail_batched_sweeps", false);
+    cfg.put("event_tail_rel_tol", 0.);
+    for (double target_kg : {57.5541275, 46084.3332})
+    {
+        cfg.put("event_tail_abs_tol", target_kg / (440. * scale * scale));
+        replay_connected_valley(scale, cfg, 1., {{"event_tail_batched_sweeps", "true"}});
+    }
 }
 
 TEST(SnowSlideEvent, DepositDensityUsesTheReceivingColumnAndSurvivesTheHandoff)

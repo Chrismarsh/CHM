@@ -86,6 +86,8 @@ class snowslide_pde : public module_base
     {
         size_t residuals{}, linear_solves{}, diagonal_sweeps{}, local_sweeps{};
         size_t gmres_iterations{};
+        // Count tail implicit advances entering GMRES once, classified by the local sweep exit.
+        size_t tail_gmres_stalled{}, tail_gmres_slow{}, tail_gmres_limit{};
         int gmres_max_iterations{};
         double residual_seconds{}, halo_seconds{}, linear_seconds{}, ilut_seconds{}, gmres_seconds{};
     };
@@ -107,7 +109,7 @@ class snowslide_pde : public module_base
     void assemble_jacobian();
     void exchange_halo(mesh& domain, std::initializer_list<uint64_t> fields);
     // Advance transport and then settling over one event interval. Only a converged solve updates state.
-    bool advance(mesh& domain, Field& state, double step, double balance_tol,
+    bool advance(mesh& domain, Field& state, double step, double balance_tol, bool tail,
                  ResidualStage start = ResidualStage::new_substep);
     std::vector<Cell> cells;
     std::vector<Surface> surfaces;
@@ -122,5 +124,5 @@ class snowslide_pde : public module_base
     double max_step, min_step, abs_tol, rel_tol, active_transport_tol, tail_transport_tol;
     std::optional<double> tail_max_step;
     double tail_abs_tol, tail_rel_tol{1e-8}, min_land_area{};
-    bool adaptive, reserve_drift_erosion, wet_dry;
+    bool adaptive, batch_tail_sweeps, reserve_drift_erosion, wet_dry;
 };
