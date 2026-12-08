@@ -101,13 +101,17 @@ the implicit solve the edge-to-mean ratio stays fixed and multiplies the
 current donor mean. A face starting dry uses its current mean as it fills.
 Every trial updates the mobile SWE, total head, flux direction and corrected
 edge slopes. The stationary surface stays fixed within the substep.
-The solver first tries diagonal updates and checks the full
-nonlinear residual across all MPI ranks. If these updates converge slowly, the
-solver switches to damped Newton using PBSM's one-layer nearest-neighbour graph,
-Belos GMRES and Ifpack2 ILUT. Both paths use a residual tolerance of
+The solver tries a diagonal update followed, when needed, by forward and
+backward Gauss–Seidel sweeps over each rank's local Jacobian rows. It checks
+each update against the full nonlinear residual across all ranks. If these
+corrections converge slowly, it switches to damped Newton using PBSM's
+one-layer nearest-neighbour graph, Belos GMRES and Ifpack2 ILUT. Both paths use a residual tolerance of
 :math:`10^{-9}` mm SWE and recover the accepted mass from the edge fluxes.
 Each residual evaluation exchanges mobile SWE and surface elevation together,
-then exchanges both reconstructed gradient components together.
+then exchanges both reconstructed gradient components together. A dry cell
+can reuse its previous zero residual and Jacobian row while all adjacent cells
+stay dry and the gradients on both sides of every edge remain identical.
+Each new substep rebuilds the coefficients.
 
 After transport a fraction :math:`q=1-\exp(-\Delta s)` of the mobile layer
 can settle. Let :math:`G` be the accessible downhill head grade (m/m).
@@ -174,12 +178,17 @@ One CHM call runs a released event to completion. The solver advances a
 dimensionless event clock within that CHM timestep. The first trial interval is
 ``event_step`` (default 0.25). It also caps the interval until 90% of the
 released mass has settled or left the domain. With ``adaptive`` enabled (default),
-subsequent intervals can grow by up to a factor of two per accepted step,
-up to ``event_tail_max_step`` (default: the larger of 1024 and ``event_step``).
-Set both options to the same value to keep one cap throughout the event.
+subsequent intervals can grow by up to a factor of two per accepted step.
+After 90% has settled or exited, the automatic ceiling starts at the larger
+of 1024 and ``event_step``. When an accepted interval reaches that ceiling and
+the error estimate permits growth, the ceiling doubles. This allows a slowly
+draining track to complete at the selected mass and per-face error tolerances.
+Set ``event_tail_max_step`` to impose a fixed tail ceiling. Setting it equal
+to ``event_step`` keeps one cap throughout the event.
 
 At every adaptive interval, compare one full step against two half steps from
-the same initial state. For mobile SWE, the step's deposition and the step's
+the same initial state. The full step and first half step share the initial
+limited mobile-SWE reconstruction. For mobile SWE, the step's deposition and the step's
 export per unit area, take the maximum across faces and fields of
 
 .. math::
@@ -200,10 +209,11 @@ Each positive release takes at least one accepted interval. The event then
 settles the remaining mobile mass in place and checks the water budget when
 either of these conditions holds:
 
-* Remaining mass is at most :math:`10^{-8}` of released mass.
+* Remaining mass as a fraction of released mass is at most
+  ``event_tail_rel_tol`` (default :math:`10^{-8}`).
 * Remaining mass in kg divided by the smallest land-face plan area in m² is
   at most ``event_tail_abs_tol`` in mm SWE. This defaults to ``event_abs_tol``
-  (0.1 mm). Set it to zero to use only the relative mass criterion.
+  (0.1 mm). Either stopping tolerance can be zero when the other is positive.
 
 The second condition bounds the effect of stopping on any one face in this
 event, even if all remaining snow would have reached that face. The maximum
@@ -211,9 +221,17 @@ change in total boundary export is the remaining mass. This lets a nearly
 level track finish once even its most concentrated possible deposit is below
 the selected SWE tolerance.
 
+For example, ``event_tail_rel_tol = 0.0001`` allows the event to finish when
+99.99% of released mass has settled or exited. The model deposits the remaining
+mobile snow on its current faces and conserves total mass. This fraction
+controls how much mass can change location if routing continues. A small
+basin-wide fraction can still contribute a substantial deposit to one face.
+``event_rel_tol`` controls the accuracy of individual substeps.
+
 Set ``config.snowslide_pde.log_timing`` to ``true`` to write one timing line
 on rank zero per completed CHM timestep. It reports accepted and rejected event steps,
-residual evaluations, diagonal sweeps and linear solves. The total module time, time in
+residual evaluations, diagonal updates, pairs of local Gauss–Seidel sweeps
+(``local_sweeps``) and global linear solves. The total module time, time in
 event halo exchanges, and time computing the ILUT
 factors are each reported in seconds on the slowest rank for that measurement.
 The log includes elapsed dimensionless event time, the next trial interval,
@@ -221,7 +239,10 @@ the current ceiling (``step_limit``), the largest accepted interval
 (``largest_step``), the fraction of accepted steps taken at their active
 ceiling (``cap_fraction``), and the first accepted step
 at which 99.99% of the release had settled or left the mesh (``step_99_99``
-is zero if that milestone was never reached). Progress lines at 1,000 and
+is zero if that milestone was never reached). ``seconds_99_99`` reports wall
+time to that milestone, or zero when it was never reached. ``peak_mobile_mm``
+reports the largest mobile SWE on any face just before the final in-place
+deposit. Progress lines at 1,000 and
 10,000 trials report the same event state, including released, remaining and
 stopping masses in kg. ``rejected_accuracy`` counts failed full-step versus
 half-step comparisons. ``rejected_implicit`` counts trials in which one of

@@ -40,6 +40,8 @@ class snowslide_pde : public module_base
         double& head;
         double& gx;
         double& gy;
+        double last_gx{}, last_gy{};
+        bool was_dry{}, unchanged_dry{};
     };
     static constexpr size_t exterior = std::numeric_limits<size_t>::max();
     // neighbour indexes surfaces, which includes ghost faces. The exterior sentinel marks a domain edge.
@@ -75,18 +77,24 @@ class snowslide_pde : public module_base
     };
     struct EventTiming
     {
-        size_t residuals{}, linear_solves{}, diagonal_sweeps{};
+        size_t residuals{}, linear_solves{}, diagonal_sweeps{}, local_sweeps{};
         double halo_seconds{}, ilut_seconds{};
     };
     using Field = std::vector<State>;
+    enum class ResidualStage
+    {
+        iterate,
+        new_substep,
+        shared_start
+    };
     // Each evaluation replaces the flux diagnostics and Jacobian coefficients for the trial state.
     double residual(mesh& domain, const Field& initial, const std::vector<double>& trial, double step,
-                    bool start_substep = false);
+                    ResidualStage stage = ResidualStage::iterate);
     void reconstruct_mobile(mesh& domain);
     void assemble_jacobian();
     void exchange_halo(mesh& domain, std::initializer_list<uint64_t> fields);
     // Advance transport and then settling over one event interval. Only a converged solve updates state.
-    bool advance(mesh& domain, Field& state, double step);
+    bool advance(mesh& domain, Field& state, double step, ResidualStage start = ResidualStage::new_substep);
     std::vector<Cell> cells;
     std::vector<Surface> surfaces;
     std::vector<double> trial, candidate;
@@ -95,7 +103,8 @@ class snowslide_pde : public module_base
     std::unique_ptr<math::LinearAlgebra::NearestNeighborProblem> problem;
     snowslide::Profile profile;
     double mobility, shelter_length, mobile_density, deposit_density, dry_density, wet_density, multiplier, exponent;
-    double max_step, tail_max_step, min_step, abs_tol, rel_tol;
-    double tail_abs_tol, min_land_area{};
+    double max_step, min_step, abs_tol, rel_tol;
+    std::optional<double> tail_max_step;
+    double tail_abs_tol, tail_rel_tol{1e-8}, min_land_area{};
     bool adaptive, reserve_drift_erosion, wet_dry;
 };
