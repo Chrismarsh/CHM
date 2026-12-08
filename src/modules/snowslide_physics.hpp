@@ -26,6 +26,8 @@ inline double paper_depth(double degrees)
     return std::lerp(depths[i], depths[i + 1], index - i);
 }
 
+// Preserve snow_slide's CHM/Vionnet calibration. Evaluate the power law in degrees, project it
+// onto the slope normal, then apply canopy protection and the 20 m upper bound.
 inline double chm_depth(double radians, double canopy, double coefficient, double exponent)
 {
     const double degrees = radians * 180.0 / std::numbers::pi;
@@ -62,7 +64,8 @@ inline Release release(Profile profile, double radians, double vegetation, doubl
     const double cosine = std::max(0.001, std::cos(radians));
     const double degrees = radians * 180.0 / std::numbers::pi;
     const bool paper = profile == Profile::bernhardt_schulz;
-    // Avoid converting a steep-slope SWE floor to depth with a fixed snow density.
+    // Each calibration uses its own depth convention. Use the donor's SWE per metre of that
+    // depth to find the release mass. The Bernhardt-Schulz 50 mm floor is already in SWE.
     const double normal_density = normal > 0 ? mass / normal : deposit_density;
     const double vertical_density = vertical > 0 ? mass / vertical : deposit_density * cosine;
     const double normal_cap = paper ? 0.0 : chm_depth(radians, vegetation, coefficient, exponent);
@@ -70,8 +73,12 @@ inline Release release(Profile profile, double radians, double vegetation, doubl
     const double capacity = paper ? std::max(50.0, vertical_cap * vertical_density) : normal_cap * normal_density;
     const bool eligible = !paper || radians > 25.0 * std::numbers::pi / 180.0;
     const double moved = eligible ? std::max(0.0, mass - capacity) : 0.0;
+    // Removing the same fraction of both depths preserves the bulk density of the retained pack.
     const double fraction = mass > 0 ? moved / mass : 0.0;
     const double vertical_left = vertical * (1.0 - fraction);
+    // Incoming snow fills the remaining depth at the receiving density. Convert the paper
+    // profile's vertical room to slope-normal metres before converting to SWE. At or below
+    // its 25-degree release threshold, that profile allows unlimited deposition.
     double room = (normal_cap - normal * (1.0 - fraction)) * deposit_density;
     if (paper)
     {
@@ -87,11 +94,14 @@ struct Flux
     double value, donor_derivative, neighbour_derivative;
 };
 
-// Positive out of i. The Jacobian holds the nonorthogonal correction fixed.
+// Across this edge the SWE flux is positive out of i. Transmissibility times head drop is swept
+// plan area per unit event time. Its sign selects the face supplying the mobile SWE.
 inline Flux edge_flux(double mi, double mj, double head_drop, double transmissibility, double mobile_density)
 {
     const double velocity = transmissibility * head_drop;
     const double upwind = velocity >= 0.0 ? mi : mj;
+    // Both heads depend on mobile SWE through m/rho. Their derivatives enter with opposite signs.
+    // Linearize with the current upwind choice and freeze the limited nonorthogonal correction.
     const double pressure = transmissibility * upwind / mobile_density;
     return {velocity * upwind, std::max(0.0, velocity) + pressure, std::min(0.0, velocity) - pressure};
 }
@@ -104,6 +114,8 @@ inline double deposit(double mobile, double settling_fraction, double room, doub
     const double exposed = std::clamp(mobile_density * outward_head_drop, 0., mobile);
     const double sheltered_settling = settling_fraction * (mobile - exposed);
     const double capacity_settling = std::min(settling_fraction * mobile, std::max(0., room));
+    // Sheltered snow can settle even on a full track. It also counts toward any room still
+    // available, so adding these two amounts would count some of the same snow twice.
     return std::max(sheltered_settling, capacity_settling);
 }
 } // namespace snowslide

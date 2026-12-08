@@ -280,6 +280,8 @@ void FSM::run(mesh_elem& face)
     const auto transfer = snow_redistribution::read(*this, face);
     float trans = -transfer.incoming() / dt; // native FSM deposition rate is negative
     float rhod = transfer.incoming_density();
+    // FSM has one signed transport rate. Remove avalanche release and any concurrent wind
+    // erosion from the old layers first, leaving that rate free to carry the gross deposit.
     if (transfer.release > 0 || (transfer.deposit > 0 && transfer.wind < 0))
     {
         if (!d.erode(transfer.erosion(), parameters_rgr0_))

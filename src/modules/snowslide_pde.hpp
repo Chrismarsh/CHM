@@ -9,8 +9,16 @@
 #include <optional>
 
 /** \ingroup modules snow
- * Conservative finite-volume transport of mobile avalanche snow. Configuration, units,
- * and release-profile references are in docs/snowslide_pde.rst.
+ * Once per CHM timestep each eligible face releases the SWE above its holding threshold.
+ * The event transports and settles that inventory on a dimensionless clock until its remaining
+ * mobile mass meets the stopping criterion. The column receives the gross release and deposit.
+ *
+ * With mobile SWE m, stationary surface elevation B and mobile density rho, the flux is
+ * -ell * m * grad(B) - (ell * m/rho) * grad(m). The first term carries snow downslope.
+ * The second spreads mobile snow with effective diffusivity ell * m/rho (m² per unit event time).
+ * Both scale with mobility_length_m (ell).
+ * On uniform grade g with negligible mobile-depth gradients and unrestricted settling,
+ * ell * g is the horizontal e-folding travel distance. See docs/snowslide_pde.rst for calibration.
  */
 class snowslide_pde : public module_base
 {
@@ -34,6 +42,7 @@ class snowslide_pde : public module_base
         double& gy;
     };
     static constexpr size_t exterior = std::numeric_limits<size_t>::max();
+    // neighbour indexes surfaces, which includes ghost faces. The exterior sentinel marks a domain edge.
     struct Edge
     {
         size_t neighbour = exterior;
@@ -47,10 +56,13 @@ class snowslide_pde : public module_base
         bool outlet{}, water{};
         snowslide::Release source{};
     };
+    // One owned face. Deposited and exported SWE accumulate from the start of this event.
     struct State
     {
         double mobile{}, deposited{}, exported{}; // kg/m2
     };
+    // swe is the transport imbalance per unit plan area (kg/m²). The matrix stores approximate
+    // derivatives of the area-integrated imbalance. export_rate is outward SWE per unit event time.
     struct ResidualRow
     {
         double swe{}, export_rate{}, diagonal{};
@@ -67,6 +79,7 @@ class snowslide_pde : public module_base
     double residual(mesh& domain, const Field& initial, const std::vector<double>& trial, double step);
     void assemble_jacobian();
     void exchange_halo(mesh& domain, std::initializer_list<uint64_t> fields);
+    // Advance transport and then settling over one event interval. Only a converged solve updates state.
     bool advance(mesh& domain, Field& state, double step);
     std::vector<Cell> cells;
     std::vector<Surface> surfaces;

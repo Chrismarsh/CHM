@@ -165,6 +165,8 @@ void Crocus::run(mesh_elem& face)
                                               ". With PBSM3D, enable reserve_drift_erosion on the avalanche module.");
     if (pending < old_pending)
     {
+        // erode() draws from unlayered snow first. Reduce both trace stores by the same
+        // fraction and scale transported depth along with mass to preserve its saved density.
         const float keep = pending / old_pending;
         pending_[i] *= keep;
         trace_mass *= keep;

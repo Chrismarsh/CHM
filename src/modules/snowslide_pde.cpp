@@ -82,6 +82,8 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
         optional("Sliq[0]");
     multiplier = cfg.get("avalache_mult", 3178.4);
     exponent = cfg.get("avalache_pow", -1.998);
+    // event_step is the first trial interval and the ordinary ceiling on the dimensionless
+    // event clock. The CHM timestep determines when a new release is evaluated.
     max_step = cfg.get("event_step", 0.25);
     tail_max_step = cfg.get("event_tail_max_step", std::max(1024.0, max_step));
     min_step = cfg.get("min_event_step", 1e-5);
@@ -180,6 +182,8 @@ void snowslide_pde::init(mesh& domain)
             const auto tangent = displacement(a, b, geographic, lat);
             const auto to_a = displacement(f->center(), a, geographic, lat);
             const auto to_b = displacement(f->center(), b, geographic, lat);
+            // Interior fluxes use the two face centres. At the boundary, project the vector
+            // from this centre to the edge midpoint onto the outward normal. All lengths are horizontal metres.
             const XY delta = n != nullptr ? displacement(f->center(), n->center(), geographic, lat)
                                           : XY{(to_a.x + to_b.x) * 0.5, (to_a.y + to_b.y) * 0.5};
             auto& e = c.edges[j];
@@ -206,6 +210,8 @@ void snowslide_pde::init(mesh& domain)
                     add_surface(n);
                 e.neighbour = it->second;
             }
+            // Retain the tangential part of the centre displacement so the flux can remove
+            // its contribution to the head difference on a nonorthogonal triangle pair.
             e.offset_x = delta.x - e.normal_distance * normal.x;
             e.offset_y = delta.y - e.normal_distance * normal.y;
             if (surfaces[e.neighbour].mobile < 0)
@@ -229,6 +235,8 @@ void snowslide_pde::init(mesh& domain)
             }
             else if (trace > 0.)
             {
+                // At a narrow boundary the available neighbours can lie along one line.
+                // Fit the resolved slope along that line without dividing by a near-zero determinant.
                 e.grad_x /= trace;
                 e.grad_y /= trace;
             }
@@ -260,6 +268,9 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
 {
     if (timing)
         ++timing->residuals;
+    // The unknown is end-of-substep mobile SWE on each face. Recompute the mobile thickness and
+    // routing slope at each trial. Retained snow and previously settled deposits stay fixed during
+    // this solve. Deposit depth is slope-normal, while m/mobile_density is vertical.
     for (size_t i = 0; i < cells.size(); ++i)
     {
         const auto& c = cells[i];
@@ -270,6 +281,8 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
     }
     exchange_halo(domain, {mobile_key, head_key});
 
+    // Each owner now has the neighbouring trial heads for its gradient fit. Exchange those
+    // fitted gradients before evaluating a shared edge so both ranks use the same pair.
     for (size_t i = 0; i < cells.size(); ++i)
     {
         auto& f = surfaces[i];
@@ -305,6 +318,8 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
             {
                 if (c.outlet)
                 {
+                    // Only a marked exterior edge can export. Clamp the extrapolated drop at
+                    // zero because there is no mobile inventory to draw from outside the mesh.
                     const double drop = std::max(0., f.gx * e.offset_x + f.gy * e.offset_y);
                     const double speed = e.transmissibility * drop;
                     row.export_rate += speed * trial[i] / c.area;
@@ -316,6 +331,8 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
             const auto& n = surfaces[e.neighbour];
             if (n.mobile < 0.)
                 continue;
+            // Project the head drop onto the edge normal, then bound it by the available slope
+            // estimates. Exchanging i and j reverses the flux, so interior transfers cancel in the budget.
             const double gx = 0.5 * (f.gx + n.gx), gy = 0.5 * (f.gy + n.gy);
             const double drop = f.head - n.head;
             const double skew = gx * e.offset_x + gy * e.offset_y;
@@ -327,6 +344,8 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
             row.diagonal += step * flux.donor_derivative;
             row.off_diagonal[j] = step * flux.neighbour_derivative;
         }
+        // Backward Euler balances the change in storage against outward interior and boundary
+        // fluxes, all expressed as kg/m² over this interval. Settling follows transport in advance().
         row.swe = (trial[i] - initial[i].mobile) + step * (net / c.area + row.export_rate);
         worst = std::max(worst, std::isfinite(row.swe) ? std::abs(row.swe) : std::numeric_limits<double>::infinity());
     }
@@ -335,6 +354,9 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
 
 void snowslide_pde::assemble_jacobian()
 {
+    // Solve J delta_m = -area * row.swe on PBSM's one-layer nearest-neighbour graph.
+    // Holding the gradient correction fixed keeps J on that graph. residual() still
+    // reconstructs the full limited flux when testing each proposed update.
     problem->zeroSystem();
     for (size_t i = 0; i < cells.size(); ++i)
     {
@@ -387,13 +409,16 @@ bool snowslide_pde::advance(mesh& domain, Field& state, double step)
     {
         if (norm <= newton_tol)
         {
-            // Recover the accepted inventory from the common edge fluxes. This prevents Krylov
-            // residuals from accumulating as a distributed mass source over many substeps.
+            // trial - row.swe equals the starting SWE minus the integrated net outward flux.
+            // Using this balance keeps the nonlinear solve tolerance from becoming a mass
+            // source or sink over many faces and substeps.
             bool invalid = false;
             for (size_t i = 0; i < state.size(); ++i)
                 invalid |= trial[i] - residual_rows[i].swe < -newton_tol;
             if (global_max(domain, invalid) > 0)
                 return false;
+            // Unit-rate settling on the dimensionless event clock gives 1 - exp(-step).
+            // Keep this deposit on the face so it raises the stationary surface in the next substep.
             const double settling_fraction = -std::expm1(-step);
             for (size_t i = 0; i < state.size(); ++i)
             {
@@ -418,6 +443,8 @@ bool snowslide_pde::advance(mesh& domain, Field& state, double step)
             return false;
         const auto update = problem->getSolutionView();
         bool accepted = false;
+        // All ranks try the same damping factor until the global residual decreases.
+        // Clip negative SWE within newton_tol to zero and reject larger undershoots.
         for (double damping = 1.0; damping >= 1.0 / 4096.0; damping *= 0.5)
         {
             bool invalid = false;
@@ -475,6 +502,8 @@ void snowslide_pde::run(mesh& domain)
             invalid = true;
             continue;
         }
+        // Choose the receiving density once per event, using initial surface wetness when requested
+        // and available. This density sets the storage, settled surface and column increment.
         c.deposit_density = deposit_density;
         if (use_liquid && swe > 0 && normal > 0)
         {
@@ -484,6 +513,8 @@ void snowslide_pde::run(mesh& domain)
         }
         if (reserve_drift_erosion && swe > 0)
         {
+            // Reserve the donor SWE already claimed by wind. Positive drift enters the column
+            // separately and becomes available for release on a later CHM timestep.
             const double drift = (*f)["drift_mass"_s]; // kg/m² per CHM step, numerically equal to mm SWE
             if (!is_nan(drift))
                 snowslide::reserve_wind_erosion(drift, swe, normal, vertical);
@@ -496,8 +527,9 @@ void snowslide_pde::run(mesh& domain)
     if (global_max(domain, invalid) > 0)
         CHM_THROW_EXCEPTION(module_error, "snowslide_pde received inconsistent SWE or snow depth");
     released = global_sum(domain, released);
-    // Even if every remaining kilogram reached the smallest land face, its additional
-    // deposit could be at most remaining / min_land_area mm SWE for this event.
+    // Either a small fraction of the release or an absolute SWE bound can end the event.
+    // Even if all remaining snow reached the smallest land face, its additional deposit
+    // would be at most remaining / min_land_area mm SWE.
     const double target_mass = std::max(released * 1e-8, tail_abs_tol * min_land_area);
     double remaining = released, step = max_step;
     double event_time = 0., step_limit = max_step, largest_step = 0.;
@@ -536,6 +568,8 @@ void snowslide_pde::run(mesh& domain)
                 SPDLOG_INFO("[snowslide_pde] in progress accepted={} rejected={} {}", accepted_steps, rejected_steps,
                             event_status());
         }
+        // Start both integrations from the last accepted state. A failed transport solve or
+        // accuracy check discards the whole trial, including its deposits and outlet export.
         next = state;
         bool ok = advance(domain, next, step);
         double error = 0;
@@ -545,6 +579,9 @@ void snowslide_pde::run(mesh& domain)
             ok = advance(domain, fine, step * 0.5) && advance(domain, fine, step * 0.5);
             if (ok)
             {
+                // Compare mobile SWE and this interval's deposit and export on each face.
+                // Subtract prior totals so a large earlier deposit cannot mask an error in the new one.
+                // The worst scaled error across ranks decides whether to keep the two-half-step result.
                 for (size_t i = 0; i < state.size(); ++i)
                 {
                     auto scaled = [&](double a, double b)
@@ -589,7 +626,8 @@ void snowslide_pde::run(mesh& domain)
             // Step doubling still checks every receiving face and outlet on every trial.
             if (remaining <= 0.1 * released)
                 step_limit = tail_max_step;
-            // Keep a successful retry from immediately regrowing to the interval that just failed.
+            // Step doubling for this first-order update estimates a local error proportional to step².
+            // The square root rescales the next interval. After a retry, allow growth only on a later step.
             const double growth = std::clamp(0.9 / std::sqrt(std::max(1e-12, error)), 0.5, retrying ? 1.0 : 2.0);
             step = std::clamp(step * growth, min_step, step_limit);
         }
@@ -610,6 +648,9 @@ void snowslide_pde::run(mesh& domain)
     {
         auto f = domain->face(i);
         const auto& c = cells[i];
+        // The legacy fields are signed volumes per face (m³ of water and bulk snow).
+        // Publish gross SWE as well so a column can erode old snow and add denser or lighter
+        // debris even when released and deposited mass happen to cancel.
         const double mass = c.area * (state[i].deposited - c.source.mass) / 1000.0;
         const double depth = c.area * (state[i].deposited / c.deposit_density - c.source.normal_removed);
         (*f)["maxDepth"_s] = c.source.max_depth;
