@@ -43,6 +43,14 @@ namespace Atmosphere {
     double corr_precip_slope(double p, double slope);
 
     double saturatedVapourPressure(const double& T);
-}
 
+/// Density of air. Returns as kg/m^3
+double air_density(
+    /// Pascals
+    double p,
+    /// Kelvin
+    double T,
+    /// Pascals
+    double e);
 
+} // namespace Atmosphere
