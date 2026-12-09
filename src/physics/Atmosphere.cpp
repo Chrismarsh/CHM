@@ -54,11 +54,6 @@ namespace Atmosphere
         return p;
     }
 
-    /**
-    * @brief Saturated vapour pressure
-    * @param T air temperature (K)
-    * @return Saturated vapour pressure (Pa)
-    */
     double saturatedVapourPressure(const double& T)
     {
         double TA = T - 273.15;
@@ -78,5 +73,18 @@ namespace Atmosphere
         }
         return Es;
     }
+    double saturation_vapour_pressure_slope(const double T)
+    {
+        if (T > 0.0)
+            return (2504.0*exp(17.27 * T/(T+237.3)) / pow(T+237.3,2));
 
+        return (3549.0*exp( 21.88 * T/(T+265.5)) / pow(T+265.5,2));
+    }
+
+    double air_density(const double T, const double p, const double v)
+    {
+        constexpr double R0 = 2870;
+        const double result =  1E4 * p / (R0 * (273.15 + T)) * (1.0 - 0.379 * (v / p)); //
+        return result;
+    } // namespace Atmosphere
 }
