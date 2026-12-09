@@ -165,3 +165,34 @@ TEST_F(InterpTest,interpolation_class_static_size2)
 
 
 }
+
+TEST_F(InterpTest, spline_falls_back_for_off_axis_query)
+{
+    // A unit pulse at the centre of five evenly spaced stations on the x-axis.
+    // The off-axis spline amplifies the pulse although the matrix has full rank.
+    std::vector<boost::tuple<double, double, double>> points = {
+        {-100., 0., 0.}, {-50., 0., 0.}, {0., 0., 1.}, {50., 0., 0.}, {100., 0., 0.},
+    };
+    auto query = boost::make_tuple(0., 500., 0.);
+    thin_plate_spline spline(points.size());
+    inv_dist idw;
+    EXPECT_DOUBLE_EQ(spline(points, query), idw(points, query));
+
+    // Each field at the same locations should take the same geometric fallback.
+    points.front().get<2>() = 10.;
+    points[2].get<2>() = 0.;
+    EXPECT_DOUBLE_EQ(spline(points, query), idw(points, query));
+}
+
+TEST_F(InterpTest, spline_handles_coincident_stations_after_stencil_change)
+{
+    std::vector<boost::tuple<double, double, double>> points = {{0, 0, 1}, {50, 0, 2}, {0, 50, 3}};
+    auto query = boost::make_tuple(20., 20., 0.);
+    thin_plate_spline spline(points.size());
+    inv_dist idw;
+    spline(points, query);
+    points[1] = points[0];
+    EXPECT_DOUBLE_EQ(spline(points, query), idw(points, query));
+    query = points.back();
+    EXPECT_DOUBLE_EQ(spline(points, query), 3.);
+}

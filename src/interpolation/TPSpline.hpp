@@ -66,8 +66,8 @@ private:
     typedef Eigen::Matrix<double,Eigen::Dynamic, Eigen::Dynamic> MatrixXXd;
 
     MatrixXXd A ;
-    VectorXd b; // known values - constant value of 0 goes in b[size-1]
-    VectorXd x;
+    VectorXd b; // query basis vector, with the constant at index 0
+    VectorXd x; // station weights followed by the constraint multiplier
 
     Eigen::FullPivLU< Eigen::Matrix<double,Eigen::Dynamic, Eigen::Dynamic> > lu;
     double pi;
