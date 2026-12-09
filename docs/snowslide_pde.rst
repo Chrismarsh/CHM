@@ -25,9 +25,8 @@ reads the previous snow-column state, and Snobal consumes its increment once.
        }
    }
 
-Use the registered name of a coupled column module, ``snobal``, ``FSM`` or
-``Crocus``. The Lehning SNOWPACK 3.7 adapter accepts blowing-snow drift only.
-SnowSlide saves pending gross transfers,
+Use the registered column name ``snobal``, ``FSM``, ``Crocus`` or
+``Lehning_snowpack``. SnowSlide saves pending gross transfers,
 their density, and the cumulative volume changes in checkpoints. Older
 SnowSlide checkpoints deliver their pending transfer through the signed volumes.
 
@@ -159,9 +158,10 @@ remaining holding capacity, the settled snow surface, and the column update.
   for a snow-covered face with zero retained surface liquid water or
   ``wet_deposit_density`` (500 kg/m³) for positive water. Bare faces and missing
   liquid-water data use ``deposit_density``. SnowSlide reads ``Sliq[0]`` once at
-  the start of the event. FSM and Crocus supply the retained water in their
-  top layer. Snobal apportions retained liquid by the surface layer's share of
-  total snow thickness, as in its refreezing calculation. Receiving-pack
+  the start of the event. FSM, Crocus and Lehning SNOWPACK supply the
+  retained water in their top layer. SNOWPACK includes preferential-flow water.
+  Snobal apportions retained liquid by the surface layer's share of total
+  snow thickness, as in its refreezing calculation. Receiving-pack
   wetness is an experimental proxy for avalanche-debris wetness.
 
 Each column removes gross avalanche release and wind erosion from the old pack.
@@ -171,6 +171,12 @@ added thickness is :math:`m_a/\rho_a + m_w/\rho_w` and its density is total
 incoming mass divided by that thickness. Wind deposition uses 300 kg/m³
 (Snobal uses its configured ``drift_density``). Atmospheric snowfall and rain
 retain their own inputs.
+
+With SnowSlide enabled, Lehning SNOWPACK 3.7 removes the prescribed mass from
+the old surface downward, even when release and deposition occur on the same
+face. It creates the incoming snow layers at the combined deposit density,
+then processes precipitation with its original rain fraction. With PBSM3D
+alone, SNOWPACK uses its existing wind-drift and precipitation treatment.
 
 Event timing and boundaries
 ---------------------------

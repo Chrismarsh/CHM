@@ -1,8 +1,9 @@
-"""Run a closed two-face avalanche event with each coupled snow column.
+"""Run a closed two-face avalanche event with each production snow column.
 
 Usage: python check_columns.py /path/to/CHM
 """
 import argparse
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -12,6 +13,15 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "crocus"))
 from check_restart import inputs, run, write_json
+
+
+def run_column(directory, chm, config):
+    write_json(directory / "config.json", config)
+    run([chm, "-f", "config.json"], directory)
+    # CHM can flush partial output and return success after a module exception.
+    logs = directory / config["output"]["output_dir"] / "logs_"
+    for log in logs.glob("*.log"):
+        assert "Exception at timestep" not in log.read_text(), f"Column run failed in {log}"
 
 
 def event(directory, chm, column, settings):
@@ -29,13 +39,12 @@ def event(directory, chm, column, settings):
                    "variables": ["avalanche_deposit_density", "avalanche_release_swe", "avalanche_deposit_swe",
                                  "snowdepthavg", "swe", "Sliq[0]"]}},
     }
-    if column == "snobal":
+    if column in ("snobal", "Lehning_snowpack"):
         config["modules"].append("Richard_albedo")
         config["remove_depency"]["Richard_albedo"] = column
     directory.mkdir()
     inputs(directory)
-    write_json(directory / "config.json", config)
-    run([chm, "-f", "config.json"], directory)
+    run_column(directory, chm, config)
     with netCDF4.Dataset(directory / "out" / "columns.nc") as f:
         values = {k: np.ma.filled(f[k][:], np.nan) for k in config["output"]["ugrid"]["variables"]}
     assert values["swe"].shape == (10, 2) and np.isfinite(values["swe"]).all(), column
@@ -45,12 +54,35 @@ def event(directory, chm, column, settings):
     return values
 
 
+def check_snowpack_restart(directory, chm):
+    # The 15:00 rain leaves one wet receiver and one bare face. SnowSlide runs
+    # before SNOWPACK on resume, so its first density selection must use the checkpoint.
+    config = json.loads((directory / "config.json").read_text())
+    config["option"]["enddate"] = "20200102T150000"
+    config["output"]["output_dir"] = "before_restart"
+    config["checkpoint"] = {"save_checkpoint": True, "on_last": True}
+    run_column(directory, chm, config)
+    out = directory / "before_restart"
+    with netCDF4.Dataset(out / "columns.nc") as f:
+        first_resumed = len(f["swe"])
+        assert f["Sliq[0]"][-1, 0] > 0. and f["snowdepthavg"][-1, 1] == 0.
+    meta, = (out / "checkpoint").glob("checkpoint_*.json")
+    config["checkpoint"]["load_checkpoint_path"] = str(meta.relative_to(directory))
+    config["option"]["enddate"] = "20200102T170000"
+    config["output"]["output_dir"] = "resumed"
+    run_column(directory, chm, config)
+    # CHM appends to the UGRID file named in the checkpoint.
+    with netCDF4.Dataset(out / "columns.nc") as f:
+        np.testing.assert_array_equal(f["avalanche_deposit_density"][first_resumed], [500., 400.])
+    print("Lehning_snowpack restored the wet and bare receivers on restart")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("chm", type=Path)
     chm = parser.parse_args().chm.resolve()
     with tempfile.TemporaryDirectory() as tmp:
-        for column in ("FSM", "Crocus", "snobal"):
+        for column in ("FSM", "Crocus", "snobal", "Lehning_snowpack"):
             default = event(Path(tmp) / column, chm, column, {})
             dense = event(Path(tmp) / (column + "_dense"), chm, column, {"deposit_density": 600.})
             np.testing.assert_array_equal(default["avalanche_deposit_density"], 400.)
@@ -62,6 +94,8 @@ def main():
             np.testing.assert_array_equal(wet_dry["avalanche_deposit_density"][0], 400.)
             np.testing.assert_array_equal(wet_dry["avalanche_deposit_density"][1:], expected)
             print(f"{column} passed the SnowSlide deposit density and water budget checks")
+            if column == "Lehning_snowpack":
+                check_snowpack_restart(Path(tmp) / (column + "_wet_dry"), chm)
 
 
 if __name__ == "__main__":

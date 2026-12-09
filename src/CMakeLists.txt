@@ -416,6 +416,7 @@ if (BUILD_TESTS)
 	set(TEST_SRCS
 			tests/test_station.cpp
 			tests/test_snowslide_pde.cpp
+			tests/test_snowpack_transport.cpp
 			tests/test_interpolation.cpp
 			tests/test_timeseries.cpp
 			tests/test_core.cpp
@@ -467,6 +468,7 @@ if (BUILD_TESTS)
 			)
 
 	add_test(NAME crocus_checkpoint COMMAND runUnitTests --gtest_filter=Crocus.*)
+	add_test(NAME snowpack_transport COMMAND runUnitTests --gtest_filter=SnowpackTransport.*)
 
 	# Explicitly disable OpenMP on unit tests if requested and supported.
 	if(NOT USE_OMP AND CHM_HAS_FNO_OPENMP)

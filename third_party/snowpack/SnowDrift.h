@@ -40,7 +40,8 @@ class SnowDrift {
 	public:
 		SnowDrift(const SnowpackConfig& i_cfg);
 
-		void compSnowDrift(const CurrentMeteo& Mdata, SnowStation& Xdata, SurfaceFluxes& Sdata, double& cumu_psum) const;
+		void compSnowDrift(const CurrentMeteo& Mdata, SnowStation& Xdata, SurfaceFluxes& Sdata,
+		                   double& forced_massErode, bool exact_transfer = false) const;
 
 		static const double schmidt_drift_fudge;
 
