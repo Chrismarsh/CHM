@@ -34,6 +34,7 @@
 #include <iostream>
 #include "interp_base.hpp"
 #include "logger.hpp"
+#include <optional>
 
 /**
 * \class thin_plate_spline
@@ -59,6 +60,10 @@ public:
     * \return Interpolated value at the query_point
     */
     double operator()(std::vector< boost::tuple<double,double,double> >& sample_points, boost::tuple<double,double,double>& query_point);
+
+    using sample = boost::tuple<double, double, double>;
+    // A geometry probe can decline a stencil without using IDW or emitting a warning.
+    std::optional<double> try_interpolate(const std::vector<sample>& points, const sample& query);
 
     bool reuse_LU;
 private:

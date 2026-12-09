@@ -111,7 +111,8 @@ class metdata
      * @param num_stations_to_use OPtionally the number of statons we require which might require a bbox expansion to
      * search
      */
-    metdata(const mesh& mesh, boost::filesystem::path output_dir, boost::optional<int> num_stations_to_use);
+    metdata(const mesh& mesh, boost::filesystem::path output_dir, boost::optional<int> num_stations_to_use,
+            bool spline_forcing = false, boost::optional<double> search_radius = boost::none);
 
     ~metdata();
 
@@ -161,6 +162,8 @@ class metdata
     /// Number of stations
     /// @return
     size_t nstations();
+
+    std::shared_ptr<const station_list> enclosing_stations(size_t local_face) const;
 
     /// Number of timesteps
     /// @return
@@ -349,6 +352,9 @@ class metdata
     // actually contain any points and the bbox will need to be expanded to include _num_stations_to_use forcing
     // cells. This really only happens as a problem in MPI mode with gridded netcdf inputs
     boost::optional<int> _num_stations_to_use;
+    mesh _spline_mesh;
+    boost::optional<double> _search_radius;
+    std::vector<std::shared_ptr<const station_list>> _face_corners;
 
     //all variables provided by met + filter
     std::set<std::string> _variables;

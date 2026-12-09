@@ -22,6 +22,7 @@
 
 #include "TPSpline.hpp"
 #include "inv_dist.hpp"
+#include <mutex>
 
 //#define FUNC_DEBUG
 #include <func/func.hpp>
@@ -56,6 +57,29 @@ static func::NonUniformExactInterpTable<3,double> TPSBasis_LUT({FUNC_SET_F(TPSBa
 
 double thin_plate_spline::operator()(std::vector< boost::tuple<double,double,double> >& sample_points, boost::tuple<double,double,double>& query_point)
 {
+    if (const auto value = try_interpolate(sample_points, query_point))
+        return *value;
+
+    const double fallback = inv_dist{}(sample_points, query_point);
+    // A single unstable neighbourhood may be visited by several fields every timestep.
+    static std::once_flag warned;
+    std::call_once(warned,
+                   [&]
+                   {
+                       SPDLOG_WARN(
+                           "Spline fell back to IDW at ({}, {}) with {} sample points because the spline weights were "
+                           "unstable. Further IDW fallback warnings on this rank are suppressed.",
+                           query_point.get<0>(), query_point.get<1>(), sample_points.size());
+                   });
+    return fallback;
+}
+
+std::optional<double> thin_plate_spline::try_interpolate(const std::vector<sample>& sample_points,
+                                                         const sample& query_point)
+{
+    if (sample_points.empty())
+        return std::nullopt;
+
     // At a station the interpolant is its observation, even if the remaining sites
     // do not constrain a 2-D surface.
     for (const auto& point : sample_points)
@@ -140,7 +164,7 @@ double thin_plate_spline::operator()(std::vector< boost::tuple<double,double,dou
         uninit_lu_decomp = false;
 
     if (!lu.isInvertible())
-        return inv_dist{}(sample_points, query_point);
+        return std::nullopt;
 
     // If A c = observations and k contains the basis at the query, then
     // k^T c = (A^-T k)^T observations. This one solve exposes the weights
@@ -158,12 +182,12 @@ double thin_plate_spline::operator()(std::vector< boost::tuple<double,double,dou
 
     // A nearly collinear group can have full numerical rank yet assign weights
     // of thousands to an off-line query. Their absolute sum bounds how much
-    // station errors can be amplified. Allow modest spline overshoot and use
-    // the same convex weights for all fields when the fit is unstable.
+    // station errors can be amplified. Allow modest spline overshoot. The caller can try another
+    // stencil before using IDW on the original points.
     constexpr double max_weight_sum = 4.0;
     const auto weights = x.head(sample_points.size());
     if (!weights.allFinite() || weights.cwiseAbs().sum() > max_weight_sum)
-        return inv_dist{}(sample_points, query_point);
+        return std::nullopt;
 
     double value = 0.0;
     for (size_t i = 0; i < sample_points.size(); ++i)

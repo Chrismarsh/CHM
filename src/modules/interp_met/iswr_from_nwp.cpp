@@ -62,7 +62,7 @@ void iswr_from_nwp::run(mesh_elem &face)
     //lower all the station values to sea level prior to the interpolation
     std::vector< boost::tuple<double, double, double> > lowered_values;
     std::vector< boost::tuple<double, double, double> > lowered_values2;
-    for (auto& s : face->stations())
+    for (auto& s : face->stations({"Qsi"_s, "Qsi_diff"_s}))
     {
         if( (is_nan((*s)["Qsi"_s])) || (is_nan((*s)["Qsi_diff"_s])))
             continue;

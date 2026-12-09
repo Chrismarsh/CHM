@@ -278,18 +278,16 @@ void WindNinja::run(mesh& domain)
 
             std::vector<boost::tuple<double, double, double> > u;
             std::vector<boost::tuple<double, double, double> > v;
-            for (auto &s : face->stations())
+            for (auto &s : face->stations({"U_R"_s, "vw_dir"_s}))
             {
                 if (is_nan((*s)["U_R"_s]) || is_nan((*s)["vw_dir"_s]))
                     continue;
 
-                if ((*s)["vw_dir"_s] >= 360.0)
-                {
-                    // enforce the criteria that direction must be on interval [0,360)
-                    (*s)["vw_dir"_s] = (*s)["vw_dir"_s] - 360.0;
-                }
-
-                double theta = (*s)["vw_dir"_s] * M_PI / 180.;
+                // Stations are shared between faces. Normalize the direction locally.
+                double direction = (*s)["vw_dir"_s];
+                if (direction >= 360.)
+                    direction -= 360.;
+                double theta = direction * M_PI / 180.;
 
                 double W = (*s)["U_R"_s];
                 W = std::max(W, 0.1);

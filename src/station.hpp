@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <string>
 
 #include "variablestorage.hpp"
@@ -164,6 +165,11 @@ public:
  * Returns true if the specified variable is available in the timeseries.
  */
     bool has(const std::string &variable);
+
+    static bool is_missing(double value)
+    {
+        return std::isnan(value) || std::fabs(value + 9999.) < 1e-5;
+    }
 
     double& operator[](const uint64_t& hash);
     double& operator[](const std::string& variable);

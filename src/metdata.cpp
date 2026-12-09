@@ -22,8 +22,13 @@
 //
 
 #include "metdata.hpp"
+#include "rectilinear_grid.hpp"
+#include <array>
+#include <unordered_map>
 
-metdata::metdata(const mesh& mesh, boost::filesystem::path output_dir, boost::optional<int> num_stations_to_use)
+metdata::metdata(const mesh& mesh, boost::filesystem::path output_dir, boost::optional<int> num_stations_to_use,
+                 bool spline_forcing, boost::optional<double> search_radius)
+    : _spline_mesh(spline_forcing ? mesh : nullptr), _search_radius(search_radius)
 {
     _nc = nullptr;
     _use_netcdf = false;
@@ -97,6 +102,47 @@ void metdata::load_from_listof_netcdf(const std::string& path, std::map<std::str
 
 }
 
+namespace
+{
+std::array<size_t, 4> grid_corners(size_t cell, size_t nx) { return {cell, cell + 1, cell + nx, cell + nx + 1}; }
+
+// Index cells in the native latitude/longitude axes, even when CHM runs in a projected CRS.
+std::vector<std::optional<size_t>> enclosing_cells(const mesh& domain, const netcdf::vec& lons, const netcdf::vec& lats,
+                                                   OGRCoordinateTransformation* to_mesh)
+{
+    using transform_ptr =
+        std::unique_ptr<OGRCoordinateTransformation, decltype(&OGRCoordinateTransformation::DestroyCT)>;
+    transform_ptr to_grid(to_mesh ? OGRCreateCoordinateTransformation(to_mesh->GetTargetCS(), to_mesh->GetSourceCS())
+                                  : nullptr,
+                          &OGRCoordinateTransformation::DestroyCT);
+    if (to_mesh && !to_grid)
+        return {};
+
+    rectilinear_axis longitude({lons->data(), lons->num_elements()});
+    rectilinear_axis latitude({lats->data(), lats->num_elements()});
+    std::vector<std::optional<size_t>> cells(domain->size_local_faces());
+    for (size_t i = 0; i < cells.size(); ++i)
+    {
+        auto f = domain->face(i);
+        double x = f->get_x(), y = f->get_y();
+        if (to_grid && !to_grid->Transform(1, &x, &y))
+            continue;
+        auto col = longitude.interval(x);
+        if (!col && to_grid) // PROJ may return -180..180 for a 0..360 forcing axis.
+            col = longitude.interval(x < 0. ? x + 360. : x - 360.);
+        const auto row = latitude.interval(y);
+        if (col && row)
+            cells[i] = *col + *row * lons->num_elements();
+    }
+    return cells;
+}
+} // namespace
+
+std::shared_ptr<const station_list> metdata::enclosing_stations(size_t local_face) const
+{
+    return _face_corners.empty() ? nullptr : _face_corners.at(local_face);
+}
+
 void metdata::load_from_netcdf(const std::string& path, std::map<std::string, std::shared_ptr<filter_base> > filters, bool preserve_current_ts)
 {
     if(_mesh_proj4 == "")
@@ -153,6 +199,7 @@ void metdata::load_from_netcdf(const std::string& path, std::map<std::string, st
         // reset variables as we may have reloaded from a new netcdf file
         _variables.clear();
         _stations.clear();
+        _face_corners.clear();
         _dD_tree.clear();
         _nc_ignored_variables.clear();
 
@@ -257,6 +304,21 @@ void metdata::load_from_netcdf(const std::string& path, std::map<std::string, st
 
         SPDLOG_DEBUG("Building list of forcing inputs");
 
+        const auto nx = _nc->get_xsize();
+        std::vector<std::optional<size_t>> cells;
+        std::unordered_set<size_t> required;
+        if (_spline_mesh && !is_2D_coords)
+        {
+            cells = enclosing_cells(_spline_mesh, std::get<netcdf::vec>(lon), std::get<netcdf::vec>(lat), coordTrans);
+            for (const auto& cell : cells)
+            {
+                if (cell)
+                {
+                    const auto corners = grid_corners(*cell, nx);
+                    required.insert(corners.begin(), corners.end());
+                }
+            }
+        }
 
         netcdf::data e;
         if(!missing_z())
@@ -323,13 +385,15 @@ void metdata::load_from_netcdf(const std::string& path, std::map<std::string, st
                         }
                     }
 
-                    // constain point insertion to the mesh's bounding box
-                    if( longitude > _bounding_box.x_max || longitude < _bounding_box.x_min ||
-                            latitude > _bounding_box.y_max || latitude < _bounding_box.y_min)
+                    const bool in_box = longitude >= _bounding_box.x_min && longitude <= _bounding_box.x_max &&
+                                        latitude >= _bounding_box.y_min && latitude <= _bounding_box.y_max;
+                    if (!in_box)
                     {
-                        _stations.at(index) = nullptr;
+                        // A corner across a rank boundary is needed for the retry only. It must
+                        // neither satisfy the primary station count nor enter the nearest lookup.
                         ++skipped;
-                        continue;
+                        if (!required.contains(index))
+                            continue;
                     }
 
                     if(missing_z())
@@ -348,7 +412,8 @@ void metdata::load_from_netcdf(const std::string& path, std::map<std::string, st
                     //it will allow us to pull out the station for a specific x,y more easily.
                     _stations.at(index) = s;
 
-                    _dD_tree.insert( boost::make_tuple(Kernel::Point_2(s->x(),s->y()),s) );
+                    if (in_box)
+                        _dD_tree.insert(boost::make_tuple(Kernel::Point_2(s->x(), s->y()), s));
 
                 }
             }
@@ -392,6 +457,34 @@ void metdata::load_from_netcdf(const std::string& path, std::map<std::string, st
 
         SPDLOG_DEBUG("Done initializing datastructure");
 
+        // Resolve row-major indices before compacting the station array. Faces in the same
+        // cell share its four station pointers, including any genuinely needed across the box.
+        std::unordered_map<size_t, std::shared_ptr<const station_list>> corner_lists;
+        _face_corners.resize(cells.size());
+        for (size_t i = 0; i < cells.size(); ++i)
+        {
+            if (!cells[i])
+                continue;
+            auto [it, inserted] = corner_lists.try_emplace(*cells[i]);
+            if (inserted)
+            {
+                station_list corners;
+                for (auto index : grid_corners(*cells[i], nx))
+                {
+                    if (_stations[index])
+                        corners.push_back(_stations[index]);
+                }
+                if (corners.size() == 4)
+                    it->second = std::make_shared<const station_list>(std::move(corners));
+            }
+
+            auto f = _spline_mesh->face(i);
+            if (it->second &&
+                (!_search_radius ||
+                 std::all_of(it->second->begin(), it->second->end(), [&](const auto& s)
+                             { return std::hypot(s->x() - f->get_x(), s->y() - f->get_y()) <= *_search_radius; })))
+                _face_corners[i] = it->second;
+        }
         _prune_nullptr_stations();
         SPDLOG_DEBUG("This rank is using # grid cells = {}", _stations.size());
 
@@ -409,7 +502,7 @@ void metdata::load_from_netcdf(const std::string& path, std::map<std::string, st
         // The output diagnostic forcing points and bbox need to be written before we bail if there were any mistakes
         local.barrier();
 
-        if( skipped == _nstations)
+        if (_dD_tree.size() == 0)
         {
             CHM_THROW_EXCEPTION(forcing_error,
                                 "All forcing grid cells were skipped due to being NaN values. Elevation and lat/lon,"

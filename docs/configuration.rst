@@ -718,6 +718,14 @@ An example of this is shown below, where each black point is a virtual station, 
    distance weighting (idw). Nearest selects the closest
    station and only uses that with no interpolation.
 
+   The spline first uses the configured stations. If the spline matrix is singular,
+   the weights are non-finite, or their absolute sum exceeds 4, CHM retries with
+   the four grid points enclosing the face centre on rectilinear NetCDF forcing.
+   All four corners must have data for the field, satisfy any configured search
+   radius, and give stable spline weights. If the spline still cannot be used,
+   CHM applies inverse-distance-squared weighting to the available original
+   stations and logs the first such fallback on each rank.
+
    .. code:: json
 
       "interpolant" : "idw"
