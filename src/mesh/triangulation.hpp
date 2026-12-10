@@ -277,14 +277,15 @@ public:
     /// @return
     std::shared_ptr<station>& nearest_station();
 
-    /**
-    * Returns the face's vector of stations
-    */
+    /// Primary station candidates for this face, before checking the current observations.
     station_list& stations() { return forcing.nearest; }
+    /// @param fields Forcing variables the module reads together from each station at this timestep.
+    /// @return The list chosen by forcing_stencil::select(). A primary list can still contain missing observations.
     const station_list& stations(forcing_fields fields)
     {
         return forcing.select(get_x(), get_y(), fields);
     }
+    /// This face's primary stations, enclosing-cell alternative and cached spline stability for the current grid.
     forcing_stencil forcing;
 
     /**

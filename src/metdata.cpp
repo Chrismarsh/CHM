@@ -104,12 +104,21 @@ void metdata::load_from_listof_netcdf(const std::string& path, std::map<std::str
 
 namespace
 {
+/// @param cell Flat index (row * nx + column) of the first of the four grid points in file order.
+/// @param nx Number of longitude coordinates, also the row stride in the unpruned station array.
+/// @return Two adjacent points on the first row followed by the corresponding pair on the next row.
 std::array<size_t, 4> grid_corners(size_t cell, size_t nx) { return {cell, cell + 1, cell + nx, cell + nx + 1}; }
 
-// Index cells in the native latitude/longitude axes, even when CHM runs in a projected CRS.
+/// @param domain Mesh partition whose owned face centres are to be bracketed.
+/// @param lons One-dimensional longitude coordinates in the NetCDF file's column order.
+/// @param lats One-dimensional latitude coordinates in the NetCDF file's row order.
+/// @param to_mesh Forcing-to-mesh coordinate transformation, or null when the mesh already uses geographic coordinates.
+/// @return First corner's flat index for each local face, or std::nullopt where the face cannot be bracketed.
+/// An empty vector means the reverse coordinate transformation could not be constructed or there are no local faces.
 std::vector<std::optional<size_t>> enclosing_cells(const mesh& domain, const netcdf::vec& lons, const netcdf::vec& lats,
                                                    OGRCoordinateTransformation* to_mesh)
 {
+    // GDAL owns the destruction routine for the reverse transform. to_grid maps mesh face centres to lon/lat.
     using transform_ptr =
         std::unique_ptr<OGRCoordinateTransformation, decltype(&OGRCoordinateTransformation::DestroyCT)>;
     transform_ptr to_grid(to_mesh ? OGRCreateCoordinateTransformation(to_mesh->GetTargetCS(), to_mesh->GetSourceCS())
@@ -118,15 +127,19 @@ std::vector<std::optional<size_t>> enclosing_cells(const mesh& domain, const net
     if (to_mesh && !to_grid)
         return {};
 
+    // These views validate both axes once and preserve the row and column order of the station array.
     rectilinear_axis longitude({lons->data(), lons->num_elements()});
     rectilinear_axis latitude({lats->data(), lats->num_elements()});
+    // cells[i] stays empty if the centre of local face i cannot be transformed or lies outside either axis.
     std::vector<std::optional<size_t>> cells(domain->size_local_faces());
     for (size_t i = 0; i < cells.size(); ++i)
     {
+        // x and y start in f's mesh CRS. The transformation writes longitude and latitude back into them.
         auto f = domain->face(i);
         double x = f->get_x(), y = f->get_y();
         if (to_grid && !to_grid->Transform(1, &x, &y))
             continue;
+        // col and row are the first endpoint indices of the two bracketing intervals, even for a descending axis.
         auto col = longitude.interval(x);
         if (!col && to_grid) // PROJ may return -180..180 for a 0..360 forcing axis.
             col = longitude.interval(x < 0. ? x + 360. : x - 360.);
@@ -304,8 +317,10 @@ void metdata::load_from_netcdf(const std::string& path, std::map<std::string, st
 
         SPDLOG_DEBUG("Building list of forcing inputs");
 
+        // nx is the number of columns per row. cells maps local face indices to their first corner in this file.
         const auto nx = _nc->get_xsize();
         std::vector<std::optional<size_t>> cells;
+        // Union of flat station indices at the corners of all cells needed on this rank, including outside its box.
         std::unordered_set<size_t> required;
         if (_spline_mesh && !is_2D_coords)
         {
@@ -314,6 +329,7 @@ void metdata::load_from_netcdf(const std::string& path, std::map<std::string, st
             {
                 if (cell)
                 {
+                    // Each cell contributes four indices. Adjacent cells can share two stations.
                     const auto corners = grid_corners(*cell, nx);
                     required.insert(corners.begin(), corners.end());
                 }
@@ -332,7 +348,7 @@ void metdata::load_from_netcdf(const std::string& path, std::map<std::string, st
         // guarantee at least this number of stations are found, might need to expand bbox
         size_t at_least = _num_stations_to_use ? *_num_stations_to_use : 0;
         size_t tries = 0;
-        size_t skipped = 0; // keep track of how many we skipped due to nans
+        size_t skipped = 0; // Stations excluded from the primary search count on this bounding-box attempt.
 
         bool done = false;
         do
@@ -342,6 +358,7 @@ void metdata::load_from_netcdf(const std::string& path, std::map<std::string, st
             {
                 for (size_t x = 0; x < _nc->get_xsize(); x++)
                 {
+                    // Before compaction, index identifies the same grid point in _stations and required.
                     size_t index = x + y * _nc->get_xsize();
 
                     double latitude = 0;
@@ -385,12 +402,13 @@ void metdata::load_from_netcdf(const std::string& path, std::map<std::string, st
                         }
                     }
 
+                    // in_box determines eligibility for the primary search in mesh coordinates.
                     const bool in_box = longitude >= _bounding_box.x_min && longitude <= _bounding_box.x_max &&
                                         latitude >= _bounding_box.y_min && latitude <= _bounding_box.y_max;
                     if (!in_box)
                     {
-                        // A corner across a rank boundary is needed for the retry only. It must
-                        // neither satisfy the primary station count nor enter the nearest lookup.
+                        // A required point outside the box is still loaded for the retry. Counting it as skipped
+                        // allows the normal box expansion to find enough primary stations.
                         ++skipped;
                         if (!required.contains(index))
                             continue;
@@ -457,17 +475,19 @@ void metdata::load_from_netcdf(const std::string& path, std::map<std::string, st
 
         SPDLOG_DEBUG("Done initializing datastructure");
 
-        // Resolve row-major indices before compacting the station array. Faces in the same
-        // cell share its four station pointers, including any genuinely needed across the box.
+        // Resolve the flat grid indices before _stations is compacted. corner_lists caches one shared list per
+        // cell on this rank for this load. A null mapped value records an incomplete cell.
         std::unordered_map<size_t, std::shared_ptr<const station_list>> corner_lists;
         _face_corners.resize(cells.size());
         for (size_t i = 0; i < cells.size(); ++i)
         {
             if (!cells[i])
                 continue;
+            // it identifies the cell used by local face i. Only its first face (inserted) builds the list.
             auto [it, inserted] = corner_lists.try_emplace(*cells[i]);
             if (inserted)
             {
+                // Collect the loaded station at each corner index. Publish the list only if all four exist.
                 station_list corners;
                 for (auto index : grid_corners(*cells[i], nx))
                 {
@@ -478,6 +498,7 @@ void metdata::load_from_netcdf(const std::string& path, std::map<std::string, st
                     it->second = std::make_shared<const station_list>(std::move(corners));
             }
 
+            // The radius is measured from f's centre to each station s. Faces sharing a cell can qualify differently.
             auto f = _spline_mesh->face(i);
             if (it->second &&
                 (!_search_radius ||

@@ -57,11 +57,13 @@ static func::NonUniformExactInterpTable<3,double> TPSBasis_LUT({FUNC_SET_F(TPSBa
 
 double thin_plate_spline::operator()(std::vector< boost::tuple<double,double,double> >& sample_points, boost::tuple<double,double,double>& query_point)
 {
+    // value holds an accepted estimate, including a valid zero for a dry precipitation field.
     if (const auto value = try_interpolate(sample_points, query_point))
         return *value;
 
+    // fallback is the IDW estimate from the samples supplied by this caller, in observation units.
     const double fallback = inv_dist{}(sample_points, query_point);
-    // A single unstable neighbourhood may be visited by several fields every timestep.
+    // One warning flag per process (MPI rank), shared by every face, field, timestep and OpenMP thread.
     static std::once_flag warned;
     std::call_once(warned,
                    [&]
@@ -166,29 +168,31 @@ std::optional<double> thin_plate_spline::try_interpolate(const std::vector<sampl
     if (!lu.isInvertible())
         return std::nullopt;
 
-    // If A c = observations and k contains the basis at the query, then
-    // k^T c = (A^-T k)^T observations. This one solve exposes the weights
-    // applied to each observation as well as the interpolated value.
+    // A * c fits the station observations with a final zero for the constraint. At the query the estimate is
+    // b^T * c. Solving A^T * x = b gives one weight per observation directly in x, in sample order.
     b(0) = 1.0;
     for (size_t i = 0; i < sample_points.size(); ++i)
     {
+        // dx and dy are the horizontal offsets from the query to station i in mesh coordinate units.
         const double dx = sample_points[i].get<0>() - query_point.get<0>();
         const double dy = sample_points[i].get<1>() - query_point.get<1>();
+        // r scales that separation by half the spline tension. Its square, dij, is the radial basis argument.
         const double r = std::sqrt(dx * dx + dy * dy) * weight / 2.0;
         const double dij = r * r;
         b(i + 1) = dij < 32.0 ? TPSBasis_LUT(dij) : -(std::log(dij) + gamma);
     }
     x = lu.transpose().solve(b);
 
-    // A nearly collinear group can have full numerical rank yet assign weights
-    // of thousands to an off-line query. Their absolute sum bounds how much
-    // station errors can be amplified. Allow modest spline overshoot. The caller can try another
-    // stencil before using IDW on the original points.
+    // If each observation has error at most e, the error in the estimate is bounded by e * sum(abs(weights)).
+    // The dimensionless cutoff of 4 accepts up to fourfold amplification. Nearly collinear sites can exceed it
+    // even when the matrix has full rank, because large positive and negative weights cancel.
     constexpr double max_weight_sum = 4.0;
+    // Only the first N entries multiply observations. The final entry multiplies the zero constraint.
     const auto weights = x.head(sample_points.size());
     if (!weights.allFinite() || weights.cwiseAbs().sum() > max_weight_sum)
         return std::nullopt;
 
+    // Accumulate the interpolated value in the same units as the observations.
     double value = 0.0;
     for (size_t i = 0; i < sample_points.size(); ++i)
         value += weights(i) * sample_points[i].get<2>();

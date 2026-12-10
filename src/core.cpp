@@ -2930,7 +2930,8 @@ void core::populate_face_station_lists()
 
     SPDLOG_DEBUG("Populating each face's station list");
 
-    // Repeat the height estimate for each newly opened forcing file, including halo corners.
+    // Each loaded station s, including corners outside the primary search box, takes the elevation of its
+    // nearest local face centre when the forcing file omits the height field.
     if (_metdata->missing_z())
     {
         for (const auto& s : _metdata->stations())
@@ -2940,6 +2941,8 @@ void core::populate_face_station_lists()
     for (size_t i = 0; i < _mesh->size_local_faces(); i++)
     {
         auto f = _mesh->face(i);
+        // stations holds f's primary search result. corners is the optional four-point list for the same face
+        // in this forcing file. reset() checks both geometries at f's centre.
         auto stations = _metdata->get_stations(f->get_x(), f->get_y());
         auto corners = _metdata->enclosing_stations(i);
         f->forcing.reset(std::move(stations), std::move(corners), f->get_x(), f->get_y());

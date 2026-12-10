@@ -28,13 +28,23 @@
 
 namespace
 {
+/// @param s Station whose observations hold the current timestep.
+/// @param fields Variables required together in one sample. An empty list accepts every station for a geometry check.
+/// @return True when each requested observation is present at s.
 bool available(station& s, forcing_fields fields)
 {
     return std::all_of(fields.begin(), fields.end(), [&](auto field) { return !station::is_missing(s[field]); });
 }
 
+/// @param stations Candidate stations in the order the interpolator would receive them.
+/// @param x Face-centre x coordinate in the mesh CRS.
+/// @param y Face-centre y coordinate in the mesh CRS.
+/// @param fields Current observations required from each station. The default tests the complete station geometry.
+/// @return True if the usable stations pass the spline's own stability check at (x, y).
 bool stable(const station_list& stations, double x, double y, forcing_fields fields = {})
 {
+    // points contains the horizontal coordinates that would survive the module's missing-data check.
+    // A dummy observation of zero suffices because only the spline weights determine stability.
     std::vector<thin_plate_spline::sample> points;
     points.reserve(stations.size());
     for (const auto& s : stations)
@@ -62,9 +72,9 @@ const station_list& forcing_stencil::select(double x, double y, forcing_fields f
     if (!_corners)
         return nearest;
 
-    // Modules drop stations missing any input to the field (e.g. either wind component).
-    // Only a changing mask needs a fresh spline geometry test.
+    // usable checks this module's field combination at one station, e.g. both wind speed and direction.
     const auto usable = [&](const auto& s) { return available(*s, fields); };
+    // If complete is true the primary geometry is the one checked in reset(). Otherwise test the surviving subset.
     const bool complete = std::all_of(nearest.begin(), nearest.end(), usable);
     if (complete ? _nearest_stable : stable(nearest, x, y, fields))
         return nearest;

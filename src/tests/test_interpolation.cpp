@@ -177,6 +177,7 @@ TEST_F(InterpTest, spline_falls_back_for_off_axis_query)
     std::vector<boost::tuple<double, double, double>> points = {
         {-100., 0., 0.}, {-50., 0., 0.}, {0., 0., 1.}, {50., 0., 0.}, {100., 0., 0.},
     };
+    // query lies well off the station row. idw supplies the expected value if spline rejects that geometry.
     auto query = boost::make_tuple(0., 500., 0.);
     thin_plate_spline spline(points.size());
     inv_dist idw;
@@ -190,6 +191,8 @@ TEST_F(InterpTest, spline_falls_back_for_off_axis_query)
 
 TEST_F(InterpTest, spline_handles_coincident_stations_after_stencil_change)
 {
+    // Start with three distinct points and an interior query. Reuse spline after two sites coincide so that
+    // idw is the reference for the singular fit. Moving query onto the third site should recover its observation.
     std::vector<boost::tuple<double, double, double>> points = {{0, 0, 1}, {50, 0, 2}, {0, 50, 3}};
     auto query = boost::make_tuple(20., 20., 0.);
     thin_plate_spline spline(points.size());
@@ -203,6 +206,7 @@ TEST_F(InterpTest, spline_handles_coincident_stations_after_stencil_change)
 
 namespace
 {
+/// Create a zero-elevation station at (x, y) with precipitation and temperature both initialized to value.
 std::shared_ptr<station> gauge(double x, double y, double value = 0.)
 {
     auto s = std::make_shared<station>("test", x, y, 0., std::set<std::string>{"p", "t"});
@@ -213,12 +217,16 @@ std::shared_ptr<station> gauge(double x, double y, double value = 0.)
 
 TEST_F(InterpTest, spline_retries_enclosing_grid_before_idw)
 {
+    // row is the dry primary set. corners shares its two lower stations with row. top is the wet upper corner
+    // whose temperature and precipitation can be masked independently.
     station_list row = {gauge(-100, 0), gauge(-50, 0), gauge(0, 0), gauge(50, 0), gauge(100, 0)};
     auto top = gauge(0, 1000, 10.);
     auto corners = std::make_shared<station_list>(station_list{row[2], row[3], top, gauge(50, 1000, 10.)});
+    // stencil chooses candidates at query, a face centre between the two rows.
     forcing_stencil stencil;
     auto query = boost::make_tuple(12., 380., 0.);
     stencil.reset(row, corners, query.get<0>(), query.get<1>());
+    // As in a forcing module, interpolate builds (x, y, precipitation) points from its selected stations.
     auto interpolate = [&](const station_list& stations)
     {
         std::vector<thin_plate_spline::sample> points;
@@ -227,6 +235,7 @@ TEST_F(InterpTest, spline_retries_enclosing_grid_before_idw)
         return thin_plate_spline{}(points, query);
     };
 
+    // rescued is the actual list returned to the module while both rows have precipitation.
     const auto& rescued = stencil.select(12., 380., {"p"_s});
     ASSERT_EQ(rescued, *corners);
     // The original row is dry. Only the enclosing spline can pick up the wet upper row.
@@ -236,6 +245,7 @@ TEST_F(InterpTest, spline_retries_enclosing_grid_before_idw)
     EXPECT_EQ(stencil.select(12., 380., {"p"_s}), *corners);
     EXPECT_EQ(stencil.select(12., 380., {"p"_s, "t"_s}), row);
     (*top)["p"_s] = std::numeric_limits<double>::quiet_NaN();
+    // fallback is the original dry row once the enclosing cell loses a precipitation value.
     const auto& fallback = stencil.select(12., 380., {"p"_s});
     ASSERT_EQ(fallback, row);
     EXPECT_DOUBLE_EQ(interpolate(fallback), 0.);
@@ -252,9 +262,12 @@ TEST_F(InterpTest, spline_retries_enclosing_grid_before_idw)
 
 TEST_F(InterpTest, spline_keeps_stable_primary_and_rechecks_missing_stations)
 {
+    // upper_left is the only primary station off the lower row. corners has its own upper pair, so removing
+    // precipitation at upper_left leaves a complete enclosing cell and a collinear primary subset.
     auto upper_left = gauge(-50, 200);
     station_list primary = {gauge(-50, 0), gauge(0, 0), gauge(50, 0), upper_left};
     auto corners = std::make_shared<station_list>(station_list{primary[1], primary[2], gauge(0, 200), gauge(50, 200)});
+    // Reuse one face stencil across the missing and restored timesteps to exercise the full-primary stability cache.
     forcing_stencil stencil;
     stencil.reset(primary, corners, 12., 160.);
     EXPECT_EQ(stencil.select(12., 160., {"p"_s}), primary);
@@ -267,6 +280,8 @@ TEST_F(InterpTest, spline_keeps_stable_primary_and_rechecks_missing_stations)
 
 TEST_F(InterpTest, rectilinear_axes_bracket_faces_in_both_directions)
 {
+    // up and down store identical nonuniform coordinates in opposite file orders. ascending and descending
+    // report interval indices into their respective arrays, including at an exact node or endpoint.
     const std::array<double, 4> up = {-3., 0., 2., 8.}, down = {8., 2., 0., -3.};
     const rectilinear_axis ascending(up), descending(down);
     EXPECT_EQ(ascending.interval(-3.), 0u);
@@ -279,6 +294,7 @@ TEST_F(InterpTest, rectilinear_axes_bracket_faces_in_both_directions)
     EXPECT_FALSE(descending.interval(-4.));
     EXPECT_FALSE(ascending.interval(9.));
     EXPECT_FALSE(ascending.interval(std::numeric_limits<double>::quiet_NaN()));
+    // duplicate repeats a node and folded reverses direction. Each violates strict monotonicity.
     const std::array<double, 3> duplicate = {1., 1., 4.}, folded = {1., 0., 4.};
     EXPECT_FALSE(rectilinear_axis(duplicate).interval(2.));
     EXPECT_FALSE(rectilinear_axis(folded).interval(2.));

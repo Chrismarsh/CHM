@@ -283,7 +283,8 @@ void WindNinja::run(mesh& domain)
                 if (is_nan((*s)["U_R"_s]) || is_nan((*s)["vw_dir"_s]))
                     continue;
 
-                // Stations are shared between faces. Normalize the direction locally.
+                // direction is the station's wind-from bearing in degrees. Wrap 360 degrees to north on a local
+                // copy because other faces can read this station. theta is the same bearing in radians.
                 double direction = (*s)["vw_dir"_s];
                 if (direction >= 360.)
                     direction -= 360.;
