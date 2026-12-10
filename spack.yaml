@@ -10,11 +10,11 @@ spack:
       when: '"linux" in platform'
   specs:
     - "boost@1.85.0: +system+filesystem+date_time+thread+chrono+regex+iostreams+program_options+mpi+serialization~python"
-    - "cgal@6: +gmp"
+    - "cgal@6: ~gmp"
     - "hdf5 +cxx"
-    - "netcdf-c@4.9.0: +mpi"
+    - "netcdf-c@4.9.2: +mpi"
     - "netcdf-cxx4@4.3:"
-    - "gdal@3.8: +hdf5 +netcdf"
+    - "gdal@3.9: +hdf5 +netcdf"
     - "proj@9: +curl+tiff"
     - "sparsehash"
     - "gperftools build_system=autotools"
@@ -22,17 +22,16 @@ spack:
     - "armadillo"
     - "tbb"
     - "eigen"
-    - "meteoio@2.11.0"
+    - "meteoio@2.11"
     - "func@2.2.0: ~openmp"
-    - "trilinos@15: +mpi"
+    - "trilinos@15: +mpi +belos +tpetra +ifpack2 +amesos2 +muelu +kokkos"
     - "jemalloc"
     - "spdlog"
     - "openblas"
     - "cmake@3.30:"
-    - "openmpi"
+    - "openmpi@5:"
     - "vtk@9.3:"
     - "googletest"
-    - "gcc"
   #  - udunits
   view:
     default:
@@ -41,3 +40,11 @@ spack:
         all: '{name}/{version}-{compiler.name}'
   concretizer:
     unify: true
+
+# make sure the gdal transitives (and any others) get put into LD_LIBRARY_PATH so we can link against them
+  modules:
+    prefix_inspections:
+      ./lib:
+        - LD_LIBRARY_PATH
+      ./lib64:
+        - LD_LIBRARY_PATH
