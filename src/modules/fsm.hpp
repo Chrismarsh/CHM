@@ -136,6 +136,7 @@ class FSM : public module_base
 
     struct data : public face_info
     {
+        bool erode(double mass, float fresh_grain_radius);
         struct
         {
             // Vegetation characteristics

@@ -1615,7 +1615,6 @@ void Snowpack::compSnowFall(const CurrentMeteo& Mdata, SnowStation& Xdata, doubl
 	static const double HS_threshold_verylargeincrease=0.015;	//very high rate of change of HS (m/hour)
 	static const double ThresholdSmallCanopy=1.;			//Set the threshold for the canopy height. Below this threshold, the canopy is considered to be small and snow will fall on top (like grass, or small bushes). Above this threshold, snow will fall through (like in forests). When the canopy is small, the measured snow height will be assigned to the canopy height in case of no snow pack on the ground.
 
-	const size_t nOldN = Xdata.getNumberOfNodes(); //Old number of nodes
 	const size_t nOldE = Xdata.getNumberOfElements(); //Old number of elements
 	const double cos_sl = Xdata.cos_sl; //slope cosinus
 
@@ -1777,126 +1776,7 @@ void Snowpack::compSnowFall(const CurrentMeteo& Mdata, SnowStation& Xdata, doubl
 				}
 			}
 
-			// Check whether surface hoar could be buried
-			size_t nHoarE;
-			double hoar = Xdata.Ndata[nOldN-1].hoar;
-			if (nOldE > 0 && Xdata.Edata[nOldE-1].theta[SOIL] < Constants::eps2) {
-				// W.E. of surface hoar must be larger than a threshold to be buried
-				if (hoar > 1.5*MM_TO_M(hoar_min_size_buried)*hoar_density_surf) {
-					nHoarE = 1;
-				} else if (!(change_bc && meas_tss) /*Flux BC (NEUMANN) typically produce less SH*/
-				               && (hoar > MM_TO_M(hoar_min_size_buried)*hoar_density_surf)) {
-					nHoarE = 1;
-				} else {
-					nHoarE = 0;
-				}
-			} else { // Add surface hoar on ground to first new snow element(s)
-				nHoarE = 0;
-				hn += hoar/rho_hn;
-				Xdata.Ndata[nOldN-1].hoar = 0.;
-			}
-
-			Xdata.Albedo = Constants::max_albedo;
-
-			const size_t nNewN = nOldN + nAddE + nHoarE;
-			const size_t nNewE = nOldE + nAddE + nHoarE;
-			Xdata.resize(nNewE);
-			vector<NodeData>& NDS = Xdata.Ndata;
-			vector<ElementData>& EMS = Xdata.Edata;
-
-			// Create hoar layer
-			if (nHoarE > 0) {
-				// Since mass of hoar was already added to element below, substract....
-				// Make sure you don't try to extract more than is there
-				hoar = std::max(0.,std::min(EMS[nOldE-1].M - 0.1,hoar));
-				const double L0 = EMS[nOldE-1].L;
-				const double dL = -hoar/(EMS[nOldE-1].Rho);
-				EMS[nOldE-1].L0 = EMS[nOldE-1].L = L0 + dL;
-
-				EMS[nOldE-1].E = EMS[nOldE-1].Eps = EMS[nOldE-1].dEps = EMS[nOldE-1].Eps_e = EMS[nOldE-1].Eps_v = EMS[nOldE-1].S = 0.0;
-				const double Theta0 = EMS[nOldE-1].theta[ICE];
-				EMS[nOldE-1].theta[ICE] *= L0/EMS[nOldE-1].L;
-				EMS[nOldE-1].theta[ICE] += -hoar/(Constants::density_ice*EMS[nOldE-1].L);
-				EMS[nOldE-1].theta[ICE] = std::max(EMS[nOldE-1].theta[ICE],0.);
-				EMS[nOldE-1].theta_i_reservoir = 0.0;
-				EMS[nOldE-1].theta_i_reservoir_cumul = 0.0;
-				EMS[nOldE-1].theta[WATER] *= L0/EMS[nOldE-1].L;
-				EMS[nOldE-1].theta[WATER_PREF] *= L0/EMS[nOldE-1].L;
-				for (unsigned int ii = 0; ii < Xdata.number_of_solutes; ii++)
-					EMS[nOldE-1].conc[ICE][ii] *= L0*Theta0/(EMS[nOldE-1].theta[ICE]*EMS[nOldE-1].L);
-				EMS[nOldE-1].M -= hoar;
-				assert(EMS[nOldE-1].M>=0.); //the mass must be positive
-				EMS[nOldE-1].theta[AIR] = std::max(0., 1.0 - EMS[nOldE-1].theta[WATER] - EMS[nOldE-1].theta[WATER_PREF]
-				                                - EMS[nOldE-1].theta[ICE] - EMS[nOldE-1].theta[SOIL]);
-				EMS[nOldE-1].updDensity();
-				assert(EMS[nOldE-1].Rho>=0. || EMS[nOldE-1].Rho==IOUtils::nodata); //we want positive density
-				// Take care of old surface node
-				NDS[nOldN-1].z += dL + NDS[nOldN-1].u;
-				NDS[nOldN-1].u = 0.0;
-				NDS[nOldN-1].hoar = 0.0;
-				// Now fill nodal data for upper hoar node
-				NDS[nOldN].T = t_surf;              // The temperature of the new node
-				double p_vapor = Atmosphere::vaporSaturationPressure(NDS[nOldN].T);
-				NDS[nOldN].rhov = Atmosphere::waterVaporDensity(NDS[nOldN].T, p_vapor);
-				// The new nodal position;
-				NDS[nOldN].z = NDS[nOldN-1].z + NDS[nOldN-1].u + hoar/hoar_density_buried;
-				NDS[nOldN].u = 0.0;                 // Initial displacement is 0
-				NDS[nOldN].hoar = hoar / hoar_density_buried;         // Surface hoar initial size
-				NDS[nOldN].udot = 0.0;               // Settlement rate is also 0
-				NDS[nOldN].f = 0.0;                 // Unbalanced forces is 0
-				NDS[nOldN].S_n = IOUtils::nodata;
-				NDS[nOldN].S_s = IOUtils::nodata;
-			} else { // Make sure top node surface hoar mass is removed
-				NDS[nOldN-1].hoar = 0.0;
-			}
-
-			// Fill the nodal data
-			if (!useSoilLayers && (nOldN-1 == Xdata.SoilNode)) // New snow on bare ground w/o soil
-				NDS[nOldN-1].T = 0.5*(t_surf + Mdata.ta);
-			const double Ln = (hn / (double)nAddE);               // New snow element length
-			double z0 = NDS[nOldN-1+nHoarE].z + NDS[nOldN-1+nHoarE].u + Ln; // Position of lowest new node
-			for (size_t n = nOldN+nHoarE; n < nNewN; n++) { //loop over the nodes
-				NDS[n].T = t_surf;                  // Temperature of the new node
-				double p_vapor = Atmosphere::vaporSaturationPressure(NDS[n].T);
-				NDS[n].rhov = Atmosphere::waterVaporDensity(NDS[n].T, p_vapor);
-				NDS[n].z = z0;                      // New nodal position
-				NDS[n].u = 0.0;                     // Initial displacement is 0
-				NDS[n].hoar = 0.0;                  // The new snow surface hoar is set to zero
-				NDS[n].udot = 0.0;                  // Settlement rate is also 0
-				NDS[n].f = 0.0;                     // Unbalanced forces are 0
-				NDS[n].S_n = IOUtils::nodata;
-				NDS[n].S_s = IOUtils::nodata;
-				z0 += Ln;
-			}
-
-			// Fill the element data
-			for (size_t e = nOldE; e < nNewE; e++) { //loop over the elements
-				const bool is_surface_hoar = (nHoarE && (e == nOldE));
-				const double length = (NDS[e+1].z + NDS[e+1].u) - (NDS[e].z + NDS[e].u);
-				const double density = (is_surface_hoar)? hoar_density_buried : rho_hn;
-				fillNewSnowElement(Mdata, length, density, is_surface_hoar, Xdata.number_of_solutes, EMS[e]);
-				// To satisfy the energy balance, we should trigger an explicit treatment of the top boundary condition of the energy equation
-				// when new snow falls on top of wet snow or melting soil. This can be done by putting a tiny amount of liquid water in the new snow layers.
-				// Note that we use the same branching condition as in the function Snowpack::neumannBoundaryConditions(...)
-				const double theta_r = ((watertransportmodel_snow=="RICHARDSEQUATION" && Xdata.getNumberOfElements()>Xdata.SoilNode) || (watertransportmodel_soil=="RICHARDSEQUATION" && Xdata.getNumberOfElements()==Xdata.SoilNode)) ? (PhaseChange::RE_theta_threshold) : (PhaseChange::theta_r);
-				if(nOldE > 0 && EMS[nOldE-1].theta[WATER] > theta_r + Constants::eps && EMS[nOldE-1].theta[ICE] > Constants::eps) {
-					EMS[e].theta[WATER]+=(2.*Constants::eps);
-					EMS[e].theta[ICE]-=(2.*Constants::eps)*(Constants::density_water/Constants::density_ice);
-					EMS[e].theta[AIR]+=((Constants::density_water/Constants::density_ice)-1.)*(2.*Constants::eps);
-				}
-				if (variant == "SEAICE" ) {
-					const double BrineSal_new = (EMS[e].theta[WATER] == 0.) ? (0.) : (EMS[e].salinity / EMS[e].theta[WATER]);
-					EMS[e].meltfreeze_tk = Xdata.Seaice->calculateMeltingTemperature(BrineSal_new);
-				} else {
-					EMS[e].meltfreeze_tk = Constants::meltfreeze_tk;
-				}
-
-				Xdata.ColdContent += EMS[e].coldContent(); //update cold content
-			}   // End elements
-
-			// Finally, update the computed snowpack height
-			Xdata.cH = NDS[nNewN-1].z + NDS[nNewN-1].u;
-			Xdata.ErosionLevel = nNewE-1;
+			addSnowLayers(Mdata, Xdata, hn, rho_hn, nAddE);
 		}
 	} else { // No snowfall
 		if (detect_grass && ((Xdata.Cdata.height < ThresholdSmallCanopy) || (useCanopyModel == false))) {
@@ -1919,6 +1799,160 @@ void Snowpack::compSnowFall(const CurrentMeteo& Mdata, SnowStation& Xdata, doubl
 			}
 		}
 	}
+}
+
+// Finite-volume routing can leave a deposit smaller than one representable increment
+// in the column's surface elevation. A zero-length FEM element makes the heat solve singular.
+bool Snowpack::LateralDeposit::absorbIfUnresolved(SnowStation& station) const
+{
+    auto& surface = station.Ndata.back();
+    const double z = surface.z + surface.u;
+    if (z + mass / density > z)
+        return false;
+
+    if (station.getNumberOfElements() > station.SoilNode)
+    {
+        auto& top = station.Edata.back();
+        const double ice = mass / (Constants::density_ice * top.L);
+        top.theta[ICE] += ice;
+        top.theta[AIR] = std::max(0., top.theta[AIR] - ice);
+        top.updDensity();
+    }
+    else
+    {
+        // On bare ground the next snow layer incorporates this surface ice in addSnowLayers.
+        surface.hoar += mass;
+    }
+    return true;
+}
+
+// Both atmospheric and lateral snow use the same 3.7 element, node and surface-hoar initialization.
+// The caller has already determined the layer thickness and density for its source.
+void Snowpack::addSnowLayers(const CurrentMeteo& Mdata, SnowStation& Xdata, double hn, const double rho_hn,
+                             const size_t nAddE)
+{
+    const size_t nOldN = Xdata.getNumberOfNodes();
+    const size_t nOldE = Xdata.getNumberOfElements();
+	// Check whether surface hoar could be buried
+	size_t nHoarE;
+	double hoar = Xdata.Ndata[nOldN-1].hoar;
+	if (nOldE > 0 && Xdata.Edata[nOldE-1].theta[SOIL] < Constants::eps2) {
+		// W.E. of surface hoar must be larger than a threshold to be buried
+		if (hoar > 1.5*MM_TO_M(hoar_min_size_buried)*hoar_density_surf) {
+			nHoarE = 1;
+		} else if (!(change_bc && meas_tss) /*Flux BC (NEUMANN) typically produce less SH*/
+		               && (hoar > MM_TO_M(hoar_min_size_buried)*hoar_density_surf)) {
+			nHoarE = 1;
+		} else {
+			nHoarE = 0;
+		}
+	} else { // Add surface hoar on ground to first new snow element(s)
+		nHoarE = 0;
+		hn += hoar/rho_hn;
+		Xdata.Ndata[nOldN-1].hoar = 0.;
+	}
+
+	Xdata.Albedo = Constants::max_albedo;
+
+	const size_t nNewN = nOldN + nAddE + nHoarE;
+	const size_t nNewE = nOldE + nAddE + nHoarE;
+	Xdata.resize(nNewE);
+	vector<NodeData>& NDS = Xdata.Ndata;
+	vector<ElementData>& EMS = Xdata.Edata;
+
+	// Create hoar layer
+	if (nHoarE > 0) {
+		// Since mass of hoar was already added to element below, substract....
+		// Make sure you don't try to extract more than is there
+		hoar = std::max(0.,std::min(EMS[nOldE-1].M - 0.1,hoar));
+		const double L0 = EMS[nOldE-1].L;
+		const double dL = -hoar/(EMS[nOldE-1].Rho);
+		EMS[nOldE-1].L0 = EMS[nOldE-1].L = L0 + dL;
+
+		EMS[nOldE-1].E = EMS[nOldE-1].Eps = EMS[nOldE-1].dEps = EMS[nOldE-1].Eps_e = EMS[nOldE-1].Eps_v = EMS[nOldE-1].S = 0.0;
+		const double Theta0 = EMS[nOldE-1].theta[ICE];
+		EMS[nOldE-1].theta[ICE] *= L0/EMS[nOldE-1].L;
+		EMS[nOldE-1].theta[ICE] += -hoar/(Constants::density_ice*EMS[nOldE-1].L);
+		EMS[nOldE-1].theta[ICE] = std::max(EMS[nOldE-1].theta[ICE],0.);
+		EMS[nOldE-1].theta_i_reservoir = 0.0;
+		EMS[nOldE-1].theta_i_reservoir_cumul = 0.0;
+		EMS[nOldE-1].theta[WATER] *= L0/EMS[nOldE-1].L;
+		EMS[nOldE-1].theta[WATER_PREF] *= L0/EMS[nOldE-1].L;
+		for (unsigned int ii = 0; ii < Xdata.number_of_solutes; ii++)
+			EMS[nOldE-1].conc[ICE][ii] *= L0*Theta0/(EMS[nOldE-1].theta[ICE]*EMS[nOldE-1].L);
+		EMS[nOldE-1].M -= hoar;
+		assert(EMS[nOldE-1].M>=0.); //the mass must be positive
+		EMS[nOldE-1].theta[AIR] = std::max(0., 1.0 - EMS[nOldE-1].theta[WATER] - EMS[nOldE-1].theta[WATER_PREF]
+		                                - EMS[nOldE-1].theta[ICE] - EMS[nOldE-1].theta[SOIL]);
+		EMS[nOldE-1].updDensity();
+		assert(EMS[nOldE-1].Rho>=0. || EMS[nOldE-1].Rho==IOUtils::nodata); //we want positive density
+		// Take care of old surface node
+		NDS[nOldN-1].z += dL + NDS[nOldN-1].u;
+		NDS[nOldN-1].u = 0.0;
+		NDS[nOldN-1].hoar = 0.0;
+		// Now fill nodal data for upper hoar node
+		NDS[nOldN].T = t_surf;              // The temperature of the new node
+		double p_vapor = Atmosphere::vaporSaturationPressure(NDS[nOldN].T);
+		NDS[nOldN].rhov = Atmosphere::waterVaporDensity(NDS[nOldN].T, p_vapor);
+		// The new nodal position;
+		NDS[nOldN].z = NDS[nOldN-1].z + NDS[nOldN-1].u + hoar/hoar_density_buried;
+		NDS[nOldN].u = 0.0;                 // Initial displacement is 0
+		NDS[nOldN].hoar = hoar / hoar_density_buried;         // Surface hoar initial size
+		NDS[nOldN].udot = 0.0;               // Settlement rate is also 0
+		NDS[nOldN].f = 0.0;                 // Unbalanced forces is 0
+		NDS[nOldN].S_n = IOUtils::nodata;
+		NDS[nOldN].S_s = IOUtils::nodata;
+	} else { // Make sure top node surface hoar mass is removed
+		NDS[nOldN-1].hoar = 0.0;
+	}
+
+	// Fill the nodal data
+	if (!useSoilLayers && (nOldN-1 == Xdata.SoilNode)) // New snow on bare ground w/o soil
+		NDS[nOldN-1].T = 0.5*(t_surf + Mdata.ta);
+	const double Ln = (hn / (double)nAddE);               // New snow element length
+	double z0 = NDS[nOldN-1+nHoarE].z + NDS[nOldN-1+nHoarE].u + Ln; // Position of lowest new node
+	for (size_t n = nOldN+nHoarE; n < nNewN; n++) { //loop over the nodes
+		NDS[n].T = t_surf;                  // Temperature of the new node
+		double p_vapor = Atmosphere::vaporSaturationPressure(NDS[n].T);
+		NDS[n].rhov = Atmosphere::waterVaporDensity(NDS[n].T, p_vapor);
+		NDS[n].z = z0;                      // New nodal position
+		NDS[n].u = 0.0;                     // Initial displacement is 0
+		NDS[n].hoar = 0.0;                  // The new snow surface hoar is set to zero
+		NDS[n].udot = 0.0;                  // Settlement rate is also 0
+		NDS[n].f = 0.0;                     // Unbalanced forces are 0
+		NDS[n].S_n = IOUtils::nodata;
+		NDS[n].S_s = IOUtils::nodata;
+		z0 += Ln;
+	}
+
+	// Fill the element data
+	for (size_t e = nOldE; e < nNewE; e++) { //loop over the elements
+		const bool is_surface_hoar = (nHoarE && (e == nOldE));
+		const double length = (NDS[e+1].z + NDS[e+1].u) - (NDS[e].z + NDS[e].u);
+		const double density = (is_surface_hoar)? hoar_density_buried : rho_hn;
+		fillNewSnowElement(Mdata, length, density, is_surface_hoar, Xdata.number_of_solutes, EMS[e]);
+		// To satisfy the energy balance, we should trigger an explicit treatment of the top boundary condition of the energy equation
+		// when new snow falls on top of wet snow or melting soil. This can be done by putting a tiny amount of liquid water in the new snow layers.
+		// Note that we use the same branching condition as in the function Snowpack::neumannBoundaryConditions(...)
+		const double theta_r = ((watertransportmodel_snow=="RICHARDSEQUATION" && Xdata.getNumberOfElements()>Xdata.SoilNode) || (watertransportmodel_soil=="RICHARDSEQUATION" && Xdata.getNumberOfElements()==Xdata.SoilNode)) ? (PhaseChange::RE_theta_threshold) : (PhaseChange::theta_r);
+		if(nOldE > 0 && EMS[nOldE-1].theta[WATER] > theta_r + Constants::eps && EMS[nOldE-1].theta[ICE] > Constants::eps) {
+			EMS[e].theta[WATER]+=(2.*Constants::eps);
+			EMS[e].theta[ICE]-=(2.*Constants::eps)*(Constants::density_water/Constants::density_ice);
+			EMS[e].theta[AIR]+=((Constants::density_water/Constants::density_ice)-1.)*(2.*Constants::eps);
+		}
+		if (variant == "SEAICE" ) {
+			const double BrineSal_new = (EMS[e].theta[WATER] == 0.) ? (0.) : (EMS[e].salinity / EMS[e].theta[WATER]);
+			EMS[e].meltfreeze_tk = Xdata.Seaice->calculateMeltingTemperature(BrineSal_new);
+		} else {
+			EMS[e].meltfreeze_tk = Constants::meltfreeze_tk;
+		}
+
+		Xdata.ColdContent += EMS[e].coldContent(); //update cold content
+	}   // End elements
+
+	// Finally, update the computed snowpack height
+	Xdata.cH = NDS[nNewN-1].z + NDS[nNewN-1].u;
+	Xdata.ErosionLevel = nNewE-1;
 }
 
 /**
@@ -1967,14 +2001,18 @@ void Snowpack::compSnowFall(const CurrentMeteo& Mdata, SnowStation& Xdata, doubl
  * -# In the next step the CREEPING deformations and 1d state of stress within the snowpack
  * at each exposition are found.  If SNOWFALL and SNOWDRIFT has occured then the finite
  * element matrices (connectivities) must be rebuilt.  >>>>CREEP MODULE<<<<<
- * @param Mdata The Meteorological forcing is now passed by copy so changes won't propagate to the caller
+ * @param Mdata Meteorological forcing for this timestep.
  * @param Xdata
  * @param cumu_precip Variable to store amount of precipitation (kg m-2)
  * @param Bdata
  * @param Sdata
+ * @param mass_erode Negative prescribed erosion in kg/m².
+ * @param lateral When present, CHM supplies gross transfers: erode the old surface first,
+ *        then add the lateral deposit at its own density before atmospheric snowfall.
  */
 void Snowpack::runSnowpackModel(CurrentMeteo& Mdata, SnowStation& Xdata, double& cumu_precip,
-                                BoundCond& Bdata, SurfaceFluxes& Sdata, double mass_erode)
+                                BoundCond& Bdata, SurfaceFluxes& Sdata, double mass_erode,
+                                const LateralDeposit* lateral)
 {
 	// HACK -> couldn't the following objects be created once in init ?? (with only a reset method ??)
 	WaterTransport watertransport(cfg);
@@ -1994,6 +2032,12 @@ void Snowpack::runSnowpackModel(CurrentMeteo& Mdata, SnowStation& Xdata, double&
 		if (Mdata.psum_ph==IOUtils::nodata)
 			throw NoDataException("Missing precipitation phase", AT);
 
+		// A face can both release and receive debris. Erode the old layers first so
+		// the new layers see the exposed surface temperature, even for zero net SWE.
+		const bool erode_old_surface = lateral && mass_erode < 0.;
+		if (erode_old_surface)
+			snowdrift.compSnowDrift(Mdata, Xdata, Sdata, mass_erode, true);
+
 		// Set and adjust boundary conditions
 		surfaceCode = NEUMANN_BC;
 		double meltfreeze_tk = (Xdata.getNumberOfElements()>0)? Xdata.Edata[Xdata.getNumberOfElements()-1].meltfreeze_tk : Constants::meltfreeze_tk;
@@ -2006,21 +2050,23 @@ void Snowpack::runSnowpackModel(CurrentMeteo& Mdata, SnowStation& Xdata, double&
 			}
 		}
 
-		// If it is SNOWING, find out how much, prepare for new FEM data. If raining, cumu_precip is set back to 0
-		compSnowFall(Mdata, Xdata, cumu_precip, Sdata);
-
-		// Check to see if snow is DRIFTING, compute a simple snowdrift index and erode layers if
-		// neccessary. Note that also the very important friction velocity is computed in this
-		// routine and later used to compute the Meteo Heat Fluxes
-		if (!alpine3d) { //HACK: we need to set to 0 the external drift
-			double tmp=0.;
-			snowdrift.compSnowDrift(Mdata, Xdata, Sdata, tmp);
-		} else
-		{
-            double tmp = mass_erode;
-            snowdrift.compSnowDrift(Mdata, Xdata, Sdata, tmp);
+        if (lateral && lateral->mass > 0. && !lateral->absorbIfUnresolved(Xdata))
+        {
+            const double depth = lateral->mass / lateral->density;
+            // Atmospheric snow can wait in the precipitation accumulator. Routed SWE
+            // already belongs to this face, including deposits thinner than one element.
+            const auto layers = std::max<size_t>(1, static_cast<size_t>(depth / (height_new_elem * Xdata.cos_sl)));
+            addSnowLayers(Mdata, Xdata, depth, lateral->density, layers);
         }
-//			snowdrift.compSnowDrift(Mdata, Xdata, Sdata, cumu_precip);
+
+        // The precipitation accumulator and rain fraction belong to the atmospheric forcing.
+        // The native technical-snow and rainfall routines each run once.
+        compSnowFall(Mdata, Xdata, cumu_precip, Sdata);
+        if (!erode_old_surface)
+        {
+            double drift = alpine3d ? mass_erode : 0.;
+            snowdrift.compSnowDrift(Mdata, Xdata, Sdata, drift);
+        }
 
 		if (Xdata.Seaice != NULL) {
 			// Reinitialize and compute the initial meteo heat fluxes

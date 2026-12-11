@@ -1,8 +1,8 @@
 module chm_crocus_bridge
-    use iso_c_binding, only: c_float, c_int
+    use iso_c_binding, only: c_float, c_int, c_bool
     implicit none
     private
-    public :: chm_crocus_initialize, chm_crocus_step
+    public :: chm_crocus_initialize, chm_crocus_step, chm_crocus_transport_ready
 
     ! Keep these interoperable types in the same order as crocus_bridge.hpp.
     type, bind(C) :: forcing
@@ -26,6 +26,14 @@ contains
         call ini_csts()
         call ini_surf_csts()
     end subroutine
+
+    ! Share Crocus's layer-creation thresholds with the CHM caller. It retains both mass
+    ! and depth of lateral deposits until their mass (kg/m²) and rate (kg/m²/s) qualify.
+    logical(c_bool) function chm_crocus_transport_ready(mass, dt) bind(C)
+        use modd_snow_metamo, only: xuepsi_smp, xuepsi
+        real(c_float), value :: mass, dt
+        chm_crocus_transport_ready = mass > 200.0*xuepsi_smp .and. mass/dt > xuepsi
+    end function
 
     subroutine chm_crocus_step(n, state, met, ground, pending_snow, out) bind(C)
         use modd_csts, only: xrd, xrv, xcpd, xp00, xg, xstefan, xlstt
@@ -52,7 +60,7 @@ contains
         ! The upstream fresh-snow routine has a single-precision mass threshold.
         ! Accumulate sub-threshold snowfall instead of losing water or calling with zero layers.
         blowing = 0.
-        if (met%transported_mass > 200.0*xuepsi_smp .and. met%transported_mass/met%dt > xuepsi) then
+        if (chm_crocus_transport_ready(met%transported_mass, met%dt)) then
             ! Native Crocus accepts deposited snow separately from atmospheric snowfall.
             blowing(1,:) = [met%transported_mass/met%dt, met%transported_density, 0.0003, 0.9]
         else

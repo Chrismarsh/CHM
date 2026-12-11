@@ -53,6 +53,7 @@
  * \endrst
  *
  * **Depends:**
+ * - Solar elevation "solar_el" [degrees]
  * - Incoming shortwave radiation, all beams "iswr" [ \f$ W \cdot m^{-2} \f$ ]
  * - Incomging longwave radiation "ilwr" [ \f$ W \cdot m^{-2} \f$ ]
  * - Relative humidity "rh" [%]
@@ -65,6 +66,9 @@
  * **Optional:**
  * - Optionally, depend on the ``_subcanopy`` variants of the above
  * - Blowing snow erosion/deposition mass "drift_mass" [mm]
+ * - Gross avalanche release and deposit "avalanche_release_swe" and "avalanche_deposit_swe" [mm SWE per step]
+ * - Avalanche receiving density "avalanche_deposit_density" [kg/m³]
+ * - Legacy signed volumes "delta_avalanche_mass" [m³ water] and "delta_avalanche_snowdepth" [m³ snow]
  * - Ground temperature "T_g" [\f$  {}^\circ C   \f$]
  *
  * **Provides:**
@@ -74,7 +78,8 @@
  * - Surface exchange layer temperature "T_s_0"
  * - Number of discretization nodes "n_nodes"
  * - Number of discretization layers "n_elem"
- * - Snowdepth "snowdepthavg" [m]
+ * - Slope-normal snow depth "snowdepthavg" and vertical snow depth "snowdepthavg_vert" [m]
+ * - Surface-layer liquid water including preferential flow "Sliq[0]" [kg/m²]
  * - Sensible heat flux "H" [ \f$ W \cdot m^{-2} \f$ ]
  * - Latent heat flux "E" [ \f$ W \cdot m^{-2} \f$ ]
  * - Ground heat flux "G" [ \f$ W \cdot m^{-2} \f$ ]

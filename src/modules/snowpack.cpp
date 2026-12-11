@@ -22,11 +22,32 @@
 //
 
 #include "snowpack.hpp"
+#include "snow_redistribution.hpp"
 REGISTER_MODULE_CPP(Lehning_snowpack);
+
+namespace
+{
+// SnowSlide samples the previous column at the start of the next CHM step, including after restart.
+void publish_snow_state(mesh_elem& face, const SnowStation& station)
+{
+    const double depth = station.cH - station.Ground;
+    (*face)["swe"_s] = station.swe;
+    (*face)["snowdepthavg"_s] = depth;
+    (*face)["snowdepthavg_vert"_s] = depth / std::max(0.001, std::cos(face->slope()));
+    double surface_water = 0.;
+    if (station.getNumberOfElements() > station.SoilNode)
+    {
+        const auto& top = station.Edata.back();
+        surface_water = top.L * (top.theta[WATER] + top.theta[WATER_PREF]) * Constants::density_water;
+    }
+    (*face)["Sliq[0]"_s] = surface_water; // kg/m², including preferential-flow water
+}
+} // namespace
 
 Lehning_snowpack::Lehning_snowpack(config_file cfg)
         : module_base("Lehning_snowpack", parallel::data, cfg)
 {
+    depends("solar_el");
     depends("iswr");
     depends("ilwr");
     depends("rh");
@@ -44,7 +65,7 @@ Lehning_snowpack::Lehning_snowpack(config_file cfg)
     optional("frac_precip_rain_subcanopy");
     optional("iswr_subcanopy");
     optional("ilwr_subcanopy");
-    optional("drift_mass");
+    snow_redistribution::declare_inputs(*this);
 
     optional("T_g");
 
@@ -55,6 +76,8 @@ Lehning_snowpack::Lehning_snowpack(config_file cfg)
     provides("n_nodes");
     provides("n_elem");
     provides("snowdepthavg");
+    provides("snowdepthavg_vert");
+    provides("Sliq[0]");
 
 //    if(!has_optional("snow_albedo"))
 //        provides("snow_albedo");
@@ -199,33 +222,22 @@ void Lehning_snowpack::run(mesh_elem &face)
     data.cum_precip  += Mdata.psum; //running sum of the precip. snowpack removes the rain component for us.
     data.meteo->compMeteo(Mdata,*(data.Xdata),false,false); // no canopy model
 
-    double mass_erode = 0;
+    const auto transfer = snow_redistribution::read(*this, face);
+    const bool slide_coupled = has_optional("avalanche_deposit_density") || has_optional("delta_avalanche_mass");
+    const double erosion = transfer.erosion();
+    if (slide_coupled && erosion > data.Xdata->swe + 1e-6 * std::max(1., data.Xdata->swe))
+        CHM_THROW_EXCEPTION(module_error, "Transport exceeds available SNOWPACK SWE on face " +
+                                              std::to_string(face->cell_global_id) + ". Check reserve_drift_erosion.");
 
-    if(has_optional("drift_mass"))
+    // The standalone PBSM coupling in SNOWPACK 3.7 mixes drift into precipitation.
+    // Preserve its liquid mass and count the incoming wind mass once. With SnowSlide,
+    // lateral snow has its own density and the atmospheric forcing keeps its original phase.
+    if (!slide_coupled && transfer.wind > 0.)
     {
-
-        double mass = (*face)["drift_mass"_s];
-        mass = is_nan(mass) ? 0 : mass;
-
-        if(mass > 0)
-        {
-
-            // Drift deposition is always snow, but the natural precipitation keeps its own
-            // rain/snow phase. Blend the phase so SNOWPACK removes exactly the natural rain:
-            //   precip_rain = (natural + mass) * psum_ph  ==  natural * natural_ph
-            // This avoids turning the liquid part of the natural precipitation into snowfall.
-            const double natural_psum = Mdata.psum;
-            const double natural_ph   = Mdata.psum_ph;
-
-            Mdata.psum += mass;
-            data.cum_precip  += mass; //only add the drift mass; natural precip already added above
-
-            Mdata.psum_ph = (Mdata.psum > 0.) ? (natural_psum * natural_ph / Mdata.psum) : 0.;
-        }
-        else
-        {
-            mass_erode = mass; // snowpack expects the mass erode to be negative
-        }
+        const double rain = Mdata.psum * Mdata.psum_ph;
+        Mdata.psum += transfer.wind;
+        data.cum_precip += transfer.wind;
+        Mdata.psum_ph = Mdata.psum > 0. ? rain / Mdata.psum : 0.;
     }
 
     // To collect surface exchange data for output
@@ -240,11 +252,13 @@ void Lehning_snowpack::run(mesh_elem &face)
 
     try
     {
-        data.sp->runSnowpackModel(Mdata, *(data.Xdata), data.cum_precip, Bdata,surface_fluxes,mass_erode);
+        const Snowpack::LateralDeposit deposit{transfer.incoming(), transfer.incoming_density()};
+        data.sp->runSnowpackModel(Mdata, *data.Xdata, data.cum_precip, Bdata, surface_fluxes, -erosion,
+                                  slide_coupled ? &deposit : nullptr);
         surface_fluxes.collectSurfaceFluxes(Bdata, *(data.Xdata), Mdata);
     }catch(...)
     {
-        if (data.Xdata->swe > 3)
+        if (data.Xdata->swe > 3 || (slide_coupled && (erosion > 0. || transfer.incoming() > 0.)))
         {
 
             auto details = "(" + std::to_string(face->center().x()) +
@@ -318,10 +332,8 @@ void Lehning_snowpack::run(mesh_elem &face)
 
     }
 
-    //always write out 0 swe regardless of amount of swee
-    (*face)["swe"_s]=data.Xdata->swe;
+    publish_snow_state(face, *data.Xdata);
     (*face)["mass_snowpack_removed"_s]=data.Xdata->ErosionMass;
-    (*face)["snowdepthavg"_s]=data.Xdata->cH - data.Xdata->Ground; // cH includes soil depth if SNP_SOIL == 1, hence subtracting Ground height
     (*face)["runoff"_s]=surface_fluxes.mass[SurfaceFluxes::MS_SNOWPACK_RUNOFF];
     (*face)["evap"_s]=surface_fluxes.mass[SurfaceFluxes::MS_EVAPORATION];
 //    (*face)["sum_runoff"_s]=  (*face["sum_runoff"_s] + surface_fluxes.mass[SurfaceFluxes::MS_SNOWPACK_RUNOFF]);
@@ -497,6 +509,7 @@ void Lehning_snowpack::init(mesh& domain)
 
         d.Xdata = std::make_shared<SnowStation>(false,false);
         d.Xdata->initialize(SSdata,0);
+        publish_snow_state(face, *d.Xdata);
 //        d.Xdata->cos_sl = 1;
 //        d.Xdata->windward = false;
 //        d.Xdata->rho_hn = 0;
@@ -1105,8 +1118,7 @@ void Lehning_snowpack::load_checkpoint(mesh& domain, netcdf& chkpt)
         }
         
         // Set output variables from loaded state
-        (*face)["swe"_s] = Xdata.swe;
-        (*face)["snowdepthavg"_s] = Xdata.cH - Xdata.Ground;
+        publish_snow_state(face, Xdata);
         
         if (Xdata.swe > 0)
         {

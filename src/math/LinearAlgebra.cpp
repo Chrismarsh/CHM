@@ -23,6 +23,8 @@
 
 #include "LinearAlgebra.hpp"
 
+#include <chrono>
+
 namespace math
 {
     namespace LinearAlgebra
@@ -232,27 +234,26 @@ namespace math
             m_rhs->sumIntoGlobalValue(global_idx, 0, val, true);
         }
 
-        SolveConverge NearestNeighborProblem::Solve()
+        SolveConverge NearestNeighborProblem::Solve(bool throw_on_failure, double* ilut_seconds, double* gmres_seconds)
         {
             m_matrix->fillComplete();
+            using Clock = std::chrono::steady_clock;
+            const auto start = ilut_seconds ? Clock::now() : Clock::time_point{};
             m_preconditioner->compute();
+            if (ilut_seconds)
+                *ilut_seconds += std::chrono::duration<double>(Clock::now() - start).count();
 
-            // Solve the linear system.
+            // This includes the Krylov iterations and their reductions, measured after ILUT.
+            const auto gmres_start = gmres_seconds ? Clock::now() : Clock::time_point{};
             m_solver->reset(Belos::Problem);
-            {
-                Belos::ReturnType solveResult = m_solver->solve();
-                if (solveResult != Belos::Converged)
-                {
-                    if (m_comm->getRank() == 0)
-                    {
-                        CHM_THROW_EXCEPTION(module_error, "Belos solver failed to converge");
-                    }
-                    // return EXIT_FAILURE;
-                }
-            }
+            const bool converged = m_solver->solve() == Belos::Converged;
+            if (gmres_seconds)
+                *gmres_seconds += std::chrono::duration<double>(Clock::now() - gmres_start).count();
+            if (!converged && throw_on_failure)
+                CHM_THROW_EXCEPTION(module_error, "Belos solver failed to converge");
 
-            // Get (and return) convergence info
             SolveConverge tmp;
+            tmp.converged = converged;
             tmp.numIters = m_solver->getNumIters();
             tmp.residual = m_solver->achievedTol();
             return tmp;
