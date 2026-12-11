@@ -104,14 +104,13 @@ class metdata
         std::vector<std::shared_ptr<filter_base>> filters;
     };
 
-    /**
-     *
-     * @param mesh
-     * @param output_dir
-     * @param num_stations_to_use OPtionally the number of statons we require which might require a bbox expansion to
-     * search
-     */
-    metdata(const mesh& mesh, boost::filesystem::path output_dir, boost::optional<int> num_stations_to_use);
+    /// @param mesh Local mesh providing the horizontal CRS, search bounds and face centres.
+    /// @param output_dir Working directory for forcing diagnostics.
+    /// @param num_stations_to_use Requested number of nearest stations, used to expand the rank's search box if needed.
+    /// @param spline_forcing Enable the enclosing-cell retry for rectilinear NetCDF forcing.
+    /// @param search_radius Optional maximum face-to-station distance in mesh coordinate units for a radius search.
+    metdata(const mesh& mesh, boost::filesystem::path output_dir, boost::optional<int> num_stations_to_use,
+            bool spline_forcing = false, boost::optional<double> search_radius = boost::none);
 
     ~metdata();
 
@@ -138,7 +137,7 @@ class metdata
     void write_stations_to_ptv(const std::string& path);
 
     /**
-      * Returns a set of stations within the search radius (meters) centered on the point x,y
+      * Returns primary stations within the horizontal search radius centred on (x, y), in mesh coordinate units.
     * @param x
     * @param y
     * @param radius
@@ -161,6 +160,11 @@ class metdata
     /// Number of stations
     /// @return
     size_t nstations();
+
+    /// @param local_face Index of an owned face on this MPI rank.
+    /// @return The four enclosing stations from the current file, or null if the grid, coverage or search radius
+    /// excludes a complete cell. The face checks spline stability and each module's requested observations.
+    std::shared_ptr<const station_list> enclosing_stations(size_t local_face) const;
 
     /// Number of timesteps
     /// @return
@@ -349,6 +353,13 @@ class metdata
     // actually contain any points and the bbox will need to be expanded to include _num_stations_to_use forcing
     // cells. This really only happens as a problem in MPI mode with gridded netcdf inputs
     boost::optional<int> _num_stations_to_use;
+    /// Mesh whose owned face centres need enclosing cells. Null when the configured forcing method skips this lookup.
+    mesh _spline_mesh;
+    /// Optional radius in mesh coordinate units. All four corners must lie within it to qualify for a face.
+    boost::optional<double> _search_radius;
+    /// Enclosing stations indexed by local face, rebuilt when a NetCDF file opens. Faces in the same cell share
+    /// a list. An empty vector disables the lookup for this file, and a null entry marks an ineligible face.
+    std::vector<std::shared_ptr<const station_list>> _face_corners;
 
     //all variables provided by met + filter
     std::set<std::string> _variables;

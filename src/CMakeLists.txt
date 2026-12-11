@@ -84,6 +84,7 @@ set(CHM_SRCS
         mesh/ugrid_writer.cpp
         mesh/vtk_writer.cpp
 
+		interpolation/forcing_stencil.cpp
 		interpolation/inv_dist.cpp
 		interpolation/TPSpline.cpp
 		interpolation/nearest.cpp

@@ -76,7 +76,7 @@ void MS_wind::run(mesh& domain)
             auto face = domain->face(i);
 		     std::vector<boost::tuple<double, double, double> > u;
 		     std::vector<boost::tuple<double, double, double> > v;
-		     for (auto &s : face->stations())
+		     for (auto &s : face->stations({"U_R"_s, "vw_dir"_s}))
 		     {
 		       if (is_nan((*s)["U_R"_s]) || is_nan((*s)["vw_dir"_s]))
 			 continue;
@@ -243,7 +243,7 @@ void MS_wind::run(mesh& domain)
 
              std::vector<boost::tuple<double, double, double> > u;
              std::vector<boost::tuple<double, double, double> > v;
-             for (auto &s : face->stations())
+             for (auto &s : face->stations({"U_R"_s, "vw_dir"_s}))
              {
                if (is_nan((*s)["U_R"_s]) || is_nan((*s)["vw_dir"_s]))
                  continue;

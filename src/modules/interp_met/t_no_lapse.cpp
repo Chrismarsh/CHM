@@ -60,7 +60,7 @@ void t_no_lapse::run(mesh_elem& face)
 
     //lower all the station values to sea level prior to the interpolation
     std::vector< boost::tuple<double, double, double> > lowered_values;
-    for (auto& s : face->stations())
+    for (auto& s : face->stations({"t"_s}))
     {
         if( is_nan((*s)["t"_s]))
             continue;

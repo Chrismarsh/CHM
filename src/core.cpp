@@ -611,7 +611,8 @@ void core::config_forcing(pt::ptree &value)
 
     // This needs to be initialized with the mesh prior to the forcing being loaded because
     // metdata needs to know about the meshes' coordinate system and bounding box to only load nearby stations
-    _metdata = std::make_shared<metdata>(_mesh, output_folder_path, N);
+    _metdata = std::make_shared<metdata>(_mesh, output_folder_path, N, _interpolation_method == interp_alg::tpspline,
+                                        radius);
 
     // Set get_stations to be the correct lookup function
     if(radius)
@@ -680,18 +681,6 @@ void core::config_forcing(pt::ptree &value)
         if(_metdata->missing_z())
         {
             SPDLOG_WARN("No geopotential height field found in the netcdf file. Using the height of nearest triangle to estimate. This is almost certainly NOT what you want");
-
-            for(size_t i = 0; i < _mesh->size_local_faces(); i++)
-            {
-                for (auto face = _mesh->face(i); auto& s : face->stations())
-                {
-                    if(s->z() == -9999)
-                    {
-                        s->z(face->get_z());
-                    }
-                }
-
-            }
         }
     } else
     {
@@ -2941,13 +2930,22 @@ void core::populate_face_station_lists()
 
     SPDLOG_DEBUG("Populating each face's station list");
 
+    // Each loaded station s, including corners outside the primary search box, takes the elevation of its
+    // nearest local face centre when the forcing file omits the height field.
+    if (_metdata->missing_z())
+    {
+        for (const auto& s : _metdata->stations())
+            s->z(_mesh->find_closest_face(s->x(), s->y())->get_z());
+    }
+
     for (size_t i = 0; i < _mesh->size_local_faces(); i++)
     {
         auto f = _mesh->face(i);
-        f->stations().clear();
-
+        // stations holds f's primary search result. corners is the optional four-point list for the same face
+        // in this forcing file. reset() checks both geometries at f's centre.
         auto stations = _metdata->get_stations(f->get_x(), f->get_y());
-        f->stations().insert(std::end(f->stations()), std::begin(stations), std::end(stations));
+        auto corners = _metdata->enclosing_stations(i);
+        f->forcing.reset(std::move(stations), std::move(corners), f->get_x(), f->get_y());
 
         f->nearest_station() = _metdata->nearest_station(f->get_x(), f->get_y()).at(0);
     }

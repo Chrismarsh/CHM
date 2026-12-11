@@ -61,7 +61,7 @@ void Thornton_p::run(mesh_elem& face)
     }
     std::vector< boost::tuple<double, double, double> > ppt;
     std::vector< boost::tuple<double, double, double> > staion_z;
-    for (auto& s : face->stations())
+    for (auto& s : face->stations({"p"_s}))
     {
         if( is_nan((*s)["p"_s]))
             continue;

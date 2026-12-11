@@ -54,7 +54,7 @@ void rh_no_lapse::run(mesh_elem &face)
 {
 
     std::vector<boost::tuple<double, double, double> > lowered_values;
-    for (auto &s : face->stations())
+    for (auto &s : face->stations({"rh"_s}))
     {
         if( is_nan((*s)["rh"_s]))
             continue;

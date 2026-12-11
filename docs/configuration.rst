@@ -655,13 +655,12 @@ for more details on the file specifications.
     Including json sub-config files in this section is not supported
 
 
-Input forcing stations do not need to be located within the simulation
-domain. Therefore they can act as ‘virtual stations’ so-as to use
-reanalysis data, or met stations located outside of the basin. However, because global datasets
-cannot generally be loaded all at once into memory without significant memory pressure, the met loader
-only loads points that are within the bounding box of the mesh. For MPI runs, it only loads within
-the ranks' meshe sub-domain bounding box. If the number of stations within the bounding box cannot
-fullfill `num_stations_to_use`, the bounding box is expanded by 25% (up to 3 times).
+Forcing can come from reanalysis grid points or meteorological stations outside
+the basin. For NetCDF forcing, each rank limits its primary station search to
+its mesh bounding box. If the box contains fewer than the requested number of
+stations, CHM retries with an expanded box, extending each side by 25% of the
+current width or height. A rank also loads any grid points outside the box that
+it needs for the enclosing-cell spline retry.
 
 
 An example of this is shown below, where each black point is a virtual station, representing the center for a NetCDF grid cell from a NWP product.
@@ -690,7 +689,10 @@ An example of this is shown below, where each black point is a virtual station, 
    :default: None
 
 
-   The search radius (meters) surrounding any given triangle within which to search for a station. This is used to ensure only "close" stations are used. Cannot be used when ``station_N_nearest`` is set. Based off the center of the triangle.
+   Maximum horizontal distance from the face centre to a forcing station, in
+   mesh coordinate units (metres on a metre-based projection). This radius also
+   applies to each corner of an enclosing-cell retry. Specify either a radius or
+   :confval:`num_stations_to_use`.
 
 .. confval:: station_N_nearest
 
@@ -702,11 +704,12 @@ An example of this is shown below, where each black point is a virtual station, 
    :type: int
    :default: 5
 
-   The number of forcing inputs, e.g., netcdf cell centres or station timeseries, to include for the interpolation at a triangle.
+   The number of nearest forcing inputs, such as NetCDF grid points or stations,
+   to consider at each face. A module can use fewer observations if some
+   candidates have missing values for the current timestep.
 
-   Both ``station_search_radius`` and ``num_stations_to_use`` cannot be
-   simultaneously specified. If neither is specific, then ``num_stations_to_use:5`` is used as default.
-    If the :confval:`interpolant` mode is ``nearest``, then this is automatically set to 1.
+   Without an explicit count or radius, the spline and IDW methods use five
+   candidates. The ``nearest`` method sets the nearest-station count to one.
 
 
 .. confval:: interpolant
@@ -717,6 +720,18 @@ An example of this is shown below, where each black point is a virtual station, 
    Chooses either thin plate spline with tension (spline) or inverse
    distance weighting (idw). Nearest selects the closest
    station and only uses that with no interpolation.
+
+   The spline first uses the configured stations. If the spline matrix is singular,
+   the weights are non-finite, or their absolute sum exceeds 4, CHM retries with
+   the four grid points enclosing the face centre on rectilinear NetCDF forcing.
+   All four corners must satisfy any configured search radius and give stable
+   spline weights. Each corner must also have a value for every field the module
+   needs at that timestep. For example, wind interpolation needs both speed and
+   direction at the same station. These fields must be defined on the station.
+   CHM treats NaN and values within 1e-5 of -9999 as missing observations.
+   If neither spline is usable and primary observations are available, CHM
+   applies inverse-distance-squared weighting to those observations and logs
+   the first such fallback on each rank.
 
    .. code:: json
 

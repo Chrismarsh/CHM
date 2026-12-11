@@ -21,6 +21,8 @@
 // <http://www.gnu.org/licenses/>.
 
 #include "TPSpline.hpp"
+#include "inv_dist.hpp"
+#include <mutex>
 
 //#define FUNC_DEBUG
 #include <func/func.hpp>
@@ -55,7 +57,38 @@ static func::NonUniformExactInterpTable<3,double> TPSBasis_LUT({FUNC_SET_F(TPSBa
 
 double thin_plate_spline::operator()(std::vector< boost::tuple<double,double,double> >& sample_points, boost::tuple<double,double,double>& query_point)
 {
-    //func::Timer t;
+    // value holds an accepted estimate, including a valid zero for a dry precipitation field.
+    if (const auto value = try_interpolate(sample_points, query_point))
+        return *value;
+
+    // fallback is the IDW estimate from the samples supplied by this caller, in observation units.
+    const double fallback = inv_dist{}(sample_points, query_point);
+    // One warning flag per process (MPI rank), shared by every face, field, timestep and OpenMP thread.
+    static std::once_flag warned;
+    std::call_once(warned,
+                   [&]
+                   {
+                       SPDLOG_WARN(
+                           "Spline fell back to IDW at ({}, {}) with {} sample points because the spline weights were "
+                           "unstable. Further IDW fallback warnings on this rank are suppressed.",
+                           query_point.get<0>(), query_point.get<1>(), sample_points.size());
+                   });
+    return fallback;
+}
+
+std::optional<double> thin_plate_spline::try_interpolate(const std::vector<sample>& sample_points,
+                                                         const sample& query_point)
+{
+    if (sample_points.empty())
+        return std::nullopt;
+
+    // At a station the interpolant is its observation, even if the remaining sites
+    // do not constrain a 2-D surface.
+    for (const auto& point : sample_points)
+    {
+        if (point.get<0>() == query_point.get<0>() && point.get<1>() == query_point.get<1>())
+            return point.get<2>();
+    }
     //see if we can reuse our vectors
     if(sample_points.size() + 1 != size)
     {
@@ -64,6 +97,7 @@ double thin_plate_spline::operator()(std::vector< boost::tuple<double,double,dou
         A = MatrixXXd::Zero(size,size);
         b = VectorXd::Zero(size);
         x = VectorXd::Zero(size);
+        uninit_lu_decomp = true;
     }
 
     if(uninit_lu_decomp)
@@ -82,15 +116,10 @@ double thin_plate_spline::operator()(std::vector< boost::tuple<double,double,dou
                 double xdiff = (sxi - sxj);
                 double ydiff = (syi - syj);
 
-                //don't add in a duplicate point, otherwise we get nan
-                if (xdiff == 0. && ydiff == 0.)
-                    continue;
-
+                // The kernel is zero at zero separation. Explicitly overwrite that
+                // entry when the current station list contains coincident sites.
                 double Rd = 0.;
-                if (j == i) // diagonal
-                {
-                    Rd = 0.0;
-                } else
+                if (xdiff != 0. || ydiff != 0.)
                 {
                     double dij = sqrt(xdiff * xdiff + ydiff * ydiff); //distance between this set of observation points
 
@@ -136,46 +165,38 @@ double thin_plate_spline::operator()(std::vector< boost::tuple<double,double,dou
     if(reuse_LU)
         uninit_lu_decomp = false;
 
-    for(size_t i=0;i<size-1;i++)
+    if (!lu.isInvertible())
+        return std::nullopt;
+
+    // A * c fits the station observations with a final zero for the constraint. At the query the estimate is
+    // b^T * c. Solving A^T * x = b gives one weight per observation directly in x, in sample order.
+    b(0) = 1.0;
+    for (size_t i = 0; i < sample_points.size(); ++i)
     {
-        b(i) = sample_points.at(i).get<2>() ;
+        // dx and dy are the horizontal offsets from the query to station i in mesh coordinate units.
+        const double dx = sample_points[i].get<0>() - query_point.get<0>();
+        const double dy = sample_points[i].get<1>() - query_point.get<1>();
+        // r scales that separation by half the spline tension. Its square, dij, is the radial basis argument.
+        const double r = std::sqrt(dx * dx + dy * dy) * weight / 2.0;
+        const double dij = r * r;
+        b(i + 1) = dij < 32.0 ? TPSBasis_LUT(dij) : -(std::log(dij) + gamma);
     }
+    x = lu.transpose().solve(b);
 
-    b(size-1) = 0.0; //constant
+    // If each observation has error at most e, the error in the estimate is bounded by e * sum(abs(weights)).
+    // The dimensionless cutoff of 4 accepts up to fourfold amplification. Nearly collinear sites can exceed it
+    // even when the matrix has full rank, because large positive and negative weights cancel.
+    constexpr double max_weight_sum = 4.0;
+    // Only the first N entries multiply observations. The final entry multiplies the zero constraint.
+    const auto weights = x.head(sample_points.size());
+    if (!weights.allFinite() || weights.cwiseAbs().sum() > max_weight_sum)
+        return std::nullopt;
 
-    //solve equation
-    int s				= 0;
-
-    x =  lu.solve(b) ; //ldlt.solve(b);
-
-
-    double z0 = x(0);//little a
-
-    //skip x[0] we already pulled off above
-    double ex = query_point.get<0>();
-    double ey =  query_point.get<1>();
-
-    for (unsigned int i = 1; i < x.size() ;i++)
-    {
-        double sx = sample_points.at(i-1).get<0>(); //x
-        double sy = sample_points.at(i-1).get<1>(); //y
-
-        double xdiff = (sx  - ex);
-        double ydiff = (sy  - ey);
-        double dij = sqrt(xdiff*xdiff + ydiff*ydiff);
-        dij = (dij * weight/2.0) * (dij * weight/2.0);
-
-        //double Rd = -(log(dij) + gamma + gsl_sf_expint_E1(dij));
-        double Rd = 0;
-        if (dij < 32.0) Rd = TPSBasis_LUT(dij);
-        else          Rd = -(log(dij) + gamma);
-
-        z0 = z0 + x(i)*Rd;
-    }
-
-    //t.stop();
-    //counter.total += t.duration();
-    return z0;
+    // Accumulate the interpolated value in the same units as the observations.
+    double value = 0.0;
+    for (size_t i = 0; i < sample_points.size(); ++i)
+        value += weights(i) * sample_points[i].get<2>();
+    return value;
 }
 
 thin_plate_spline::thin_plate_spline(size_t sz, std::map<std::string,std::string> config )

@@ -121,6 +121,7 @@ using namespace H5;
 #include "interpolation.hpp"
 #include "math/coordinates.hpp"
 #include "station.hpp"
+#include "forcing_stencil.hpp"
 #include "timer.hpp"
 #include "timeseries.hpp"
 #include "timeseries/variablestorage.hpp"
@@ -276,10 +277,16 @@ public:
     /// @return
     std::shared_ptr<station>& nearest_station();
 
-    /**
-    * Returns the face's vector of stations
-    */
-  std::vector<std::shared_ptr<station>>& stations();
+    /// Primary station candidates for this face, before checking the current observations.
+    station_list& stations() { return forcing.nearest; }
+    /// @param fields Forcing variables the module reads together from each station at this timestep.
+    /// @return The list chosen by forcing_stencil::select(). A primary list can still contain missing observations.
+    const station_list& stations(forcing_fields fields)
+    {
+        return forcing.select(get_x(), get_y(), fields);
+    }
+    /// This face's primary stations, enclosing-cell alternative and cached spline stability for the current grid.
+    forcing_stencil forcing;
 
     /**
     * Checks if a point x,y is within the face
@@ -523,8 +530,6 @@ private:
 
     std::shared_ptr<timeseries> _data;
     timeseries::iterator _itr;
-
-    std::vector<std::shared_ptr<station>> _stations;
 
     std::shared_ptr<station> _nearest_station;
 
@@ -1266,12 +1271,6 @@ private:
 	tbb::concurrent_vector<tbb::concurrent_vector<rect*> > m_grid;
 
 };
-
-template < class Gt, class Fb>
-std::vector<std::shared_ptr<station>>& face<Gt, Fb>::stations()
-{
-    return _stations;
-}
 
 template < class Gt, class Fb>
 std::shared_ptr<station>& face<Gt, Fb>::nearest_station()
