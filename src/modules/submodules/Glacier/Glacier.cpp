@@ -26,7 +26,7 @@ namespace Glacier
         };
         static double Z(const double h, const double rho, const double T)
         {
-            auto k = k_1(T); 
+            const auto k = k_1(T);
             return std::exp(ice_density * k * h) * rho / ( ice_density - rho);
         };
         static double Z(const double h, const double rho, const double T, const double A, const double rho_c)
@@ -97,7 +97,6 @@ namespace Glacier
             {
                 const std::string err = std::format("Layer Bisection did not converge, with guess bounds ({},{}) and water equivalent {} mm",low_guess,high_guess,water_equivalent.value);
                 throw std::runtime_error(err);
-                break;
             }
             case Root::NoRootGuaranteed:
             {
@@ -273,9 +272,7 @@ namespace Glacier
         return result;
     };
 
-    Ice::Ice(const Params* _p) : p(_p) {};
-
-    Ice::Ice(const Params* _p, const units::Milimetres WE) : p(_p), _water_equivalent(WE) {};
+    Ice::Ice(const units::Milimetres WE) : _water_equivalent(WE) {};
 
     void Ice::accumulate(const units::Milimetres WE)
     {
@@ -284,7 +281,7 @@ namespace Glacier
 
     MeltInfo Ice::melt(const units::Milimetres input)
     {
-		units::Milimetres local_input = input;
+        const units::Milimetres local_input = input;
         auto melted = units::Milimetres{0.0};
 
         if (input > _water_equivalent)
@@ -293,13 +290,13 @@ namespace Glacier
 			_water_equivalent.value = 0.0;
         }
         else
-		{
+        {
             melted += input;
-			_water_equivalent -= input;
-		}
+	    _water_equivalent -= input;
+	}
 
-		units::Milimetres remaining_energy = local_input;
-		remaining_energy -= melted;
+	units::Milimetres remaining_energy = local_input;
+	remaining_energy -= melted;
         remaining_energy.value = std::max(remaining_energy.value,0.0);
 
         return MeltInfo{melted,
@@ -404,7 +401,7 @@ namespace Glacier
         };
     }
 
-	State::State(const Params* p) : firn(p), ice(p) {};
+	State::State(const Params* p) : firn(p) {};
 
 	State::State(const Params* p, const Ice& i) : firn(p), ice(i) {};
 

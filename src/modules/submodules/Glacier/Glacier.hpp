@@ -110,11 +110,10 @@ namespace Glacier
     /// Ice is modelled as single-layer, bulk quantity
     class Ice
     {
-        const Params* const p;
         units::Milimetres _water_equivalent{0.0};
     public:
-        explicit Ice(const Params*);
-        Ice(const Params*, units::Milimetres);
+        Ice() = default;
+        explicit Ice(units::Milimetres);
 
         void accumulate(units::Milimetres);
         MeltInfo melt(units::Milimetres);

@@ -14,7 +14,7 @@ static void verifyStability(const double k, const double dt)
 {
     if (k > 0.0 && k <= dt / 2)
     {
-        std::string err = std::format("In GlacierRouting, numerical stability conditions is not satisfied."
+        const std::string err = std::format("In GlacierRouting, numerical stability conditions is not satisfied."
                                       "k = {} s, and dt = {} s.",
                                       k, dt);
         throw std::runtime_error(err);
@@ -32,7 +32,7 @@ double LinearReservoir::get_c1(const double k, const double dt)
 
 double LinearReservoir::step(const double input)
 {
-    auto result = c0 * (input + last_input) + c1 * last_output;
+    const auto result = c0 * (input + last_input) + c1 * last_output;
 
     last_input = input;
     last_output = result;

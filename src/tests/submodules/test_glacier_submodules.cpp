@@ -17,7 +17,7 @@ constexpr double kTolerance = 1e-9;
 struct GlacierTestInputs : Glacier::Inputs
 {
     bool update = false;
-    bool update_now() const override { return update; }
+    [[nodiscard]] bool update_now() const override { return update; }
 };
 
 TEST(GlacierDensification, LinearAddsTheRequestedDensityIncrement)
@@ -130,8 +130,7 @@ TEST(GlacierLayeredFirn, OnlyFirnAboveThresholdConvertsToIce)
 
 TEST(GlacierIce, MeltIsLimitedByAvailableIceAndReportsUnusedEnergy)
 {
-    const Glacier::Params params;
-    Glacier::Ice ice(&params, units::Milimetres{80.0});
+    Glacier::Ice ice(units::Milimetres{80.0});
 
     const auto result = ice.melt(units::Milimetres{100.0});
 
@@ -155,7 +154,7 @@ TEST(GlacierMelt, ScenarioSelectionDistinguishesSnowFirnAndIce)
     const Glacier::Params params;
     Glacier::LayeredFirn firn(&params);
     firn.accumulate(units::Milimetres{100.0});
-    Glacier::Ice ice(&params, units::Milimetres{200.0});
+    Glacier::Ice ice(units::Milimetres{200.0});
     Glacier::State state(firn, ice);
 
     using Glacier::Melt::MeltScenario;
@@ -187,7 +186,7 @@ TEST(GlacierUpdates, FirnAboveTheIceThresholdIsTransferredToIce)
     std::deque<Glacier::Layer> layers;
     layers.emplace_back(Glacier::Layer::Height{1.0}, Glacier::Layer::Density{840.0});
     Glacier::LayeredFirn firn(&params, layers);
-    Glacier::Ice ice(&params);
+    auto ice = Glacier::Ice();
 
     Glacier::Updates::firn_to_ice(params, firn, ice);
 
@@ -308,7 +307,7 @@ TEST(RainSunEnergy, NoGlacierReturnsNoEnergy)
 
 TEST(RainSunEnergy, BareIceUsesIceEmissivity)
 {
-    auto inputs = RainSunEnergy::Inputs{.incoming_shortwave = units::Watts_per_m2{0.0},
+    const auto inputs = RainSunEnergy::Inputs{.incoming_shortwave = units::Watts_per_m2{0.0},
                                         .incoming_longwave = units::Watts_per_m2{300.0},
                                         .total_firn = units::Milimetres{0.0},
                                         .total_ice = units::Milimetres{1.0},
