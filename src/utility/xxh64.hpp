@@ -24,6 +24,7 @@
 #define XXH64_HPP
 
 #include <cstdint>
+#include <cstddef>
 
 struct xxh64
 {
