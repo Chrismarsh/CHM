@@ -16,7 +16,7 @@ RainSunEnergy::NetRadiation RainSunEnergy::compute(const Inputs& inputs, const P
     else
         return ZERO_RADIATION; // Total energy for melt from rain and run for a glacier, if there is no glacier, don't melt anything
 
-    const auto outgoing_lw = params.stefan_boltzman_constant * emissivity * std::pow(inputs.air_temperature.value, 4.0);
+    const auto outgoing_lw = params.stefan_boltzman_constant * emissivity * std::pow(inputs.air_temperature.value + 273.15, 4.0);
 
     const auto outgoing_sw = inputs.glacier_albedo * inputs.incoming_shortwave.value;
 
