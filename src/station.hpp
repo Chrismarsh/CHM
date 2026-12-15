@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <string>
 
 #include "variablestorage.hpp"
@@ -164,6 +165,13 @@ public:
  * Returns true if the specified variable is available in the timeseries.
  */
     bool has(const std::string &variable);
+
+    /// @param value Current observation read from a variable defined on the station.
+    /// @return True for NaN or a value less than 1e-5 from CHM's -9999 missing-value marker.
+    static bool is_missing(double value)
+    {
+        return std::isnan(value) || std::fabs(value + 9999.) < 1e-5;
+    }
 
     double& operator[](const uint64_t& hash);
     double& operator[](const std::string& variable);

@@ -42,15 +42,29 @@ namespace Atmosphere {
    // See Fig 1 and 2 of Kienzle (2010, Hydrological Processes)
     double corr_precip_slope(double p, double slope);
 
+    /**
+    * @brief Saturated vapour pressure
+    * @param T: air temperature (K)
+    * @return Saturated vapour pressure (Pa)
+    */
     double saturatedVapourPressure(const double& T);
 
-/// Density of air. Returns as kg/m^3
-double air_density(
-    /// Pascals
-    double p,
-    /// Kelvin
-    double T,
-    /// Pascals
-    double e);
+    /**
+    * @brief Slope of the saturated vapour pressure curve
+    * @param T: air temperature (Celsius)
+    * @return Derivative of the vapour pressure curve wrt Temperature (kPa/K)
+    */
+    double saturation_vapour_pressure_slope(double T);
 
-} // namespace Atmosphere
+    /**
+    * @brief Air density
+    * @param T: air temperature (Celsius)
+    * @param p: air pressure (kPa)
+    * @param v: vapour pressure (kPa)
+    * @return Air Density (kg/m^3)
+    */
+    double air_density(double T,double p,double v);
+
+}
+
+

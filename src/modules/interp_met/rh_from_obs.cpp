@@ -87,7 +87,7 @@ void rh_from_obs::run(mesh_elem& face)
     }
 
     std::vector< boost::tuple<double, double, double> > lowered_values;
-    for (auto& s : face->stations())
+    for (auto& s : face->stations({"t"_s, "rh"_s}))
     {
         if( is_nan((*s)["t"_s]) || is_nan((*s)["rh"_s]))
             continue;

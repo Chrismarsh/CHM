@@ -121,6 +121,7 @@ using namespace H5;
 #include "interpolation.hpp"
 #include "math/coordinates.hpp"
 #include "station.hpp"
+#include "forcing_stencil.hpp"
 #include "timer.hpp"
 #include "timeseries.hpp"
 #include "timeseries/variablestorage.hpp"
@@ -276,10 +277,16 @@ public:
     /// @return
     std::shared_ptr<station>& nearest_station();
 
-    /**
-    * Returns the face's vector of stations
-    */
-  std::vector<std::shared_ptr<station>>& stations();
+    /// Primary station candidates for this face, before checking the current observations.
+    station_list& stations() { return forcing.nearest; }
+    /// @param fields Forcing variables the module reads together from each station at this timestep.
+    /// @return The list chosen by forcing_stencil::select(). A primary list can still contain missing observations.
+    const station_list& stations(forcing_fields fields)
+    {
+        return forcing.select(get_x(), get_y(), fields);
+    }
+    /// This face's primary stations, enclosing-cell alternative and cached spline stability for the current grid.
+    forcing_stencil forcing;
 
     /**
     * Checks if a point x,y is within the face
@@ -436,8 +443,8 @@ public:
 
 //    void set_module_data(const std::string &module, face_info *fi);
 
-    template<typename T>
-    T& make_module_data(const std::string &module);
+    template<typename T, typename... Args>
+    T& make_module_data(const std::string &module, Args&&... args);
 
     std::string _debug_name; //for debugging to find the elem that we want
     int _debug_ID; //also for debugging. ID == the position in the output order, starting at 0
@@ -523,8 +530,6 @@ private:
 
     std::shared_ptr<timeseries> _data;
     timeseries::iterator _itr;
-
-    std::vector<std::shared_ptr<station>> _stations;
 
     std::shared_ptr<station> _nearest_station;
 
@@ -1268,12 +1273,6 @@ private:
 };
 
 template < class Gt, class Fb>
-std::vector<std::shared_ptr<station>>& face<Gt, Fb>::stations()
-{
-    return _stations;
-}
-
-template < class Gt, class Fb>
 std::shared_ptr<station>& face<Gt, Fb>::nearest_station()
 {
     return _nearest_station;
@@ -1789,15 +1788,15 @@ timeseries::iterator face<Gt, Fb>::now()
 
 
 template < class Gt, class Vb>
-template<typename T>
-T& face<Gt, Vb>::make_module_data(const std::string &module)
+template<typename T, typename... Args>
+T& face<Gt, Vb>::make_module_data(const std::string &module, Args&&... args)
 {
 
     //we don't already have this, make a new one.
     if(!_module_face_data[module])
     {
 //        T* data = new T;
-        _module_face_data[module] = std::make_unique<T>();
+        _module_face_data[module] = std::make_unique<T>(std::forward<Args>(args)...);
     }
 
     return get_module_data<T&>(module);

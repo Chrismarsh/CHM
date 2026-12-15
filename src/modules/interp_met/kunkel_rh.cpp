@@ -72,7 +72,7 @@ void kunkel_rh::run(mesh_elem &face)
 
     double lapse = lapse_rates[global_param->month() - 1] / 1000.0; // -> 1/m
     std::vector<boost::tuple<double, double, double> > lowered_values;
-    for (auto &s : face->stations())
+    for (auto &s : face->stations({"rh"_s}))
     {
         if( is_nan((*s)["rh"_s]))
             continue;

@@ -470,12 +470,7 @@ public:
 
     bool is_nan(const double& variable)
     {
-        if( std::fabs(variable - -9999.0) < 1e-5)
-            return true;
-        if( std::isnan(variable) )
-            return true;
-
-        return false;
+        return station::is_missing(variable);
     }
 
     bool is_water(mesh_elem& face)

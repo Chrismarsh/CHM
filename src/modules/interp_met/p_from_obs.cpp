@@ -123,9 +123,9 @@ void p_from_obs::run(mesh_elem& face)
     //now do the full interpolation
     std::vector< boost::tuple<double, double, double> > ppt;
     std::vector< boost::tuple<double, double, double> > station_z;
-    for (auto& s : face->stations())
+    for (auto& s : face->stations({"p"_s}))
     {
-        if( is_nan((*s)["t"_s]))
+        if( is_nan((*s)["p"_s]))
             continue;
         double u = (*s)["p"_s];
         ppt.push_back( boost::make_tuple(s->x(), s->y(), u ) );
