@@ -47,7 +47,7 @@ namespace Atmosphere {
     * @param T: air temperature (K)
     * @return Saturated vapour pressure (Pa)
     */
-    double saturatedVapourPressure(const double& T);
+    double saturatedVapourPressure(double T);
 
     /**
     * @brief Slope of the saturated vapour pressure curve
