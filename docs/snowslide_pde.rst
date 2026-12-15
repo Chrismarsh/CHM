@@ -91,6 +91,13 @@ by edge length integrates the flux across the edge. On a skew pair of triangles
 the correction uses the terrain slope along the shared edge and interpolates
 the fitted snow-thickness gradients by perpendicular distance.
 
+The corrected drop is limited to the interval between zero and twice the
+centre-to-centre head difference. Equal heads give zero flow. Every transfer
+therefore descends in total head, preventing closed circulation at a fixed
+snow surface. On highly skewed triangles this can reduce the reconstructed
+normal gradient. The same limited drop determines whether a downhill exit
+is available for settling.
+
 At the beginning of each backward-Euler substep, a limited linear reconstruction
 estimates the donor's mobile SWE at the edge midpoint using neighbouring land
 faces (Barth and Jespersen, 1989). Its values stay within the local range of
@@ -115,12 +122,12 @@ Each new substep rebuilds the coefficients.
 
 After transport a fraction :math:`q=1-\exp(-\Delta s)` of the mobile layer
 can settle. Let :math:`G` be the accessible downhill head grade (m/m).
-On an open plane it is the magnitude of the fitted head gradient. Where
-an exit is blocked, the ratio of the strongest accessible outward grade
-to the strongest outward projection of the fitted slope reduces that
-gradient magnitude. A direct downhill edge supplies a lower bound at a
-local summit. A face with no downhill land neighbour or open outlet has
-:math:`G=0`.
+On an open plane with an inactive limiter it is the magnitude of the fitted
+head gradient. Where an exit is restricted, the ratio of the strongest
+accessible outward grade to the strongest outward projection of the fitted
+slope reduces that gradient magnitude. A direct downhill edge supplies a
+lower bound at a local summit. A face with no downhill land neighbour or
+open outlet has :math:`G=0`.
 
 The model estimates downhill relief as :math:`D=L_sG` over the configured
 horizontal distance ``shelter_length_m`` (:math:`L_s`, metres). This is a

@@ -502,14 +502,15 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
             const double gy = (1. - e.peer_weight) * f.gy + e.peer_weight * n.gy;
             const double drop = f.head - n.head;
             const double skew = gx * e.offset_x + gy * e.offset_y + e.bed_skew;
-            // Limit the normal grade to the larger of the fitted slope magnitude and the
-            // observed centre-to-centre grade. A level snow surface then produces zero flux.
+            // First bound the normal grade by the local slopes. Then require each transfer
+            // to descend in total head. Use the same drop for settling so a blocked edge
+            // cannot keep snow mobile.
             const double limit = e.normal_distance * std::max(std::hypot(gx, gy), std::abs(drop) / e.distance);
-            const double corrected = std::clamp(drop + skew, -limit, limit);
-            const auto flux = snowslide::edge_flux(trial[i], n.mobile, corrected, e.transmissibility, mobile_density,
-                                                   e.own_scale, e.peer_scale);
+            const auto limited = snowslide::limit_head_drop(drop, std::clamp(drop + skew, -limit, limit));
+            const auto flux = snowslide::edge_flux(trial[i], n.mobile, limited.value, e.transmissibility,
+                                                   mobile_density, e.own_scale, e.peer_scale, limited.derivative);
             net += flux.value;
-            max_outward_grade = std::max(max_outward_grade, corrected / e.normal_distance);
+            max_outward_grade = std::max(max_outward_grade, limited.value / e.normal_distance);
             row.diagonal += step * flux.donor_derivative;
             row.off_diagonal[j] = step * flux.neighbour_derivative;
         }

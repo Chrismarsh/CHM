@@ -123,6 +123,25 @@ inline double transport_defect(double trial, double residual, double undershoot_
     return std::max(std::abs(residual) * balance_weight, (residual - trial) * undershoot_weight);
 }
 
+struct LimitedDrop
+{
+    double value;      // normal head drop used for both transport and settling (m)
+    double derivative; // sensitivity to the centre drop with the geometric correction frozen
+};
+
+inline LimitedDrop limit_head_drop(double drop, double corrected)
+{
+    // A skew correction as large as the centre drop can cancel or double it. Beyond
+    // that, a reversed edge could complete a closed loop with zero net mass change
+    // and an apparent downhill exit on every face. Swapping owners negates the drop.
+    const double bound = 2. * drop;
+    const double limited = std::clamp(corrected, std::min(0., bound), std::max(0., bound));
+    // Retain the centre derivative at a tie, including when the two heads are equal.
+    if (limited == corrected || drop == 0.)
+        return {limited, 1.};
+    return {limited, limited == 0. ? 0. : 2.};
+}
+
 struct Flux
 {
     // value is the edge-integrated mass flow in kg per unit event time. The two partial
@@ -134,14 +153,13 @@ struct Flux
 // plan area per unit event time. Its sign selects the donor. The bounded ratio of edge
 // SWE to donor mean is held fixed within this substep, including through a flux reversal.
 inline Flux edge_flux(double mi, double mj, double head_drop, double transmissibility, double mobile_density,
-                      double own_scale, double peer_scale)
+                      double own_scale, double peer_scale, double drop_derivative = 1.)
 {
     const double velocity = transmissibility * head_drop;
     const double upwind = velocity >= 0.0 ? own_scale * mi : peer_scale * mj;
-    // Differentiate the product with the current donor and the limited skew correction held
-    // fixed. Because head contains m/rho, the centre drop contributes +pressure for mi and
-    // -pressure for mj. Differentiating the upwind SWE contributes only on the donor's side.
-    const double pressure = transmissibility * upwind / mobile_density;
+    // Head contains m/rho. Only this pressure term picks up the derivative of the
+    // active drop bound. The donor SWE term already uses the limited velocity.
+    const double pressure = transmissibility * upwind * drop_derivative / mobile_density;
     return {velocity * upwind, std::max(0.0, velocity) * own_scale + pressure,
             std::min(0.0, velocity) * peer_scale - pressure};
 }

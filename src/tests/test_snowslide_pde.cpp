@@ -61,6 +61,33 @@ TEST(SnowSlidePhysics, FluxReversesAndJacobianIncludesTheMovingSurface)
     EXPECT_EQ(snowslide::edge_flux(a, b, 0, T, rho, .8, 1.2).value, 0);
 }
 
+TEST(SnowSlidePhysics, SkewCorrectionPreservesDownhillFlowAndItsJacobian)
+{
+    EXPECT_EQ(snowslide::limit_head_drop(0., 1.).value, 0.);
+    for (double sign : {-1., 1.})
+    {
+        const double drop = sign * 2.;
+        EXPECT_EQ(snowslide::limit_head_drop(drop, -drop).value, 0.);
+        EXPECT_EQ(snowslide::limit_head_drop(drop, 0.75 * drop).value, 0.75 * drop);
+        EXPECT_EQ(snowslide::limit_head_drop(drop, 3. * drop).value, 2. * drop);
+
+        // Perturb the mobile layer with the skew term frozen, away from the limiter's kinks.
+        for (double skew : {-2. * drop, 0.25 * drop, 2. * drop})
+        {
+            const auto flux = [&](double x, double y)
+            {
+                const double centre = drop + (x - y) / 300.;
+                const auto limited = snowslide::limit_head_drop(centre, centre + skew);
+                return snowslide::edge_flux(x, y, limited.value, 7., 300., .8, 1.2, limited.derivative);
+            };
+            constexpr double x = 40., y = 20., eps = 1e-4;
+            const auto f = flux(x, y);
+            EXPECT_NEAR(f.donor_derivative, (flux(x + eps, y).value - flux(x - eps, y).value) / (2. * eps), 1e-8);
+            EXPECT_NEAR(f.neighbour_derivative, (flux(x, y + eps).value - flux(x, y - eps).value) / (2. * eps), 1e-8);
+        }
+    }
+}
+
 TEST(SnowSlidePhysics, ARelaxedBalanceToleranceStillDetectsNegativeTransportedSwe)
 {
     constexpr double balance_tol = 1e-5, positivity_tol = 1e-9;
@@ -416,6 +443,58 @@ TEST(SnowSlideEvent, SaturatedFacesSettleAcrossALevelSharedEdge)
         net += (*f)["delta_avalanche_mass"_s];
     }
     EXPECT_NEAR(boost::mpi::all_reduce(fan->_comm_world, net, std::plus<double>()), 0., 1e-8);
+}
+
+TEST(SnowSlideEvent, SaturatedSkewTrianglesDrainWithoutCirculating)
+{
+    auto fan = std::make_shared<FanMesh>();
+    if (fan->_comm_world.size() > 4)
+        GTEST_SKIP() << "The fixture has four faces";
+    // The four centres have elevations 1, -1, -1, 1 m. Without a direction limit the
+    // skew correction gives a 2 m drop around every spoke in cyclic order. The fluxes
+    // cancel on each face, but the apparent exits prevent any of the 150 mm settling.
+    std::istringstream json(R"({"mesh":{"version":"1.0.0","proj4":"+proj=utm +zone=11","is_geographic":0,
+        "nvertex":5,"nelem":4,"vertex":[[0,0,0],[75,0,63],[45,60,-60],[-75,0,57],[-45,-60,-60]],
+        "elem":[[0,1,2],[0,2,3],[0,3,4],[0,4,1]],"neigh":[[-1,1,3],[-1,2,0],[-1,3,1],[-1,0,2]]},"parameters":{}})");
+    pt::ptree spec;
+    pt::read_json(json, spec);
+    fan->from_json(spec);
+    mesh domain = fan;
+    config_file cfg;
+    cfg.put("release_profile", "chm_vionnet_2021");
+    // Retain exactly half of the 4 m vertical column on each slope.
+    cfg.put("avalache_mult", 2.);
+    cfg.put("avalache_pow", 0.);
+    cfg.put("event_step", 8.);
+    snowslide_pde slide(cfg);
+    slide.global_param = std::make_shared<global>();
+    std::set<std::string> variables{"swe", "snowdepthavg", "snowdepthavg_vert"};
+    for (const auto& v : *slide.provides())
+        variables.insert(v.name);
+    fan->init_timeseries(variables);
+    fan->distribute();
+    slide.init(domain);
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        (*f)["swe"_s] = 300.;
+        (*f)["snowdepthavg"_s] = 4. * std::cos(f->slope());
+        (*f)["snowdepthavg_vert"_s] = 4.;
+    }
+    slide.run(domain);
+    double deposited = 0.;
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        EXPECT_NEAR((*f)["avalanche_release_swe"_s], 150., 1e-10);
+        EXPECT_DOUBLE_EQ((*f)["avalanche_export_volume"_s], 0.);
+        const double swe = (*f)["avalanche_deposit_swe"_s];
+        EXPECT_GE(swe, 0.);
+        if (f->cell_global_id == 0)
+            EXPECT_LT(swe, 150.);
+        deposited += f->get_area() * swe;
+    }
+    EXPECT_NEAR(boost::mpi::all_reduce(fan->_comm_world, deposited, std::plus<double>()), 1350000., 1e-5);
 }
 
 TEST(SnowSlideEvent, NearlyLevelRunoutBoundsTheRemainingDepositOnTheSmallerFace)
