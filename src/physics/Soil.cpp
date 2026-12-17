@@ -19,7 +19,7 @@ const std::unordered_map<std::string,Parameters>& getParameters()
     /// porosity: Table 6-1 In Dingman (2008)
     /// pore size distribution index: Table 6-1 In Dingman (2008)
     /// Wilt point is possibly from Rowell (1994). Unfortunately not able to access a copy to verify. Copied from CRHM
-    ///
+    /// Air entry tension: Table 6-1 In Dingman (2008)
     static const std::unordered_map<std::string,Parameters> map = {
         {"sand",Parameters{
             .porosity = 0.395,
