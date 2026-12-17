@@ -19,15 +19,34 @@
  * along with Canadian Hydrological Model.  If not, see
  * <http://www.gnu.org/licenses/>.
  */
-
-//
-// Created by nicway on 12/07/16.
-//
-
 #pragma once
 
-namespace Soil {
-    /********* Soil ************/
+#include <string>
 
-}
+/**
+ * @brief Supported soil types in the Parameters namespace.
+ *
+ * The following soil type identifiers are accepted:
+ *
+ * - `sand`         - Sand
+ * - `loam`         - Loam
+ * - `clay`         - Clay
+ * - `loamsand`     - Loamy sand
+ * - `sandloam`     - Sandy loam
+ * - `siltloam`     - Silty loam
+ * - `sandclayloam` - Sandy clay loam
+ * - `siltclayloam` - Silty clay loam
+ * - `clayloam`     - Clay loam
+ * - `sandclay`     - Sandy clay
+ * - `siltclay`     - Silty clay
+ */
+namespace Soil::Parameters
+{
+double porosity(const std::string& soil_type);
 
+double pore_size_index(const std::string& soil_type);
+
+double wilt_point(const std::string& soil_type);
+
+double air_entry_tension(const std::string& soil_type);
+} // namespace Soil::Parameters

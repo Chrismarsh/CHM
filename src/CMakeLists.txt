@@ -79,6 +79,7 @@ set(CHM_SRCS
 
 		physics/Atmosphere.cpp
 		physics/PhysFunc.cpp
+		physics/Soil.cpp
 
 		mesh/triangulation.cpp
         mesh/ugrid_writer.cpp
@@ -440,6 +441,7 @@ if (BUILD_TESTS)
             tests/test_triangulation.cpp
             tests/test_crocus.cpp
             tests/test_crocus_logging.cpp
+			tests/test_soil.cpp
 			tests/main.cpp
     )
 
