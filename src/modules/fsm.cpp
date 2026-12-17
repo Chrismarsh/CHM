@@ -22,6 +22,7 @@
 //
 
 #include "fsm.hpp"
+#include "snow_redistribution.hpp"
 REGISTER_MODULE_CPP(FSM);
 
 FSM::FSM(config_file cfg)
@@ -44,11 +45,7 @@ FSM::FSM(config_file cfg)
     optional("ilwr_subcanopy");
     optional("iswr_subcanopy");
     optional("p_subcanopy");
-    optional("drift_mass");
-
-    // Optional avalanche variables
-    optional("delta_avalanche_snowdepth");
-    optional("delta_avalanche_mass");
+    snow_redistribution::declare_inputs(*this);
 
     //diags
     provides("H"); // Sensible heat flux to the atmosphere (W/m^2)
@@ -149,6 +146,49 @@ void FSM::init(mesh& domain)
 
     }
 }
+
+// Remove ice and liquid together at the density and temperature of each old surface layer.
+bool FSM::data::erode(double mass, float fresh_grain_radius)
+{
+    auto& pack = state;
+    double available = 0.;
+    for (int k = 0; k < pack.Nsnow; ++k)
+        available += double(pack.Sice[k]) + pack.Sliq[k];
+    if (mass > available + 4. * std::numeric_limits<float>::epsilon() * std::max(1., available))
+        return false;
+
+    int first = 0;
+    while (first < pack.Nsnow && mass > 0.)
+    {
+        const double layer_mass = double(pack.Sice[first]) + pack.Sliq[first];
+        if (mass < layer_mass)
+        {
+            const double keep = 1. - mass / layer_mass;
+            pack.Sice[first] *= keep;
+            pack.Sliq[first] *= keep;
+            pack.Dsnw[first] *= keep;
+            break;
+        }
+        mass -= layer_mass;
+        ++first;
+    }
+    if (first > 0)
+    {
+        const auto shift = [&](auto& layer, float empty)
+        {
+            std::move(layer + first, layer + pack.Nsnow, layer);
+            std::fill(layer + pack.Nsnow - first, layer + pack.Nsnow, empty);
+        };
+        shift(pack.Dsnw, 0.f);
+        shift(pack.Sice, 0.f);
+        shift(pack.Sliq, 0.f);
+        shift(pack.Rgrn, fresh_grain_radius);
+        shift(pack.Tsnow, pack.Tsrf);
+        pack.Nsnow -= first;
+    }
+    return true;
+}
+
 void FSM::run(mesh_elem& face)
 {
     if(is_water(face))
@@ -237,34 +277,20 @@ void FSM::run(mesh_elem& face)
 
     float U = (float)(*face)["U_2m_above_srf"_s];
 
-    //blowing snow
-    float trans = 0.0f;
-    if(has_optional("drift_mass"))
+    const auto transfer = snow_redistribution::read(*this, face);
+    float trans = -transfer.incoming() / dt; // native FSM deposition rate is negative
+    float rhod = transfer.incoming_density();
+    // FSM has one signed transport rate. Remove avalanche release and any concurrent wind
+    // erosion from the old layers first, leaving that rate free to carry the gross deposit.
+    if (transfer.release > 0 || (transfer.deposit > 0 && transfer.wind < 0))
     {
-        double mass = (*face)["drift_mass"_s]; //kg/m^2  (mm)
-
-        mass = is_nan(mass) ? 0 : mass;
-
-        trans = mass / dt;
+        if (!d.erode(transfer.erosion(), parameters_rgr0_))
+            CHM_THROW_EXCEPTION(module_error, "Transport exceeds available FSM SWE on face " +
+                                                  std::to_string(face->cell_global_id) +
+                                                  ". Check reserve_drift_erosion.");
     }
-
-    float rhod = 300.0f;
-    // If snow avalanche variables are available
-    if(has_optional("delta_avalanche_mass"))
-    {
-        double delta_avalanche_swe = (*face)["delta_avalanche_mass"_s];
-
-        // delta_avalanche_swe is m^3 of swe. So ----> m^3 / m^2 * 1000 kg/m^3 = kg/m^2
-        delta_avalanche_swe = delta_avalanche_swe / face->get_area() * 1000.0;
-        trans = trans + delta_avalanche_swe/dt;
-
-        if(delta_avalanche_swe >0)
-            rhod = 500;
-
-    }
-
-    // FSM has removal as positive and deposition as negative
-    trans = -trans;
+    else if (transfer.wind < 0.)
+        trans = -transfer.wind / dt; // wind-only erosion uses FSM's native drift routine
 
     d.state.Tsoil[0] = 263;
     d.state.Tsoil[1] = 263.1;
@@ -534,6 +560,7 @@ void FSM::load_checkpoint(mesh& domain, netcdf& chkpt)
         d.state.Vsmc[0] = chkpt.get_var1D("fsm:Vsmc[0]", i);
         d.state.Vsmc[1] = chkpt.get_var1D("fsm:Vsmc[1]", i);
 
+        (*face)["Sliq[0]"_s] = d.state.Sliq[0];
         (*face)["swe"_s] = d.diag.snw;
         (*face)["snowdepthavg"_s] = d.diag.snd;
         (*face)["snowdepthavg_vert"_s] = d.diag.snd/std::max(0.001,cos(face->slope()));
