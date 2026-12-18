@@ -22,6 +22,9 @@
 //
 
 #include "physics/Atmosphere.h"
+#include "PhysConst.hpp"
+#include <stdexcept>
+#include <format>
 
 namespace Atmosphere
 {
@@ -54,7 +57,7 @@ namespace Atmosphere
         return p;
     }
 
-    double saturatedVapourPressure(const double& T)
+    double saturatedVapourPressure(const double T)
     {
         double TA = T - 273.15;
         double Es, E, Rhi, Rhw, Rh;                         //saturation and current water vapro pressure
@@ -73,6 +76,7 @@ namespace Atmosphere
         }
         return Es;
     }
+
     double saturation_vapour_pressure_slope(const double T)
     {
         if (T > 0.0)

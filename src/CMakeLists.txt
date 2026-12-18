@@ -66,6 +66,11 @@ set(MODULE_SRCS
 
 		modules/testing/mpi_example.cpp
 
+		modules/submodules/Glacier/Glacier.cpp
+		modules/submodules/Glacier/katabatic_melt_energy.cpp
+		modules/submodules/Glacier/melt_routing_glacier.cpp
+		modules/submodules/Glacier/rain_sun_energy.cpp
+
 
 		CACHE INTERNAL "" FORCE )
 
@@ -441,6 +446,7 @@ if (BUILD_TESTS)
             tests/test_crocus.cpp
             tests/test_crocus_logging.cpp
 			tests/main.cpp
+			tests/submodules/test_glacier_submodules.cpp
     )
 
 	set(GTEST_LINK
