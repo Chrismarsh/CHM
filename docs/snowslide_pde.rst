@@ -112,8 +112,8 @@ backward Gauss–Seidel sweeps over each rank's local Jacobian rows. It checks
 each update against the full nonlinear residual across all ranks. If these
 corrections converge slowly, it switches to damped Newton using PBSM's
 one-layer nearest-neighbour graph, Belos GMRES and Ifpack2 ILUT. Both paths
-recover accepted mass from the edge fluxes. Their default absolute balance
-tolerance is :math:`10^{-9}` mm SWE.
+recover accepted mass from the edge fluxes. Both enforce a positivity
+tolerance of at most :math:`10^{-9}` mm SWE.
 Each residual evaluation exchanges mobile SWE and surface elevation together,
 then exchanges both reconstructed gradient components together. A dry cell
 can reuse its previous zero residual and Jacobian row while all adjacent cells
@@ -190,30 +190,45 @@ Event timing and boundaries
 
 One CHM call runs a released event to completion. The solver advances a
 dimensionless event clock within that CHM timestep. The first trial interval is
-``event_step`` (default 0.25). It also caps the interval until 90% of the
+``event_step`` (default 8). It also caps the interval until 90% of the
 released mass has settled or left the domain. With ``adaptive`` enabled (default),
 subsequent intervals can grow by up to a factor of two per accepted step.
-After 90% has settled or exited, the automatic ceiling starts at the larger
-of 1024 and ``event_step``. When an accepted interval reaches that ceiling and
-the error estimate permits growth, the ceiling doubles. This allows a slowly
-draining track to complete at the selected mass and per-face error tolerances.
-Set ``event_tail_max_step`` to impose a fixed tail ceiling. Setting it equal
-to ``event_step`` keeps one cap throughout the event.
+After 90% has settled or exited, ``event_tail_max_step`` sets the ceiling.
+It defaults to the larger of 4096 and ``event_step``. Setting both values
+equal keeps one cap throughout the event. To restore automatic growth use
+``"event_tail_max_step": "auto"``. Its ceiling starts at the larger of 1024
+and ``event_step`` and doubles when an accepted interval reaches that ceiling
+and the error estimate permits growth.
+
+The E8 numerical defaults are equivalent to these entries inside
+``config.snowslide_pde``. They apply to either release profile.
+
+.. code-block:: json
+
+   {
+       "event_step": 8,
+       "event_abs_tol": 2.0,
+       "event_rel_tol": 0.001,
+       "event_transport_abs_tol": 1e-5,
+       "event_tail_transport_abs_tol": 1e-5,
+       "event_tail_abs_tol": 5.0,
+       "event_tail_rel_tol": 0.0,
+       "event_tail_max_step": 4096
+   }
 
 For bursts that spend most of their time solving for mobile SWE,
 ``event_transport_abs_tol`` controls how accurately the implicit solver balances
-each face within a trial interval (mm SWE). The default is ``1e-9``.
-For example, ``1e-5`` allows the solver to stop earlier during active adaptive
-transport. The corrected SWE obtained from the edge fluxes must still be
+each face within a trial interval (mm SWE). The default is ``1e-5``.
+The corrected SWE obtained from the edge fluxes must still be
 nonnegative to within ``1e-9`` mm, or the requested tolerance if tighter.
 The inner tolerance is capped at the larger of ``1e-9`` mm and ``1e-4`` times
 ``event_abs_tol``. Fixed-step runs and releases already within the stopping
 budget use ``1e-9`` mm or the active setting if tighter.
 
-Once 99.99% of the release has settled or exited, the default balance tolerance
-returns to ``1e-9`` mm or the active setting if tighter. Set
-``event_tail_transport_abs_tol`` to opt into a larger per-face ceiling for the
-remaining implicit solves. For example, ``1e-5`` mm allows a wet face to use up
+Once 99.99% of the release has settled or exited,
+``event_tail_transport_abs_tol`` sets a per-face ceiling for the remaining
+implicit solves. It defaults to ``1e-5`` mm or the active setting if tighter.
+For example, ``1e-5`` mm allows a wet face to use up
 to that much balance defect. Faces dry at the start of the full trial retain the strict
 tolerance. Each face uses its own starting mobile SWE :math:`m_i` (kg/m²) to
 set the allowance. For a tail ceiling :math:`b` above the strict floor
@@ -272,7 +287,9 @@ export per unit area, take the maximum across faces and fields of
    E = \frac{|u_{\rm fine}-u_{\rm coarse}|}
             {a+r\max(|u_{\rm fine}|,|u_{\rm coarse}|)}.
 
-Defaults are ``event_abs_tol`` = 0.1 mm SWE and ``event_rel_tol`` = 0.01.
+Defaults are ``event_abs_tol`` = 2 mm SWE and ``event_rel_tol`` = 0.001.
+These control a single interval's estimated error. Errors can accumulate
+throughout the event.
 Accept the two-half-step result when :math:`E\leq 1`. Halve and retry on error
 or failed nonlinear convergence. A successful retry caps the next trial at its
 accepted interval. Failure at ``min_event_step`` (default
@@ -286,10 +303,10 @@ settles the remaining mobile mass in place and checks the water budget when
 either of these conditions holds:
 
 * Remaining mass as a fraction of released mass is at most
-  ``event_tail_rel_tol`` (default :math:`10^{-8}`).
+  ``event_tail_rel_tol`` (default zero, disabling this test for positive mass).
 * Remaining mass in kg divided by the smallest land-face plan area in m² is
-  at most ``event_tail_abs_tol`` in mm SWE. This defaults to ``event_abs_tol``
-  (0.1 mm). Either stopping tolerance can be zero when the other is positive.
+  at most ``event_tail_abs_tol`` in mm SWE. This defaults to 5 mm independently
+  of ``event_abs_tol``. Either stopping tolerance can be zero when the other is positive.
 
 The second condition bounds the effect of stopping on any one face in this
 event, even if all remaining snow would have reached that face. The maximum

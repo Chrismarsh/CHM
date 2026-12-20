@@ -124,6 +124,6 @@ class snowslide_pde : public module_base
     double mobility, shelter_length, mobile_density, deposit_density, dry_density, wet_density, multiplier, exponent;
     double max_step, min_step, abs_tol, rel_tol, active_transport_tol, tail_transport_tol;
     std::optional<double> tail_max_step;
-    double tail_abs_tol, tail_rel_tol{1e-8}, min_land_area{};
+    double tail_abs_tol, tail_rel_tol{0.}, min_land_area{};
     bool adaptive, batch_tail_sweeps, reserve_drift_erosion, wet_dry;
 };

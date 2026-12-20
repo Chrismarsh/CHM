@@ -87,16 +87,23 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
     exponent = cfg.get("avalache_pow", -1.998);
     // event_step is the first trial interval and the ordinary ceiling on the dimensionless
     // event clock. The CHM timestep determines when a new release is evaluated.
-    max_step = cfg.get("event_step", 0.25);
+    max_step = cfg.get("event_step", 8.);
+    // E8 uses a fixed tail ceiling. Keep the previous automatic growth rule available
+    // for slowly draining tracks, and never reduce a larger user-supplied event_step.
     if (const auto cap = cfg.get_child_optional("event_tail_max_step"))
-        tail_max_step = cap->get_value<double>(std::numeric_limits<double>::quiet_NaN());
+    {
+        if (cap->get_value<std::string>() != "auto")
+            tail_max_step = cap->get_value<double>(std::numeric_limits<double>::quiet_NaN());
+    }
+    else
+        tail_max_step = std::max(4096., max_step);
     min_step = cfg.get("min_event_step", 1e-5);
     adaptive = cfg.get("adaptive", true);
     batch_tail_sweeps = cfg.get("event_tail_batched_sweeps", true);
     // abs_tol (mm SWE) and rel_tol scale the per-face error in a trial interval.
     // The tail tolerances determine when the event's remaining mass can settle in place.
-    abs_tol = cfg.get("event_abs_tol", 0.1);
-    rel_tol = cfg.get("event_rel_tol", 0.01);
+    abs_tol = cfg.get("event_abs_tol", 2.);
+    rel_tol = cfg.get("event_rel_tol", 0.001);
     // An active slide can require thousands of step-doubling comparisons. Allow a separate
     // budget for each implicit solve within those comparisons. Leave four orders of magnitude
     // between the inner defect and the absolute allowance for the full-step/half-step difference.
@@ -110,12 +117,12 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
                 CHM_THROW_EXCEPTION(module_error, fmt::format("snowslide_pde {} must be finite and positive", key));
             return std::min(requested, transport_ceiling);
         }
-        return fallback;
+        return std::min(fallback, transport_ceiling);
     };
-    active_transport_tol = read_transport_tol("event_transport_abs_tol", strict_transport_tol);
-    tail_transport_tol =
-        read_transport_tol("event_tail_transport_abs_tol", std::min(strict_transport_tol, active_transport_tol));
-    tail_abs_tol = cfg.get("event_tail_abs_tol", abs_tol);
+    active_transport_tol = read_transport_tol("event_transport_abs_tol", 1e-5);
+    tail_transport_tol = read_transport_tol("event_tail_transport_abs_tol", std::min(1e-5, active_transport_tol));
+    // Varying the step-doubling tolerance alone must leave the event's stopping mass unchanged.
+    tail_abs_tol = cfg.get("event_tail_abs_tol", 5.);
     if (const auto tol = cfg.get_child_optional("event_tail_rel_tol"))
         tail_rel_tol = tol->get_value<double>(std::numeric_limits<double>::quiet_NaN());
     if (cfg.get("log_timing", false))
@@ -804,15 +811,17 @@ void snowslide_pde::run(mesh& domain)
     bool retrying = false;
     const auto event_status = [&]
     {
-        return fmt::format("event_step={:.6g} active_transport_tol_mm={:.6g} tail_transport_tol_mm={:.6g} "
-                           "event_time={:.6g} next_step={:.6g} "
-                           "step_limit={:.6g} largest_step={:.6g} "
-                           "cap_fraction={:.4f} step_99_99={} rejected_accuracy={} rejected_implicit={} "
-                           "released_kg={:.9g} remaining_kg={:.9g} target_kg={:.9g}",
-                           max_step, active_transport_tol, tail_transport_tol, event_time, step, step_limit,
-                           largest_step, accepted_steps ? static_cast<double>(steps_at_cap) / accepted_steps : 0.,
-                           step_99_99, accuracy_rejections, rejected_steps - accuracy_rejections, released, remaining,
-                           target_mass);
+        return fmt::format(
+            "event_step={:.6g} active_transport_tol_mm={:.6g} tail_transport_tol_mm={:.6g} "
+            "event_time={:.6g} next_step={:.6g} "
+            "step_limit={:.6g} largest_step={:.6g} "
+            "cap_fraction={:.4f} step_99_99={} rejected_accuracy={} rejected_implicit={} "
+            "released_kg={:.9g} remaining_kg={:.9g} target_kg={:.9g} "
+            "event_abs_tol={:.6g} event_rel_tol={:.6g} event_tail_abs_tol={:.6g} event_tail_rel_tol={:.6g}",
+            max_step, active_transport_tol, tail_transport_tol, event_time, step, step_limit, largest_step,
+            accepted_steps ? static_cast<double>(steps_at_cap) / accepted_steps : 0., step_99_99, accuracy_rejections,
+            rejected_steps - accuracy_rejections, released, remaining, target_mass, abs_tol, rel_tol, tail_abs_tol,
+            tail_rel_tol);
     };
     Field next, fine;
     // Give every positive release one opportunity to move, even when it starts below target_mass.

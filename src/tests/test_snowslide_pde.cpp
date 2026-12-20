@@ -182,6 +182,22 @@ TEST(SnowSlidePhysics, WindErosionReducesMassAndBothDepthsBeforeRelease)
     EXPECT_DOUBLE_EQ(vertical, 0);
 }
 
+// Convergence and benchmark comparisons retain their original strict reference.
+// Make every accuracy setting explicit so a change in defaults cannot weaken them.
+config_file strict_event()
+{
+    config_file cfg;
+    cfg.put("event_step", .25);
+    cfg.put("event_abs_tol", .1);
+    cfg.put("event_rel_tol", .01);
+    cfg.put("event_tail_abs_tol", .1);
+    cfg.put("event_tail_rel_tol", 1e-8);
+    cfg.put("event_tail_max_step", "auto");
+    cfg.put("event_transport_abs_tol", 1e-9);
+    cfg.put("event_tail_transport_abs_tol", 1e-9);
+    return cfg;
+}
+
 // The JSON reader loads a serial mesh. Give its faces the same ownership,
 // halo metadata and row numbering used by CHM's partitioned mesh reader.
 class FanMesh : public triangulation
@@ -262,7 +278,7 @@ FanFootprint fan_footprint(int upstream_spacing, int downstream_spacing)
     auto fan = std::make_shared<FanMesh>();
     fan->from_json(spec);
     mesh domain = fan;
-    config_file cfg;
+    auto cfg = strict_event();
     cfg.put("release_profile", "chm_vionnet_2021");
     cfg.put("event_step", 8.);
     snowslide_pde slide(cfg);
@@ -367,6 +383,12 @@ TEST(SnowSlideEvent, TailStepCeilingCanMatchOrExceedTheInitialCeiling)
     cfg.put("event_step", 2048.);
     cfg.erase("event_tail_max_step");
     EXPECT_NO_THROW({ snowslide_pde slide(cfg); });
+    cfg.put("event_step", 8192.);
+    EXPECT_NO_THROW({ snowslide_pde slide(cfg); });
+    cfg.put("event_tail_max_step", "auto");
+    EXPECT_NO_THROW({ snowslide_pde slide(cfg); });
+    cfg.put("event_tail_max_step", "bad");
+    EXPECT_THROW({ snowslide_pde slide(cfg); }, module_error);
 }
 
 TEST(SnowSlideEvent, AccurateTailIntervalsCanOutgrowTheAutomaticCeiling)
@@ -410,7 +432,7 @@ TEST(SnowSlideEvent, SaturatedFacesSettleAcrossALevelSharedEdge)
     pt::read_json(json, spec);
     fan->from_json(spec);
     mesh domain = fan;
-    config_file cfg;
+    auto cfg = strict_event();
     cfg.put("release_profile", "chm_vionnet_2021");
     cfg.put("event_step", 8.);
     cfg.put("log_timing", true);
@@ -513,7 +535,7 @@ TEST(SnowSlideEvent, NearlyLevelRunoutBoundsTheRemainingDepositOnTheSmallerFace)
     std::next(spec.get_child("mesh.vertex").begin(), 2)->second.back().second.put_value(9.0 + 3 * (final_depth + 1e-6));
     fan->from_json(spec);
     mesh domain = fan;
-    config_file cfg;
+    auto cfg = strict_event();
     cfg.put("log_timing", true);
     snowslide_pde slide(cfg);
     slide.global_param = std::make_shared<global>();
@@ -544,7 +566,7 @@ TEST(SnowSlideEvent, NearlyLevelRunoutBoundsTheRemainingDepositOnTheSmallerFace)
     }
     EXPECT_NEAR(boost::mpi::all_reduce(fan->_comm_world, net, std::plus<double>()), 0.0, 1e-12);
 
-    // Drain to the strict relative threshold starting at the default 0.25 interval.
+    // Drain to the strict relative threshold starting at a 0.25 interval.
     // Holding that cap throughout the tail would exhaust the 100,000-trial guard.
     cfg.put("event_tail_abs_tol", 0.0);
     // This 7.8e-8 kg target gives each face less than the strict SWE floor even with
@@ -682,18 +704,35 @@ void compare_event_runs(pt::ptree spec, config_file cfg, SnowField snow_swe, boo
     }
 }
 
+TEST(SnowSlideEvent, DefaultEventMatchesExplicitE8)
+{
+    // Every override should leave the exact same release, face deposits and outlet export.
+    auto spec = fan_spec();
+    spec.get_child("parameters.snowslide_outlet").back().second.put_value(1.);
+    compare_event_runs(spec, {}, [](mesh_elem f)
+                       { return f->cell_global_id == 0 || f->cell_global_id == 2 ? 500. : 0.; }, true, 0.,
+                       {{"event_step", "8"},
+                        {"event_abs_tol", "2"},
+                        {"event_rel_tol", "0.001"},
+                        {"event_tail_abs_tol", "5"},
+                        {"event_tail_rel_tol", "0"},
+                        {"event_tail_max_step", "4096"},
+                        {"event_transport_abs_tol", "1e-5"},
+                        {"event_tail_transport_abs_tol", "1e-5"}});
+}
+
 TEST(SnowSlideEvent, TransportTolerancePreservesTheFanDepositAndOutletBudget)
 {
     auto spec = fan_spec();
     spec.get_child("parameters.snowslide_outlet").back().second.put_value(1.);
-    config_file cfg;
+    auto cfg = strict_event();
     cfg.put("event_step", 8.);
     cfg.put("event_transport_abs_tol", 0.);
     EXPECT_THROW({ snowslide_pde invalid(cfg); }, module_error);
-    cfg.erase("event_transport_abs_tol");
+    cfg.put("event_transport_abs_tol", 1e-9);
     cfg.put("event_tail_transport_abs_tol", "invalid");
     EXPECT_THROW({ snowslide_pde invalid(cfg); }, module_error);
-    cfg.erase("event_tail_transport_abs_tol");
+    cfg.put("event_tail_transport_abs_tol", 1e-9);
     cfg.put("event_tail_batched_sweeps", false);
     compare_event_runs(spec, cfg, [](mesh_elem f)
                        { return f->cell_global_id == 0 || f->cell_global_id == 2 ? 500. : 0.; }, true, .01,
@@ -739,7 +778,7 @@ void replay_connected_valley(double scale, config_file cfg, double deposit_toler
 
 TEST(SnowSlideEvent, DISABLED_ConnectedValleyBurst)
 {
-    replay_connected_valley(1., {}, .1,
+    replay_connected_valley(1., strict_event(), .1,
                             {{"event_transport_abs_tol", "1e-5"}, {"event_tail_transport_abs_tol", "1e-5"}});
 }
 
@@ -748,7 +787,7 @@ TEST(SnowSlideEvent, DISABLED_ConnectedValleyTail)
     // Scale all three coordinates together to retain the release slopes while raising
     // the event mass to about 4.61 billion kg. The smallest triangle was 440 m².
     constexpr double scale = 5.16064367;
-    config_file cfg;
+    auto cfg = strict_event();
     cfg.put("event_transport_abs_tol", 1e-5);
     cfg.put("event_tail_transport_abs_tol", 1e-5);
     cfg.put("event_tail_batched_sweeps", false);
@@ -960,7 +999,7 @@ TEST_P(SnowSlideFan, TwoSourcesFeedTwoFanFacesAndCloseTheWaterBudget)
     fan->from_json(spec);
     fan->face(3)->parameter("snowslide_outlet"_s) = outlet ? 1 : 0;
     mesh domain = fan;
-    config_file config;
+    auto config = strict_event();
     if (wind)
     {
         config.put("reserve_drift_erosion", true);
