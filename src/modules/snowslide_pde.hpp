@@ -15,10 +15,9 @@
  * then settles snow on the receiving faces. The next substep includes that deposit in the surface
  * elevation. The snow column receives the gross release and deposit once the event is complete.
  *
- * With mobile SWE m, stationary surface elevation B and mobile density rho, the flux is
- * -ell * m * grad(B) - (ell * m/rho) * grad(m). The first term carries snow downslope.
- * The second spreads mobile snow with effective diffusivity ell * m/rho (m² per unit event time).
- * Both scale with mobility_length_m (ell).
+ * With mobile SWE m and stationary surface elevation B, the flux is -m K grad(B + m/rho).
+ * K has mobility_length_m (ell) along grad(B) and lateral_mobility_length_m across it.
+ * The latter defaults to ell, recovering isotropic spreading with diffusivity ell * m/rho.
  * On uniform grade g with negligible mobile-depth gradients and unrestricted settling,
  * ell * g is the horizontal e-folding travel distance. See docs/snowslide_pde.rst for calibration.
  */
@@ -43,7 +42,8 @@ class snowslide_pde : public module_base
         double& mobile;
         double& head;
         // These paired halo fields first carry the limited SWE gradient for the edge reconstruction.
-        // residual() then fills them with the current head gradient before evaluating fluxes.
+        // Anisotropic runs reuse them for the stationary gradient. Each residual then
+        // fills them with the current head gradient before evaluating fluxes.
         double& gx;
         double& gy;
         // Local copies of the previous head fit let each rank check its owned and ghost faces for reuse.
@@ -68,6 +68,13 @@ class snowslide_pde : public module_base
         double bed{}, area{}, slope{}, cosine{}, vegetation{}, deposit_density{};
         bool outlet{}, water{};
         snowslide::Release source{};
+    };
+    // Allocated only for unequal mobilities. The tangential bed correction is fixed by
+    // the mesh. The projection changes with the stationary surface after each deposit.
+    struct LateralEdge
+    {
+        double bed_tangent{};
+        snowslide::LateralCorrection correction;
     };
     // One owned face. Deposited and exported SWE accumulate from the start of this event.
     struct State
@@ -107,12 +114,14 @@ class snowslide_pde : public module_base
     double residual(mesh& domain, const Field& initial, const std::vector<double>& trial, double step,
                     double undershoot_weight, ResidualStage stage = ResidualStage::iterate);
     void reconstruct_mobile(mesh& domain);
+    void update_lateral_mobility(mesh& domain);
     void assemble_jacobian();
     void exchange_halo(mesh& domain, std::initializer_list<uint64_t> fields);
     // Advance transport and then settling over one event interval. Only a converged solve updates state.
     bool advance(mesh& domain, Field& state, double step, double balance_tol, bool tail,
                  ResidualStage start = ResidualStage::new_substep);
     std::vector<Cell> cells;
+    std::vector<std::array<LateralEdge, 3>> lateral_edges;
     std::vector<Surface> surfaces;
     std::vector<double> trial, candidate;
     // Allocated on demand for a mass-weighted tail solve. Empty selects a uniform balance tolerance.
@@ -121,7 +130,8 @@ class snowslide_pde : public module_base
     std::optional<EventTiming> timing;
     std::unique_ptr<math::LinearAlgebra::NearestNeighborProblem> problem;
     snowslide::Profile profile;
-    double mobility, shelter_length, mobile_density, deposit_density, dry_density, wet_density, multiplier, exponent;
+    double mobility, lateral_mobility, shelter_length, mobile_density, deposit_density, dry_density, wet_density;
+    double multiplier, exponent;
     double max_step, min_step, abs_tol, rel_tol, active_transport_tol, tail_transport_tol;
     std::optional<double> tail_max_step;
     double tail_abs_tol, tail_rel_tol{0.}, min_land_area{};

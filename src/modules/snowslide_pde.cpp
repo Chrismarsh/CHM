@@ -72,6 +72,9 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
         CHM_THROW_EXCEPTION(module_error, "Unknown snowslide_pde release_profile: " + name);
 
     mobility = cfg.get("mobility_length_m", 150.0);
+    lateral_mobility = mobility;
+    if (const auto length = cfg.get_child_optional("lateral_mobility_length_m"))
+        lateral_mobility = length->get_value<double>(std::numeric_limits<double>::quiet_NaN());
     shelter_length = cfg.get("shelter_length_m", mobility);
     mobile_density = cfg.get("mobile_density", 300.0);
     deposit_density = cfg.get("deposit_density", snow_redistribution::default_deposit_density);
@@ -131,6 +134,8 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
                      max_step, min_step, abs_tol, rel_tol})
         if (!std::isfinite(v) || v <= 0)
             CHM_THROW_EXCEPTION(module_error, "snowslide_pde requires finite positive transport and step parameters");
+    if (!std::isfinite(lateral_mobility / mobility) || lateral_mobility / mobility <= 0.)
+        CHM_THROW_EXCEPTION(module_error, "snowslide_pde lateral_mobility_length_m must be finite and positive");
     if (!std::isfinite(exponent) || min_step > max_step)
         CHM_THROW_EXCEPTION(module_error, "Invalid snowslide_pde exponent or event step bounds");
     if (tail_max_step && (!std::isfinite(*tail_max_step) || *tail_max_step < max_step))
@@ -163,6 +168,8 @@ void snowslide_pde::init(mesh& domain)
     const bool geographic = domain->is_geographic();
     const size_t count = domain->size_local_faces();
     cells.assign(count, {});
+    if (lateral_mobility != mobility)
+        lateral_edges.assign(count, {});
     residual_rows.resize(count);
     surfaces.clear();
     surfaces.reserve(count);
@@ -263,6 +270,10 @@ void snowslide_pde::init(mesh& domain)
             // including at a break in grade. Compute that part of the skew correction directly.
             const double dz = f->vertex(domain->cw(j))->point().z() - f->vertex(domain->ccw(j))->point().z();
             e.bed_skew = dz * (tangent.x * e.offset_x + tangent.y * e.offset_y) / (length * length);
+            // Use t = (-ny, nx) consistently on both sides. Unlike bed_skew this
+            // component is needed even when the centre line is normal to the edge.
+            if (!lateral_edges.empty())
+                lateral_edges[i][j].bed_tangent = dz * (tangent.y * e.nx - tangent.x * e.ny) / (length * length);
             e.peer_weight = (e.mid_x * e.nx + e.mid_y * e.ny) / e.normal_distance;
             if (surfaces[e.neighbour].mobile < 0)
                 continue;
@@ -316,14 +327,17 @@ void snowslide_pde::init(mesh& domain)
     // for terrain while allowing the fitted snow-thickness gradient to evolve.
     domain->ghost_neighbors_communicate_variables({gx_key, gy_key});
     for (size_t i = 0; i < cells.size(); ++i)
-        for (auto& e : cells[i].edges)
+        for (size_t j = 0; j < cells[i].edges.size(); ++j)
         {
+            auto& e = cells[i].edges[j];
             if (e.neighbour == exterior)
                 continue;
             const auto& peer = surfaces[e.neighbour];
             const double gx = (1. - e.peer_weight) * surfaces[i].gx + e.peer_weight * peer.gx;
             const double gy = (1. - e.peer_weight) * surfaces[i].gy + e.peer_weight * peer.gy;
             e.bed_skew -= gx * e.offset_x + gy * e.offset_y;
+            if (!lateral_edges.empty())
+                lateral_edges[i][j].bed_tangent -= gy * e.nx - gx * e.ny;
         }
 #ifdef USE_MPI
     min_land_area = boost::mpi::all_reduce(domain->_comm_world, min_land_area, boost::mpi::minimum<double>());
@@ -409,6 +423,54 @@ void snowslide_pde::reconstruct_mobile(mesh& domain)
         }
 }
 
+void snowslide_pde::update_lateral_mobility(mesh& domain)
+{
+    // Remove the mobile thickness from the exchanged heads. Both owners can then
+    // reconstruct the same stationary surface B, including the previous deposit.
+    const auto stationary = [&](const Surface& f) { return f.head - f.mobile / mobile_density; };
+    for (size_t i = 0; i < cells.size(); ++i)
+    {
+        auto& f = surfaces[i];
+        f.gx = f.gy = 0.;
+        for (const auto& e : cells[i].edges)
+        {
+            if (e.neighbour == exterior || surfaces[e.neighbour].mobile < 0.)
+                continue;
+            const double delta = stationary(surfaces[e.neighbour]) - stationary(f);
+            f.gx += e.grad_x * delta;
+            f.gy += e.grad_y * delta;
+        }
+    }
+    // Reuse the two gradient slots before the first trial head fit. Only one additional
+    // paired halo exchange per new starting state, regardless of the Newton iteration count.
+    exchange_halo(domain, {gx_key, gy_key});
+    for (size_t i = 0; i < cells.size(); ++i)
+    {
+        const auto& f = surfaces[i];
+        if (cells[i].water)
+            continue;
+        for (size_t j = 0; j < cells[i].edges.size(); ++j)
+        {
+            const auto& e = cells[i].edges[j];
+            auto& axis = lateral_edges[i][j];
+            double gx = f.gx, gy = f.gy;
+            double normal = gx * e.nx + gy * e.ny;
+            if (e.neighbour != exterior)
+            {
+                const auto& n = surfaces[e.neighbour];
+                if (n.mobile < 0.)
+                    continue;
+                gx = (1. - e.peer_weight) * f.gx + e.peer_weight * n.gx;
+                gy = (1. - e.peer_weight) * f.gy + e.peer_weight * n.gy;
+                const double skew = gx * e.offset_x + gy * e.offset_y + e.bed_skew;
+                normal = (stationary(n) - stationary(f) - skew) / e.normal_distance;
+            }
+            const double tangent = gy * e.nx - gx * e.ny + axis.bed_tangent;
+            axis.correction = snowslide::lateral_correction(normal, tangent, lateral_mobility / mobility);
+        }
+    }
+}
+
 double snowslide_pde::residual(mesh& domain, const Field& initial, const std::vector<double>& trial, double step,
                                double undershoot_weight, ResidualStage stage)
 {
@@ -428,7 +490,13 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
     }
     exchange_halo(domain, {mobile_key, head_key});
     if (stage == ResidualStage::new_substep)
+    {
         reconstruct_mobile(domain);
+        // B is fixed throughout the solve and shared by the full and first half step.
+        // Even a rank with no owned faces must participate in the extra exchange.
+        if (lateral_mobility != mobility)
+            update_lateral_mobility(domain);
+    }
 
     // Each owner now has the neighbouring trial heads for its gradient fit. Exchange those
     // fitted gradients before evaluating a shared edge so both ranks use the same pair.
@@ -459,6 +527,7 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
         f.last_gx = f.gx;
         f.last_gy = f.gy;
     }
+    const double ratio = lateral_mobility / mobility;
     double worst = 0;
     for (size_t i = 0; i < cells.size(); ++i)
     {
@@ -492,10 +561,19 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
                     // zero because there is no mobile inventory to draw from outside the mesh.
                     const double drop = std::max(0., f.gx * e.offset_x + f.gy * e.offset_y);
                     // Continue the interior cell mean to the outlet (zero-gradient SWE outflow).
-                    const double speed = e.transmissibility * drop;
+                    double drive = drop, relief = drop;
+                    if (!lateral_edges.empty() && drop > 0.)
+                    {
+                        const double along = e.normal_distance * (f.gx * e.ny - f.gy * e.nx);
+                        drive =
+                            snowslide::transport_drop({drop, 1.}, drop, along, lateral_edges[i][j].correction, ratio)
+                                .value;
+                        relief = snowslide::outward_drop(drop, drive, ratio);
+                    }
+                    const double speed = e.transmissibility * drive;
                     row.export_rate += speed * trial[i] / c.area;
                     row.diagonal += step * speed;
-                    max_outward_grade = std::max(max_outward_grade, drop / e.normal_distance);
+                    max_outward_grade = std::max(max_outward_grade, relief / e.normal_distance);
                 }
                 continue;
             }
@@ -510,14 +588,22 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
             const double drop = f.head - n.head;
             const double skew = gx * e.offset_x + gy * e.offset_y + e.bed_skew;
             // First bound the normal grade by the local slopes. Then require each transfer
-            // to descend in total head. Use the same drop for settling so a blocked edge
-            // cannot keep snow mobile.
+            // to descend in total head. A blocked edge cannot keep snow mobile.
             const double limit = e.normal_distance * std::max(std::hypot(gx, gy), std::abs(drop) / e.distance);
             const auto limited = snowslide::limit_head_drop(drop, std::clamp(drop + skew, -limit, limit));
-            const auto flux = snowslide::edge_flux(trial[i], n.mobile, limited.value, e.transmissibility,
-                                                   mobile_density, e.own_scale, e.peer_scale, limited.derivative);
+            auto drive = limited;
+            double relief = limited.value;
+            if (!lateral_edges.empty())
+            {
+                const auto& axis = lateral_edges[i][j];
+                const double along = -e.normal_distance * (gy * e.nx - gx * e.ny + axis.bed_tangent);
+                drive = snowslide::transport_drop(limited, drop + skew, along, axis.correction, ratio);
+                relief = snowslide::outward_drop(limited.value, drive.value, ratio);
+            }
+            const auto flux = snowslide::edge_flux(trial[i], n.mobile, drive.value, e.transmissibility, mobile_density,
+                                                   e.own_scale, e.peer_scale, drive.derivative);
             net += flux.value;
-            max_outward_grade = std::max(max_outward_grade, limited.value / e.normal_distance);
+            max_outward_grade = std::max(max_outward_grade, relief / e.normal_distance);
             row.diagonal += step * flux.donor_derivative;
             row.off_diagonal[j] = step * flux.neighbour_derivative;
         }
@@ -817,11 +903,12 @@ void snowslide_pde::run(mesh& domain)
             "step_limit={:.6g} largest_step={:.6g} "
             "cap_fraction={:.4f} step_99_99={} rejected_accuracy={} rejected_implicit={} "
             "released_kg={:.9g} remaining_kg={:.9g} target_kg={:.9g} "
-            "event_abs_tol={:.6g} event_rel_tol={:.6g} event_tail_abs_tol={:.6g} event_tail_rel_tol={:.6g}",
+            "event_abs_tol={:.6g} event_rel_tol={:.6g} event_tail_abs_tol={:.6g} event_tail_rel_tol={:.6g} "
+            "mobility_length_m={:.6g} lateral_mobility_length_m={:.6g}",
             max_step, active_transport_tol, tail_transport_tol, event_time, step, step_limit, largest_step,
             accepted_steps ? static_cast<double>(steps_at_cap) / accepted_steps : 0., step_99_99, accuracy_rejections,
             rejected_steps - accuracy_rejections, released, remaining, target_mass, abs_tol, rel_tol, tail_abs_tol,
-            tail_rel_tol);
+            tail_rel_tol, mobility, lateral_mobility);
     };
     Field next, fine;
     // Give every positive release one opportunity to move, even when it starts below target_mass.

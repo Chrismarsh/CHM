@@ -125,7 +125,7 @@ inline double transport_defect(double trial, double residual, double undershoot_
 
 struct LimitedDrop
 {
-    double value;      // normal head drop used for both transport and settling (m)
+    double value;      // signed normal drop (m)
     double derivative; // sensitivity to the centre drop with the geometric correction frozen
 };
 
@@ -140,6 +140,53 @@ inline LimitedDrop limit_head_drop(double drop, double corrected)
     if (limited == corrected || drop == 0.)
         return {limited, 1.};
     return {limited, limited == 0. ? 0. : 2.};
+}
+
+// First row of (L_lateral / L_downhill - 1) P_cross in the edge's normal/tangent
+// basis. The isotropic part is already included in the original transmissibility.
+struct LateralCorrection
+{
+    double normal{}, tangent{};
+};
+
+inline LateralCorrection lateral_correction(double normal_grade, double tangent_grade, double ratio)
+{
+    // The stationary surface sets the reference direction. The mobile layer is free
+    // to spread across it. Smoothly lose the preferred axis at a level surface.
+    constexpr double flat_grade = 1e-8; // m/m
+    const double scale = (ratio - 1.) * tangent_grade /
+                         (normal_grade * normal_grade + tangent_grade * tangent_grade + flat_grade * flat_grade);
+    return {scale * tangent_grade, -scale * normal_grade};
+}
+
+inline LimitedDrop transport_drop(LimitedDrop geometric, double normal_drop, double tangent_drop,
+                                  LateralCorrection correction, double ratio)
+{
+    // Project the full head gradient before limiting. Both drops are -distance times
+    // a gradient component. The two correction terms cancel for a uniform mobile layer,
+    // even where limiting has reduced the geometric grade on a skew triangle.
+    const double change = correction.normal * normal_drop + correction.tangent * tangent_drop;
+    const double projected = geometric.value + change;
+    // Bound the increment relative to the accessible drop. Never reverse a transfer,
+    // reopen a blocked edge or introduce a jump when the downhill exit closes.
+    const double factor = 1. + std::abs(ratio - 1.);
+    const double bound = factor * geometric.value;
+    const double value = std::clamp(projected, std::min(0., bound), std::max(0., bound));
+    // The local Jacobian freezes the fitted tangential slope and the stationary tensor.
+    // The raw normal drop changes one-for-one with the centre head difference.
+    if (geometric.value == 0.)
+        return {0., geometric.derivative * (1. + correction.normal)};
+    if (value == projected)
+        return {value, geometric.derivative + correction.normal};
+    return {value, value == 0. ? 0. : factor * geometric.derivative};
+}
+
+inline double outward_drop(double geometric, double drive, double ratio)
+{
+    // Keep the geometric relief when the projected flow supports at least the slower
+    // principal mobility. As the two components cancel, smoothly close the exit.
+    // Switching abruptly to zero only at a blocked edge can stall a saturated track.
+    return std::max(0., std::min(geometric, drive / std::min(1., ratio)));
 }
 
 struct Flux

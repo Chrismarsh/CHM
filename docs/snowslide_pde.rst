@@ -70,20 +70,57 @@ Transport and deposition
 ------------------------
 
 Let :math:`m` be mobile SWE in kg per square metre of plan area and :math:`s`
-be dimensionless event time. The mobile layer satisfies
+be dimensionless event time. The stationary surface :math:`B` includes terrain,
+retained vertical snow depth and the vertical thickness of snow deposited
+during earlier substeps. The flux uses the evolving total head :math:`\eta`.
 
 .. math::
 
-   \partial_s m + \nabla\cdot(-\ell m\nabla\eta)=-d,\qquad
-   \eta = z + H_{\rm stationary,vertical} + m/\rho_{\rm mobile}.
+   \partial_s m + \nabla\cdot\mathbf q=-d,\qquad
+   \eta=B+m/\rho_{\rm mobile},\qquad
+   \mathbf q=-m\,\mathbf K\nabla\eta.
 
-Writing :math:`B=z+H_{\rm stationary,vertical}`, the flux consists of a
-downslope term :math:`-\ell m\nabla B` and a spreading term
-:math:`-(\ell m/\rho_{\rm mobile})\nabla m`. The effective diffusivity is
-:math:`\ell m/\rho_{\rm mobile}` in m² per unit event time. On a uniform
-grade :math:`g` with negligible mobile-thickness gradients and unrestricted
-settling, :math:`\ell g` is the horizontal e-folding travel distance.
-``mobility_length_m`` sets :math:`\ell` in metres everywhere on the mesh.
+The downhill mobility :math:`\ell_\parallel` is ``mobility_length_m``.
+The cross-slope mobility :math:`\ell_\perp` is ``lateral_mobility_length_m``.
+Both are finite positive lengths in metres. On a slope the unit vector
+:math:`\mathbf t=-\nabla B/|\nabla B|` gives the downhill direction.
+
+.. math::
+
+   \mathbf K = \ell_\parallel\mathbf t\mathbf t^T
+             + \ell_\perp (\mathbf I-\mathbf t\mathbf t^T).
+
+Only mobile thickness gradients contribute to cross-slope spreading because
+the transverse projection of :math:`\nabla B` vanishes. The effective transverse
+diffusivity is :math:`\ell_\perp m/\rho_{\rm mobile}` in m² per unit event time.
+For example, increasing lateral mobility from 150 to 300 m at 150 mm mobile
+SWE and 300 kg/m³ doubles it from 75 to 150 m² per unit event time.
+On a uniform grade :math:`g` with negligible mobile-thickness gradients and
+unrestricted settling, :math:`\ell_\parallel g` is the horizontal e-folding
+travel distance. On real terrain a wider flow may reach different tracks
+and change the final runout.
+
+Omitting ``lateral_mobility_length_m`` inherits the configured downhill
+length. Equal lengths use the original scalar flux :math:`-\ell_\parallel m
+\nabla\eta` with no additional storage or communication. To test stronger
+lateral spreading at the default downhill and shelter lengths, use these
+entries inside ``config.snowslide_pde``.
+
+.. code-block:: json
+
+   {
+       "mobility_length_m": 150,
+       "lateral_mobility_length_m": 300,
+       "shelter_length_m": 150
+   }
+
+For unequal lengths, the solver fits the stationary surface once per substep
+and exchanges its gradient components together. The full and first half step
+share this calculation. Each trial projects both normal and tangential
+components of the new total head gradient onto the fixed tensor. Near a
+level stationary surface the transverse correction is multiplied by
+:math:`|\nabla B|^2/(|\nabla B|^2+\epsilon^2)` with
+:math:`\epsilon=10^{-8}` m/m. This restores isotropic mobility on flats.
 
 Each interior edge carries one conservative flux. The normal head drop
 divided by the normal distance between centroids gives its grade. Multiplying
@@ -91,12 +128,19 @@ by edge length integrates the flux across the edge. On a skew pair of triangles
 the correction uses the terrain slope along the shared edge and interpolates
 the fitted snow-thickness gradients by perpendicular distance.
 
-The corrected drop is limited to the interval between zero and twice the
-centre-to-centre head difference. Equal heads give zero flow. Every transfer
-therefore descends in total head, preventing closed circulation at a fixed
-snow surface. On highly skewed triangles this can reduce the reconstructed
-normal gradient. The same limited drop determines whether a downhill exit
-is available for settling.
+The corrected geometric drop :math:`h` is limited to the interval between
+zero and twice the centre-to-centre head difference. For unequal mobilities,
+let :math:`r=\ell_\perp/\ell_\parallel`. The solver adds the projected
+transverse correction to :math:`h` and bounds the resulting driving drop
+:math:`h_q` between zero and :math:`(1+|r-1|)h`. Each transfer descends in
+total head. Equal heads give zero flow, and a blocked exit stays closed.
+On skewed triangles these bounds can reduce the projected flux.
+
+Settling uses the accessible outward drop
+:math:`\max(0,\min(h,h_q/\min(1,r)))`. This retains the geometric relief
+when the flow supports at least the lower principal mobility. As the
+projected flow cancels, the exit closes continuously. Higher mobility
+alone cannot amplify the inferred relief.
 
 At the beginning of each backward-Euler substep, a limited linear reconstruction
 estimates the donor's mobile SWE at the edge midpoint using neighbouring land
@@ -150,11 +194,11 @@ the receiving density for the next substep.
 
 ``mobility_length_m`` has an experimental default of 150 m.
 ``shelter_length_m`` defaults to the configured ``mobility_length_m``.
-Set both explicitly to vary the transport and shelter lengths independently.
+Set all three lengths explicitly to vary each independently.
 For example, with a 1% accessible grade and a 50 m shelter length, the
 estimated relief is 0.5 m on both a 10 m and a 40 m mesh. The SnowSlide
 papers constrain release. Field runout and deposit footprints are needed
-to estimate the two routing lengths. Terrain and fans narrower than a face
+to estimate the three lengths. Terrain and fans narrower than a face
 remain unresolved on that mesh. ``mobile_density`` (300 kg/m³)
 converts SWE to vertical mobile thickness. The default avalanche deposit density
 is **400 kg/m³**. SnowSlide uses the receiving face's deposit density for its
@@ -347,7 +391,8 @@ half-step comparisons. ``rejected_implicit`` counts trials in which one of
 the implicit advances failed. Timing is disabled by default. The 100,000-trial
 guard reports that state and peak mobile SWE even with timing disabled.
 
-The timing line records ``tail_batched_sweeps`` and the reason each tail
+The timing line includes the effective step-error and stopping tolerances,
+both mobility lengths and the inner balance ceilings. It also records ``tail_batched_sweeps`` and the reason each tail
 implicit advance first entered GMRES. ``tail_gmres_stalled`` counts local
 updates that failed to reduce the defect, ``tail_gmres_slow`` counts
 insufficient progress over the assessment window, and ``tail_gmres_limit``

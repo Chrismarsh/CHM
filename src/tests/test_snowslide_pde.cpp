@@ -88,6 +88,73 @@ TEST(SnowSlidePhysics, SkewCorrectionPreservesDownhillFlowAndItsJacobian)
     }
 }
 
+TEST(SnowSlidePhysics, TensorPreservesDownslopeDriveAndScalesOnlyCrossSlopeGradients)
+{
+    for (double ratio : {.5, 1., 2., 4.})
+    {
+        // Rotate the normal through a uniform stationary slope. Its two components
+        // cancel out of the transverse correction even on an oblique or limited edge.
+        for (double theta : {0., .3, .8, 1.2})
+        {
+            const double n = std::cos(theta), t = std::sin(theta);
+            const auto axis = snowslide::lateral_correction(n, t, ratio);
+            const auto drive = snowslide::transport_drop({.7 * n, 1.}, n, t, axis, ratio);
+            EXPECT_NEAR(drive.value, .7 * n, 1e-14);
+        }
+        // A contour-normal flow across a slope is driven by mobile thickness alone.
+        const auto cross = snowslide::lateral_correction(0., 1., ratio);
+        const auto drive = snowslide::transport_drop({2., 1.}, 2., 1., cross, ratio);
+        EXPECT_NEAR(drive.value, 2. * ratio, 1e-14);
+        EXPECT_NEAR(drive.derivative, ratio, 1e-14);
+        EXPECT_NEAR(snowslide::outward_drop(2., drive.value, ratio), 2., 1e-14);
+        const auto flat = snowslide::lateral_correction(0., 0., ratio);
+        EXPECT_EQ(snowslide::transport_drop({2., 1.}, 2., 1., flat, ratio).value, 2.);
+    }
+}
+
+TEST(SnowSlidePhysics, ObliqueTensorFluxIsPairedAndIncludesTheNormalJacobian)
+{
+    constexpr double x = 60., y = 30., eps = 1e-4;
+    for (double ratio : {.5, 2., 4.})
+    {
+        const auto flux = [&](double a, double b, double sign)
+        {
+            const auto axis = snowslide::lateral_correction(sign * .6, sign * .8, ratio);
+            const double normal = .9 * sign + (a - b) / 300.;
+            const auto drive = snowslide::transport_drop({normal, 1.}, normal, .5 * sign, axis, ratio);
+            return snowslide::edge_flux(a, b, drive.value, 7., 300., 1., 1., drive.derivative);
+        };
+        const auto f = flux(x, y, 1.);
+        // n·P_cross·(1, .5) = .8² - .6 * .8 * .5 = .4.
+        EXPECT_NEAR(f.value, 7. * x * (1. + .4 * (ratio - 1.)), 1e-10);
+        EXPECT_DOUBLE_EQ(f.value, -flux(y, x, -1.).value);
+        EXPECT_NEAR(f.donor_derivative, (flux(x + eps, y, 1.).value - flux(x - eps, y, 1.).value) / (2 * eps), 1e-8);
+        EXPECT_NEAR(f.neighbour_derivative, (flux(x, y + eps, 1.).value - flux(x, y - eps, 1.).value) / (2 * eps),
+                    1e-8);
+    }
+}
+
+TEST(SnowSlidePhysics, TensorCannotReopenBlockedEdgesOrCreateUphillExits)
+{
+    const auto axis = snowslide::lateral_correction(1., 1., 2.);
+    for (double sign : {-1., 1.})
+    {
+        const auto blocked = snowslide::limit_head_drop(sign, -sign);
+        EXPECT_EQ(snowslide::transport_drop(blocked, -sign, -10. * sign, axis, 2.).value, 0.);
+        const auto tie = snowslide::limit_head_drop(0., sign);
+        EXPECT_EQ(snowslide::transport_drop(tie, sign, -10. * sign, axis, 2.).value, 0.);
+        const auto reverse = snowslide::transport_drop({sign, 1.}, sign, 10. * sign, axis, 2.);
+        EXPECT_EQ(reverse.value, 0.);
+        EXPECT_EQ(reverse.derivative, 0.);
+        const auto capped = snowslide::transport_drop({sign, 1.}, sign, -10. * sign, axis, 2.);
+        EXPECT_EQ(capped.value, 2. * sign);
+        EXPECT_EQ(capped.derivative, 2.);
+    }
+    EXPECT_EQ(snowslide::outward_drop(1., 0., .5), 0.);
+    EXPECT_NEAR(snowslide::outward_drop(1., 1e-10, .5), 2e-10, 1e-18);
+    EXPECT_EQ(snowslide::outward_drop(1., 3., 3.), 1.);
+}
+
 TEST(SnowSlidePhysics, ARelaxedBalanceToleranceStillDetectsNegativeTransportedSwe)
 {
     constexpr double balance_tol = 1e-5, positivity_tol = 1e-9;
@@ -267,7 +334,7 @@ struct FanFootprint
     double runout, transverse_sd;
 };
 
-FanFootprint fan_footprint(int upstream_spacing, int downstream_spacing)
+FanFootprint fan_footprint(int upstream_spacing, int downstream_spacing, config_file cfg = strict_event())
 {
     std::vector<int> xs{0};
     while (xs.back() < 480)
@@ -278,7 +345,6 @@ FanFootprint fan_footprint(int upstream_spacing, int downstream_spacing)
     auto fan = std::make_shared<FanMesh>();
     fan->from_json(spec);
     mesh domain = fan;
-    auto cfg = strict_event();
     cfg.put("release_profile", "chm_vionnet_2021");
     cfg.put("event_step", 8.);
     snowslide_pde slide(cfg);
@@ -361,6 +427,33 @@ TEST(SnowSlideEvent, ReversingAFourToOneMeshTransitionPreservesTheFanFootprint)
     EXPECT_NEAR(coarse_to_fine.runout, fine_to_coarse.runout, 6.);
     EXPECT_NEAR(coarse_to_fine.transverse_sd, reference.transverse_sd, 1.5);
     EXPECT_NEAR(fine_to_coarse.transverse_sd, reference.transverse_sd, 1.5);
+}
+
+TEST(SnowSlideEvent, LateralMobilityWidensTheFanAtFixedDownhillMobility)
+{
+    // E8 integration, identical 320,000 kg release and identical terrain.
+    const auto routed = [](double lateral)
+    {
+        config_file cfg;
+        cfg.put("lateral_mobility_length_m", lateral);
+        return fan_footprint(10, 10, cfg);
+    };
+    const auto narrow = routed(75.);
+    const auto original = fan_footprint(10, 10, {});
+    const auto wide = routed(300.);
+    EXPECT_LT(narrow.transverse_sd, original.transverse_sd);
+    EXPECT_GT(wide.transverse_sd, original.transverse_sd);
+    EXPECT_NEAR(wide.runout, narrow.runout, 1.);
+}
+
+TEST(SnowSlideEvent, LateralMobilityMustBeFiniteAndPositive)
+{
+    config_file cfg;
+    for (const auto text : {"0", "-1", "nan", "inf", "invalid"})
+    {
+        cfg.put("lateral_mobility_length_m", text);
+        EXPECT_THROW({ snowslide_pde invalid(cfg); }, module_error);
+    }
 }
 
 TEST(SnowSlideEvent, RejectsNonpositiveShelterLength)
@@ -467,7 +560,7 @@ TEST(SnowSlideEvent, SaturatedFacesSettleAcrossALevelSharedEdge)
     EXPECT_NEAR(boost::mpi::all_reduce(fan->_comm_world, net, std::plus<double>()), 0., 1e-8);
 }
 
-TEST(SnowSlideEvent, SaturatedSkewTrianglesDrainWithoutCirculating)
+void check_saturated_skew_triangles(config_file cfg)
 {
     auto fan = std::make_shared<FanMesh>();
     if (fan->_comm_world.size() > 4)
@@ -482,7 +575,6 @@ TEST(SnowSlideEvent, SaturatedSkewTrianglesDrainWithoutCirculating)
     pt::read_json(json, spec);
     fan->from_json(spec);
     mesh domain = fan;
-    config_file cfg;
     cfg.put("release_profile", "chm_vionnet_2021");
     // Retain exactly half of the 4 m vertical column on each slope.
     cfg.put("avalache_mult", 2.);
@@ -517,6 +609,18 @@ TEST(SnowSlideEvent, SaturatedSkewTrianglesDrainWithoutCirculating)
         deposited += f->get_area() * swe;
     }
     EXPECT_NEAR(boost::mpi::all_reduce(fan->_comm_world, deposited, std::plus<double>()), 1350000., 1e-5);
+}
+
+TEST(SnowSlideEvent, SaturatedSkewTrianglesDrainWithoutCirculating)
+{
+    check_saturated_skew_triangles({});
+    for (double lateral : {75., 300.})
+    {
+        SCOPED_TRACE(lateral);
+        config_file cfg;
+        cfg.put("lateral_mobility_length_m", lateral);
+        check_saturated_skew_triangles(cfg);
+    }
 }
 
 TEST(SnowSlideEvent, NearlyLevelRunoutBoundsTheRemainingDepositOnTheSmallerFace)
@@ -719,6 +823,17 @@ TEST(SnowSlideEvent, DefaultEventMatchesExplicitE8)
                         {"event_tail_max_step", "4096"},
                         {"event_transport_abs_tol", "1e-5"},
                         {"event_tail_transport_abs_tol", "1e-5"}});
+}
+
+TEST(SnowSlideEvent, LateralMobilityInheritsTheConfiguredDownhillLength)
+{
+    auto spec = fan_spec();
+    spec.get_child("parameters.snowslide_outlet").back().second.put_value(1.);
+    config_file cfg;
+    cfg.put("mobility_length_m", 90.);
+    compare_event_runs(spec, cfg,
+                       [](mesh_elem f) { return f->cell_global_id == 0 || f->cell_global_id == 2 ? 500. : 0.; }, true,
+                       0., {{"lateral_mobility_length_m", "90"}});
 }
 
 TEST(SnowSlideEvent, TransportTolerancePreservesTheFanDepositAndOutletBudget)
