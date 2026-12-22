@@ -531,6 +531,8 @@ template <bool transport> double snowslide_pde::evaluate_edges(size_t i, double 
                     const double speed = e.transmissibility * drive;
                     row.export_rate += speed * f.mobile / c.area;
                     row.diagonal += step * speed;
+                    // An open outlet has no downstream snow surface to obstruct the deposit.
+                    row.deposit_grade = std::max(row.deposit_grade, relief / e.normal_distance);
                 }
                 max_outward_grade = std::max(max_outward_grade, relief / e.normal_distance);
             }
@@ -561,6 +563,16 @@ template <bool transport> double snowslide_pde::evaluate_edges(size_t i, double 
         }
         if constexpr (transport)
         {
+            // A thick mobile layer can generate a downhill head drop even above
+            // a level deposit. Drawing on that deposit using the same drop can
+            // sustain flow indefinitely as snow alternates between two faces.
+            // Require relief from the top of the deposit to the neighbour's live
+            // head, on an edge that actually drains under the flux limiter.
+            if (relief > 0.)
+            {
+                const double uncovered = drop - f.mobile / mobile_density;
+                row.deposit_grade = std::max(row.deposit_grade, std::min(relief, uncovered) / e.normal_distance);
+            }
             const auto flux = snowslide::edge_flux(f.mobile, n.mobile, drive.value, e.transmissibility, mobile_density,
                                                    e.own_scale, e.peer_scale, drive.derivative);
             net += flux.value;
@@ -630,7 +642,7 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
         row.diagonal = c.area;
         const double net = evaluate_edges<true>(i, step, row);
         // Backward Euler balances the change in storage against outward interior and boundary
-        // fluxes, all expressed as kg/m² over this interval. Settling follows transport in advance().
+        // fluxes, all expressed as kg/m² over this interval. Local exchange follows in advance().
         row.swe = (trial[i] - initial[i].mobile) + step * (net / c.area + row.export_rate);
         worst = std::max(worst, snowslide::transport_defect(trial[i], row.swe, undershoot_weight,
                                                             tail_weights.empty() ? 1. : tail_weights[i]));
@@ -783,9 +795,10 @@ bool snowslide_pde::advance(mesh& domain, Field& state, double step, double bala
     {
         if (norm <= balance_tol)
         {
-            // Freely settling snow decays at unit rate on the dimensionless event clock.
-            // -expm1(-step) evaluates 1 - exp(-step) accurately even for a small interval.
-            const double settling_fraction = -std::expm1(-step);
+            // With transport paused, m + D is constant. Freeze the local target
+            // for this exchange and integrate dm/ds = (m_eq - m) / tau exactly
+            // with tau = 1 event unit. expm1 retains precision for short intervals.
+            const double fraction = -std::expm1(-step);
             for (size_t i = 0; i < state.size(); ++i)
             {
                 const auto& row = residual_rows[i];
@@ -794,11 +807,17 @@ bool snowslide_pde::advance(mesh& domain, Field& state, double step, double bala
                 // the positivity clamp. The global defect check bounds this clamp by
                 // positivity_tol on each face, including faces that started dry.
                 const double transported = std::max(0.0, trial[i] - row.swe);
-                const double settled = snowslide::deposit(transported, settling_fraction,
-                                                          cells[i].source.capacity_left - state[i].deposited,
-                                                          row.downhill_grade, shelter_length, mobile_density);
-                state[i].mobile = transported - settled;
-                state[i].deposited += settled;
+                // A dry face may have a fresh deposit above a newly opened exit.
+                // A negative change returns some of that deposit to the next
+                // transport solve without increasing the original column release.
+                const double exposure = snowslide::exposure_limit(row.downhill_grade, shelter_length, mobile_density);
+                const double exposed_deposit =
+                    snowslide::exposure_limit(row.deposit_grade, shelter_length, mobile_density);
+                const double change =
+                    snowslide::deposit_change(transported, state[i].deposited, cells[i].source.capacity_left, exposure,
+                                              exposed_deposit, fraction);
+                state[i].mobile = transported - change;
+                state[i].deposited += change;
                 state[i].exported += step * row.export_rate;
             }
             return true;
@@ -934,9 +953,9 @@ void snowslide_pde::run(mesh& domain)
     eligible = global_sum(domain, eligible);
     const double released = eligible > 0. ? initialize_release(domain, state) : 0.;
     const double release_halo_seconds = timing ? timing->halo_seconds : 0.;
-    // Both stopping tests are expressed in kg. The absolute test bounds the extra SWE even
-    // if all remaining snow reaches the smallest land face. The relative test bounds the
-    // total mass that could still change destination. It can allow a larger local deposit.
+    // Both stopping tests are expressed in kg and apply to currently mobile snow.
+    // The absolute test bounds the final in-place addition even on the smallest
+    // land face. The relative test can allow a larger local deposit.
     // Either test permits final settlement in place, hence the larger of the two thresholds.
     const double target_mass = std::max(released * tail_rel_tol, tail_abs_tol * min_land_area);
     double remaining = released, step = max_step;
@@ -1020,7 +1039,7 @@ void snowslide_pde::run(mesh& domain)
                  advance(domain, fine, step * 0.5, balance_tol, tail);
             if (ok)
             {
-                // Compare mobile SWE and this interval's deposit and export on each face.
+                // Compare mobile SWE, signed deposit change and export on each face.
                 // Subtract prior totals so a large earlier deposit cannot mask an error in the new one.
                 // The worst scaled error across ranks decides whether to keep the two-half-step result.
                 for (size_t i = 0; i < state.size(); ++i)
@@ -1059,8 +1078,8 @@ void snowslide_pde::run(mesh& domain)
         event_time += step;
         largest_step = std::max(largest_step, step);
         steps_at_cap += step == step_limit;
-        // Record when 99.99% has settled or exited. The stopping test uses target_mass, so
-        // later accepted steps can still spend substantial wall time routing the remainder.
+        // Record the first crossing only. Fresh deposits can become mobile again,
+        // so the solver chooses its tolerances from current mass on every trial.
         if (step_99_99 == 0 && remaining <= released * milestone_fraction)
         {
             step_99_99 = accepted_steps;
@@ -1078,8 +1097,11 @@ void snowslide_pde::run(mesh& domain)
             // Step doubling for this first-order update estimates a local error proportional to step².
             // The square root rescales the next interval. After a retry, allow growth only on a later step.
             const double growth = std::clamp(0.9 / std::sqrt(std::max(1e-12, error)), 0.5, retrying ? 1.0 : 2.0);
+            // Re-entrainment can return the event to active transport.
             if (remaining <= 0.1 * released)
                 step_limit = snowslide::tail_step_ceiling(step_limit, step, growth, tail_max_step);
+            else
+                step_limit = max_step;
             step = std::clamp(step * growth, min_step, step_limit);
         }
         retrying = false;
@@ -1102,8 +1124,8 @@ void snowslide_pde::run(mesh& domain)
         auto f = domain->face(i);
         const auto& c = cells[i];
         // The legacy fields are signed volumes per face (m³ of water and bulk snow).
-        // Publish gross SWE as well so a column can erode old snow and add denser or lighter
-        // debris even when released and deposited mass happen to cancel.
+        // Publish the original removal and the final deposit once. Transfers
+        // between mobile snow and fresh deposits are internal to the event.
         const double mass = c.area * (state[i].deposited - c.source.mass) / 1000.0;
         const double depth = c.area * (state[i].deposited / c.deposit_density - c.source.normal_removed);
         (*f)["maxDepth"_s] = c.source.max_depth;

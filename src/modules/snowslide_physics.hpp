@@ -223,17 +223,17 @@ inline double accessible_grade(double gradient, double projected, double outward
     return std::max(outward, gradient * std::min(1., outward / projected));
 }
 
-// The same relief exposes eligible snow at release and keeps moving snow exposed
-// during settling. A 1% grade over 50 m exposes 0.5 m, or 150 kg/m² at 300 kg/m³.
-inline double exposed_swe(double mass, double downhill_grade, double shelter_length, double mobile_density)
+// A 1% grade over 50 m exposes 0.5 m, or 150 kg/m² at 300 kg/m³. The limit can
+// exceed the current mobile SWE when an exit reopens above a fresh deposit.
+inline double exposure_limit(double downhill_grade, double shelter_length, double mobile_density)
 {
-    return std::clamp(mobile_density * shelter_length * downhill_grade, 0., mass);
+    return mobile_density * shelter_length * std::max(0., downhill_grade);
 }
 
 inline void limit_release(Release& source, double intact_vertical, double downhill_grade, double shelter_length,
                           double mobile_density)
 {
-    const double exposed = exposed_swe(source.mass, downhill_grade, shelter_length, mobile_density);
+    const double exposed = exposure_limit(downhill_grade, shelter_length, mobile_density);
     if (exposed >= source.mass)
         return;
 
@@ -247,16 +247,19 @@ inline void limit_release(Release& source, double intact_vertical, double downhi
     source.capacity_left = 0.;
 }
 
-// On a full track, only the thickness in excess of the relief can settle.
-// Returns kg/m² of deposited SWE.
-inline double deposit(double mobile, double settling_fraction, double room, double downhill_grade,
-                      double shelter_length, double mobile_density)
+// Only mobile SWE m and this event's deposit D participate in exchange. C is
+// the fixed room left after the initial release. The retained column, including
+// sheltered excess, contributes to head but cannot supply additional mass.
+//
+// The mobile target is min(max(m + D - C, 0), exposure). When that would
+// entrain fresh snow, limit the increase to the exposed part of the deposit.
+// Evaluate m minus the target using C - D to avoid subtracting two large,
+// nearly equal mobile amounts. The signed change lies in [-D, m], even on
+// dry faces and faces with unlimited storage.
+inline double deposit_change(double mobile, double deposited, double capacity, double exposure, double exposed_deposit,
+                             double fraction)
 {
-    const double exposed = exposed_swe(mobile, downhill_grade, shelter_length, mobile_density);
-    const double sheltered_settling = settling_fraction * (mobile - exposed);
-    const double capacity_settling = std::min(settling_fraction * mobile, std::max(0., room));
-    // Sheltered snow can settle even on a full track. It also counts toward any room still
-    // available, so adding these two amounts would count some of the same snow twice.
-    return std::max(sheltered_settling, capacity_settling);
+    const double storage_gap = std::min(mobile, capacity - deposited);
+    return fraction * std::max({mobile - exposure, storage_gap, -exposed_deposit});
 }
 } // namespace snowslide

@@ -13,8 +13,9 @@
  * exposed by downhill relief on the intact snow surface.
  * run() advances a dimensionless event clock until the remaining mobile mass meets the stopping
  * criterion. At a fixed event interval, advance() solves for the mobile SWE at the end of transport,
- * then settles snow on the receiving faces. The next substep includes that deposit in the surface
- * elevation. The snow column receives the gross release and deposit once the event is complete.
+ * then exchanges it with this event's fresh deposits at unit relaxation rate. The next substep
+ * uses both updated masses in the head. The snow column receives the initial release and final
+ * deposit once the event is complete. Initially sheltered snow stays in the original column.
  *
  * With mobile SWE m and stationary surface elevation B, the flux is -m K grad(B + m/rho).
  * K has mobility_length_m (ell) along grad(B) and lateral_mobility_length_m across it.
@@ -77,7 +78,7 @@ class snowslide_pde : public module_base
         double bed_tangent{};
         snowslide::LateralCorrection correction;
     };
-    // One owned face. Deposited and exported SWE accumulate from the start of this event.
+    // One owned face. Fresh deposits can remobilize during the event. Only export is cumulative.
     struct State
     {
         double mobile{}, deposited{}, exported{}; // kg/m2
@@ -89,6 +90,7 @@ class snowslide_pde : public module_base
         double swe{}, export_rate{}, diagonal{};
         std::array<double, 3> off_diagonal{};
         double downhill_grade{}; // accessible downhill head gradient, m/m
+        double deposit_grade{};  // outward grade available to the fresh deposit itself, m/m
     };
     struct EventTiming
     {
@@ -123,7 +125,7 @@ class snowslide_pde : public module_base
     double initialize_release(mesh& domain, Field& state);
     void assemble_jacobian();
     void exchange_halo(mesh& domain, std::initializer_list<uint64_t> fields);
-    // Advance transport and then settling over one event interval. Only a converged solve updates state.
+    // Advance transport and then reversible exchange. Only a converged solve updates state.
     bool advance(mesh& domain, Field& state, double step, double balance_tol, bool tail,
                  ResidualStage start = ResidualStage::new_substep);
     std::vector<Cell> cells;

@@ -101,14 +101,16 @@ settle back on its source face.
 Transport and deposition
 ------------------------
 
-Let :math:`m` be mobile SWE in kg per square metre of plan area and :math:`s`
-be dimensionless event time. The stationary surface :math:`B` includes terrain,
-retained vertical snow depth and the vertical thickness of snow deposited
-during earlier substeps. The flux uses the evolving total head :math:`\eta`.
+Let :math:`m` be mobile SWE and :math:`D` the fresh deposit still on the face,
+both in kg per square metre of plan area. Each event starts with :math:`m=R`
+and :math:`D=0`. During dimensionless event time :math:`s`, a positive rate
+:math:`d` deposits snow and a negative rate remobilizes it. The stationary
+surface :math:`B` includes terrain, retained vertical snow depth and the
+vertical thickness of :math:`D`. The flux uses the evolving head :math:`\eta`.
 
 .. math::
 
-   \partial_s m + \nabla\cdot\mathbf q=-d,\qquad
+   \partial_s m + \nabla\cdot\mathbf q=-d,\qquad \partial_s D=d,\qquad
    \eta=B+m/\rho_{\rm mobile},\qquad
    \mathbf q=-m\,\mathbf K\nabla\eta.
 
@@ -196,8 +198,10 @@ can reuse its previous zero residual and Jacobian row while all adjacent cells
 stay dry and the gradients on both sides of every edge remain identical.
 Each new substep rebuilds the coefficients.
 
-After transport a fraction :math:`q=1-\exp(-\Delta s)` of the mobile layer
-can settle. Let :math:`G` be the accessible downhill head grade (m/m).
+Reversible deposition
+~~~~~~~~~~~~~~~~~~~~~
+
+The accessible downhill head grade :math:`G` has units of m/m.
 On an open plane with an inactive limiter it is the magnitude of the fitted
 head gradient. Where an exit is restricted, the ratio of the strongest
 accessible outward grade to the strongest outward projection of the fitted
@@ -205,24 +209,47 @@ slope reduces that gradient magnitude. A direct downhill edge supplies a
 lower bound at a local summit. A face with no downhill land neighbour or
 open outlet has :math:`G=0`.
 
-The model estimates downhill relief as :math:`D=L_sG` over the configured
-horizontal distance ``shelter_length_m`` (:math:`L_s`, metres). This is a
-local slope extrapolation. Up to :math:`\rho_{\rm mobile}D` of the mobile
-SWE remains exposed to downslope transport. The sheltered part
-:math:`m_b=\max(0,m-\rho_{\rm mobile}D)` can settle
-even on a track that has reached its holding capacity. With remaining
-calibrated storage :math:`C\geq0`, the deposited SWE for the interval is
+Let :math:`C` be the room for new snow in mm SWE immediately after release,
+evaluated at the receiving density. It stays fixed during the event. The
+available excess is :math:`[m+D-C]_+`, where :math:`[x]_+=\max(x,0)`.
+Only snow already released into this event can enter that sum. A face that
+retained sheltered excess starts with :math:`C=0`, and a shallow slope
+under the paper profile has unlimited room.
+
+The shelter length :math:`L_s` converts an accessible grade to metres of
+relief. The corresponding exposed mass is :math:`X=\rho_{\rm mobile} L_s G`.
+Reactivating a deposit also requires an exit from the deposit surface
+itself. Otherwise a moving layer on a level track can supply the head
+difference that repeatedly lifts settled snow back into motion.
+
+On each interior edge, take the smaller of the limited outward head drop
+used for exposure and the drop from the stationary surface :math:`B_i` to
+the neighbour's total head :math:`\eta_j`. Divide the positive part by the
+normal distance. The maximum over accessible edges gives :math:`G_D`.
+A marked outlet uses its outward grade directly. Closed and water edges
+contribute zero. Define :math:`X_D=\rho_{\rm mobile} L_s G_D`. This limits
+only the amount that can return to flow.
 
 .. math::
 
-   \max\!\left(qm_b,\,\min(qm,C)\right).
+   m_{\rm eq} = \min\left([m+D-C]_+,\ X,\ m+X_D\right),\qquad
+   d=\frac{m-m_{\rm eq}}{\tau},\qquad \tau=1.
 
-A relief exceeding the mobile thickness exposes the whole layer, so the track
-retains up to its remaining storage. At zero drop the whole settling fraction
-can deposit. Settling varies continuously between these limits as adjacent
-snow surfaces approach the same elevation. Low-angle faces under the paper
-profile have unrestricted storage. Deposits update the stationary surface at
-the receiving density for the next substep.
+The relaxation time is fixed at one dimensionless event unit. After each
+implicit transport solve, hold this target fixed for the local exchange
+and integrate the rate exactly over :math:`\Delta s`.
+
+.. math::
+
+   \Delta D=(1-\exp(-\Delta s))(m-m_{\rm eq}),\qquad
+   (m,D)\leftarrow(m-\Delta D, D+\Delta D).
+
+This conserves :math:`m+D` on each face. The next transport solve uses
+both updated masses in its head. For example, a face with 20 mm of room,
+100 mm of fresh deposit and no mobile snow can return up to 80 mm to flow
+if a downstream exit opens fully. After one half-life (:math:`\ln 2` event
+units), 40 mm is mobile and 60 mm remains deposited. The original snow
+column supplies no additional release.
 
 ``mobility_length_m`` has an experimental default of 150 m.
 ``shelter_length_m`` defaults to the configured ``mobility_length_m``.
@@ -269,9 +296,12 @@ dimensionless event clock within that CHM timestep. The first trial interval is
 ``event_step`` (default 8). It also caps the interval until 90% of the
 released mass has settled or left the domain. With ``adaptive`` enabled (default),
 subsequent intervals can grow by up to a factor of two per accepted step.
-After 90% has settled or exited, ``event_tail_max_step`` sets the ceiling.
-It defaults to the larger of 4096 and ``event_step``. Setting both values
-equal keeps one cap throughout the event. To restore automatic growth use
+While at most 10% of the release is mobile, ``event_tail_max_step`` sets the
+ceiling. If fresh deposits return to flow and the fraction rises above 10%,
+the next trial again uses ``event_step`` as its ceiling.
+
+``event_tail_max_step`` defaults to the larger of 4096 and ``event_step``.
+Setting both values equal keeps one cap throughout the event. To restore automatic growth use
 ``"event_tail_max_step": "auto"``. Its ceiling starts at the larger of 1024
 and ``event_step`` and doubles when an accepted interval reaches that ceiling
 and the error estimate permits growth.
@@ -301,9 +331,9 @@ The inner tolerance is capped at the larger of ``1e-9`` mm and ``1e-4`` times
 ``event_abs_tol``. Fixed-step runs and releases already within the stopping
 budget use ``1e-9`` mm or the active setting if tighter.
 
-Once 99.99% of the release has settled or exited,
-``event_tail_transport_abs_tol`` sets a per-face ceiling for the remaining
-implicit solves. It defaults to ``1e-5`` mm or the active setting if tighter.
+While at most 0.01% of the release is mobile,
+``event_tail_transport_abs_tol`` sets a per-face ceiling for the current
+trial. It defaults to ``1e-5`` mm or the active setting if tighter.
 For example, ``1e-5`` mm allows a wet face to use up
 to that much balance defect. Faces dry at the start of the full trial retain the strict
 tolerance. Each face uses its own starting mobile SWE :math:`m_i` (kg/m²) to
@@ -355,8 +385,8 @@ export when assessing its effect over an event.
 
 At every adaptive interval, compare one full step against two half steps from
 the same initial state. The full step and first half step share the initial
-limited mobile-SWE reconstruction. For mobile SWE, the step's deposition and the step's
-export per unit area, take the maximum across faces and fields of
+limited mobile-SWE reconstruction. For mobile SWE, signed change in fresh
+deposit and export per unit area, take the maximum across faces and fields of
 
 .. math::
 
@@ -384,17 +414,12 @@ either of these conditions holds:
   at most ``event_tail_abs_tol`` in mm SWE. This defaults to 5 mm independently
   of ``event_abs_tol``. Either stopping tolerance can be zero when the other is positive.
 
-The second condition bounds the effect of stopping on any one face in this
-event, even if all remaining snow would have reached that face. The maximum
-change in total boundary export is the remaining mass. This lets a nearly
-level track finish once even its most concentrated possible deposit is below
-the selected SWE tolerance.
-
-For example, ``event_tail_rel_tol = 0.0001`` allows the event to finish when
-99.99% of released mass has settled or exited. The model deposits the remaining
-mobile snow on its current faces and conserves total mass. This fraction
-controls how much mass can change location if routing continues. A small
-basin-wide fraction can still contribute a substantial deposit to one face.
+The absolute condition bounds the final in-place addition on any one
+face. The relative condition can allow a larger local addition. For example,
+``event_tail_rel_tol = 0.0001`` permits stopping when 99.99% of the release
+has settled or exited. Both tests measure currently mobile snow. More
+deposits could become exposed if the event were continued, so the cutoff
+alone cannot bound the difference from a longer integration.
 ``event_rel_tol`` controls the accuracy of individual substeps.
 
 Set ``config.snowslide_pde.log_timing`` to ``true`` to write one timing line
@@ -489,8 +514,10 @@ need plan area in square metres in the ``area`` parameter.
 Outputs
 -------
 
-* ``avalanche_release_swe`` and ``avalanche_deposit_swe`` are gross event
-  release and deposition in mm SWE per face.
+* ``avalanche_release_swe`` is the original column removal and
+  ``avalanche_deposit_swe`` is the deposit left at event end, including
+  the mobile remainder. Both are in mm SWE per face. Internal exchanges
+  contribute no additional column erosion or deposition.
 * ``avalanche_deposit_density`` is the bulk density in kg/m³ assigned by
   SnowSlide on that face for this CHM timestep.
 * ``avalanche_export_volume`` is water-equivalent volume exported at exterior

@@ -55,7 +55,9 @@ TEST(SnowSlidePhysics, ReleaseAndSettlingUseTheSameExposedSwe)
             auto source = excess;
             snowslide::limit_release(source, 4., grade, 150., 300.);
             EXPECT_NEAR(source.mass, expected, 1e-10);
-            EXPECT_NEAR(source.mass + snowslide::deposit(excess.mass, 1., 0., grade, 150., 300.), excess.mass, 1e-10);
+            const double exposure = snowslide::exposure_limit(grade, 150., 300.);
+            const double settled = snowslide::deposit_change(excess.mass, 0., 0., exposure, 0., 1.);
+            EXPECT_NEAR(source.mass + settled, excess.mass, 1e-10);
             EXPECT_NEAR(source.vertical_left, 4. * (1. - expected / 800.), 1e-12);
             EXPECT_NEAR(source.normal_removed, excess.normal_removed * expected / excess.mass, 1e-12);
             EXPECT_NEAR(source.capacity_left, 0., 1e-10);
@@ -222,22 +224,69 @@ TEST(SnowSlidePhysics, TailDefectRespectsBothTheLocalBalanceAndPositivity)
     EXPECT_GT(snowslide::transport_defect(1e-8, 2e-8, ceiling / strict, ceiling / local), ceiling);
 }
 
-TEST(SnowSlidePhysics, TrackHoldsOnlyItsRemainingCapacity)
+TEST(SnowSlidePhysics, StorageAndReliefSetTheEquilibriumBeforeRelaxation)
 {
-    // A 1% grade over a 100 m physical reach exposes the entire 1/3 m mobile layer.
-    EXPECT_EQ(snowslide::deposit(100., .5, 0., .01, 100., 300.), 0.);
-    EXPECT_EQ(snowslide::deposit(100., .5, 12., .01, 100., 300.), 12.);
-    EXPECT_EQ(snowslide::deposit(100., .5, 0., 0., 100., 300.), 50.);
+    // At full exposure, 12 mm of storage takes up 6 mm during a half-life.
+    // Applying the fraction to the entire mobile layer first would fill it immediately.
+    const double open = snowslide::exposure_limit(.01, 100., 300.);
+    EXPECT_EQ(snowslide::deposit_change(100., 0., 0., open, 0., .5), 0.);
+    EXPECT_EQ(snowslide::deposit_change(100., 0., 12., open, 0., .5), 6.);
+    EXPECT_EQ(snowslide::deposit_change(100., 5., 12., open, 0., .5), 3.5);
+    EXPECT_EQ(snowslide::deposit_change(100., 0., 0., 0., 0., .5), 50.);
+
+    // The paper profile gives shallow slopes unlimited storage.
+    const double unlimited = paper(25, 0., 0.).capacity_left;
+    EXPECT_EQ(snowslide::deposit_change(100., 80., unlimited, open, open, .5), 50.);
+}
+
+TEST(SnowSlidePhysics, FreshDepositCanResumeFlowWithoutReleasingShelteredSnow)
+{
+    // The initial release leaves an overfull original column. Even when the
+    // exit opens fully, only this event's 100 mm deposit is available.
+    auto source = snowslide::release(snowslide::Profile::chm_vionnet, 60 * rad, 1., 3178.4, -1.998, 800, 2, 4, 500);
+    snowslide::limit_release(source, 4., 0., 150., 300.);
+    ASSERT_EQ(source.mass, 0.);
+    ASSERT_EQ(source.capacity_left, 0.);
+    const double open = snowslide::exposure_limit(.01, 150., 300.);
+    EXPECT_EQ(snowslide::deposit_change(0., 0., source.capacity_left, open, open, 1.), 0.);
+    EXPECT_EQ(snowslide::deposit_change(0., 100., source.capacity_left, open, open, 1.), -100.);
+
+    // A partly empty track holds 20 mm. Half the 80 mm excess returns in
+    // one half-life, even when the face starts with no mobile snow.
+    double m = 0., d = 100.;
+    for (double expected : {40., 60., 70.})
+    {
+        const double change = snowslide::deposit_change(m, d, 20., open, open, .5);
+        m -= change;
+        d += change;
+        EXPECT_EQ(m, expected);
+        EXPECT_EQ(m + d, 100.);
+    }
+    EXPECT_EQ(snowslide::deposit_change(m, d, 20., open, open, 1.), -10.);
+    EXPECT_EQ(snowslide::deposit_change(80., 20., 20., open, open, .5), 0.);
+    EXPECT_EQ(snowslide::deposit_change(80., 20., 20., 0., 0., .5), 40.);
+}
+
+TEST(SnowSlidePhysics, MobileHeadAloneCannotExcavateAFreshDeposit)
+{
+    // A head drop can sustain existing flow while the stationary deposit
+    // still lies below the adjacent snow surface. Only exposed debris can move.
+    EXPECT_EQ(snowslide::deposit_change(10., 100., 20., 150., 0., 1.), 0.);
+    EXPECT_EQ(snowslide::deposit_change(10., 100., 20., 150., 12., .5), -6.);
+    EXPECT_EQ(snowslide::deposit_change(10., 100., 20., 15., 12., .5), -2.5);
+    EXPECT_EQ(snowslide::deposit_change(10., 100., 20., 5., 0., .5), 2.5);
 }
 
 TEST(SnowSlidePhysics, SettlingIsContinuousAsTheDownhillGradeCrossesZero)
 {
     // A 0.2% grade over 100 m exposes 60 mm SWE. Half of the sheltered 40 mm can settle.
-    EXPECT_NEAR(snowslide::deposit(100., .5, 12., .002, 100., 300.), 20., 1e-12);
-    EXPECT_EQ(snowslide::deposit(100., .5, 35., .002, 100., 300.), 35.);
-    EXPECT_EQ(snowslide::deposit(100., .5, 100., .002, 100., 300.), 50.);
-    EXPECT_NEAR(snowslide::deposit(100., .5, 0., 1e-11, 100., 300.), 50. - 1.5e-7, 1e-12);
-    EXPECT_EQ(snowslide::deposit(100., .5, 0., -1e-11, 100., 300.), 50.);
+    const auto settle = [](double room, double grade)
+    { return snowslide::deposit_change(100., 0., room, snowslide::exposure_limit(grade, 100., 300.), 0., .5); };
+    EXPECT_NEAR(settle(12., .002), 20., 1e-12);
+    EXPECT_NEAR(settle(35., .002), 20., 1e-12);
+    EXPECT_EQ(settle(100., .002), 50.);
+    EXPECT_NEAR(settle(0., 1e-11), 50. - 1.5e-7, 1e-12);
+    EXPECT_EQ(settle(0., -1e-11), 50.);
 }
 
 TEST(SnowSlidePhysics, ShelteringUsesPhysicalReliefAcrossDifferentEdgeSpacings)
@@ -249,8 +298,10 @@ TEST(SnowSlidePhysics, ShelteringUsesPhysicalReliefAcrossDifferentEdgeSpacings)
         {
             const double head_drop = .01 * spacing * projection;
             const double grade = snowslide::accessible_grade(.01, .01 * projection, head_drop / spacing);
-            EXPECT_NEAR(snowslide::deposit(300., .5, 0., grade, 50., 300.), 75., 1e-12);
-            EXPECT_NEAR(snowslide::deposit(300., .5, 0., grade, 25., 300.), 112.5, 1e-12);
+            EXPECT_NEAR(snowslide::deposit_change(300., 0., 0., snowslide::exposure_limit(grade, 50., 300.), 0., .5),
+                        75., 1e-12);
+            EXPECT_NEAR(snowslide::deposit_change(300., 0., 0., snowslide::exposure_limit(grade, 25., 300.), 0., .5),
+                        112.5, 1e-12);
         }
     EXPECT_EQ(snowslide::accessible_grade(.01, .008, 0.), 0.);  // all downhill exits blocked
     EXPECT_EQ(snowslide::accessible_grade(0., 0., .005), .005); // local summit drains
@@ -602,12 +653,16 @@ TEST(SnowSlideEvent, ShelteredExcessStaysInTheColumnUntilWindOpensAnExit)
     }
 }
 
-TEST(SnowSlideEvent, SaturatedFacesSettleAcrossALevelSharedEdge)
+void check_saturated_contour(double rise, double sheltered_swe = 0.)
 {
     auto fan = std::make_shared<FanMesh>();
     if (fan->_comm_world.size() > 2)
         GTEST_SKIP() << "The fixture has two faces";
     auto spec = contour_pair();
+    auto vertex = std::next(spec.get_child("mesh.vertex").begin());
+    vertex->second.back().second.put_value(1000. + rise);
+    (++vertex)->second.back().second.put_value(1000. + rise / 2.);
+    (++vertex)->second.back().second.put_value(1000. + rise / 2.);
     fan->from_json(spec);
     mesh domain = fan;
     auto cfg = strict_event();
@@ -627,22 +682,45 @@ TEST(SnowSlideEvent, SaturatedFacesSettleAcrossALevelSharedEdge)
     {
         auto f = fan->face(i);
         const double capacity = 300. * snowslide::chm_depth(f->slope(), 0., 3178.4, -1.998);
-        const double swe = capacity + (f->cell_global_id == 0 ? release_swe : 0.);
+        const double swe = capacity + (f->cell_global_id == 0 ? release_swe : sheltered_swe);
         (*f)["swe"_s] = swe;
         (*f)["snowdepthavg"_s] = swe / 300.;
         (*f)["snowdepthavg_vert"_s] = swe / (300. * std::cos(f->slope()));
     }
     slide.run(domain);
+    // Both original columns hold the same threshold depth. The receiver
+    // also retains sheltered snow at 300 kg/m³. Equal final heads therefore
+    // require that much extra depth of 400 kg/m³ debris on the donor.
+    const double difference = sheltered_swe * snow_redistribution::default_deposit_density / 300.;
     double net = 0.;
     for (size_t i = 0; i < fan->size_local_faces(); ++i)
     {
         auto f = fan->face(i);
         EXPECT_NEAR((*f)["avalanche_release_swe"_s], f->cell_global_id == 0 ? release_swe : 0., 1e-10);
-        EXPECT_NEAR((*f)["avalanche_deposit_swe"_s], release_swe / 2., .1);
+        const double offset = f->cell_global_id == 0 ? difference : -difference;
+        EXPECT_NEAR((*f)["avalanche_deposit_swe"_s], (release_swe + offset) / 2., .1);
         EXPECT_DOUBLE_EQ((*f)["avalanche_export_volume"_s], 0.);
         net += (*f)["delta_avalanche_mass"_s];
     }
     EXPECT_NEAR(boost::mpi::all_reduce(fan->_comm_world, net, std::plus<double>()), 0., 1e-8);
+}
+
+TEST(SnowSlideEvent, SaturatedFacesSettleAcrossALevelSharedEdge) { check_saturated_contour(110.); }
+
+TEST(SnowSlideEvent, MobileSnowCannotKeepReopeningALevelTrack)
+{
+    // At this inclination 300 kg/m³ mobile snow is taller than the same
+    // SWE at the receiving density. Using that height alone to entrain
+    // the deposit kept the pair exchanging snow for 100,000 trials.
+    check_saturated_contour(30.);
+}
+
+TEST(SnowSlideEvent, FreshDebrisCanReturnAcrossTheEdgeWhileTheUnderlyingExcessStaysPut)
+{
+    // The initially lower face has no downhill exit. The incoming slide
+    // temporarily overfills it. Only fresh debris can return across the edge,
+    // leaving about 16.67 mm deposited above the original 1,100 mm excess.
+    check_saturated_contour(30., 1100.);
 }
 
 void check_saturated_skew_triangles(config_file cfg)
