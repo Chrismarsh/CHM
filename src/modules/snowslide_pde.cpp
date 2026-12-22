@@ -471,6 +471,108 @@ void snowslide_pde::update_lateral_mobility(mesh& domain)
     }
 }
 
+void snowslide_pde::fit_head_gradients(mesh& domain)
+{
+    // Each owner now has the neighbouring heads for its gradient fit. Exchange those
+    // fitted gradients before evaluating a shared edge so both ranks use the same pair.
+    for (size_t i = 0; i < cells.size(); ++i)
+    {
+        auto& f = surfaces[i];
+        double gx = 0., gy = 0.;
+        for (const auto& e : cells[i].edges)
+        {
+            if (e.neighbour == exterior || surfaces[e.neighbour].mobile < 0.)
+                continue;
+            const double dh = surfaces[e.neighbour].head - f.head;
+            gx += e.grad_x * dh;
+            gy += e.grad_y * dh;
+        }
+        f.gx = gx;
+        f.gy = gy;
+    }
+    exchange_halo(domain, {gx_key, gy_key});
+}
+
+// At release all snow is stationary, so the head gradient lies along the stationary
+// slope and the transverse correction vanishes. Use the geometric drops directly.
+// This also keeps the release independent of lateral axes from the previous event.
+template <bool transport> double snowslide_pde::evaluate_edges(size_t i, double step, ResidualRow& row) const
+{
+    const auto& f = surfaces[i];
+    const auto& c = cells[i];
+    const double ratio = lateral_mobility / mobility;
+    double net = 0., max_projected_grade = 0., max_outward_grade = 0.;
+    for (int j = 0; j < 3; ++j)
+    {
+        const auto& e = c.edges[j];
+        if (c.water)
+            continue;
+        // All edge normals contribute to the geometric reference slope. Positive drops
+        // to land neighbours or open outlets supply the accessible outward slope.
+        max_projected_grade = std::max(max_projected_grade, -f.gx * e.nx - f.gy * e.ny);
+        if (e.neighbour == exterior)
+        {
+            if (c.outlet)
+            {
+                // Only a marked exterior edge can export. Clamp the extrapolated drop at
+                // zero because there is no mobile inventory to draw from outside the mesh.
+                const double drop = std::max(0., f.gx * e.offset_x + f.gy * e.offset_y);
+                // Continue the interior cell mean to the outlet (zero-gradient SWE outflow).
+                double drive = drop, relief = drop;
+                if (transport && !lateral_edges.empty() && drop > 0.)
+                {
+                    const double along = e.normal_distance * (f.gx * e.ny - f.gy * e.nx);
+                    drive =
+                        snowslide::transport_drop({drop, 1.}, drop, along, lateral_edges[i][j].correction, ratio).value;
+                    relief = snowslide::outward_drop(drop, drive, ratio);
+                }
+                if constexpr (transport)
+                {
+                    const double speed = e.transmissibility * drive;
+                    row.export_rate += speed * f.mobile / c.area;
+                    row.diagonal += step * speed;
+                }
+                max_outward_grade = std::max(max_outward_grade, relief / e.normal_distance);
+            }
+            continue;
+        }
+        const auto& n = surfaces[e.neighbour];
+        if (n.mobile < 0.)
+            continue;
+        // On a skew pair the centre-to-centre drop includes -grad(head)·offset along the
+        // edge. Add the tangential estimate back to isolate the normal drop. Both owners
+        // interpolate to the same edge using perpendicular distances, giving opposite fluxes.
+        const double gx = (1. - e.peer_weight) * f.gx + e.peer_weight * n.gx;
+        const double gy = (1. - e.peer_weight) * f.gy + e.peer_weight * n.gy;
+        const double drop = f.head - n.head;
+        const double skew = gx * e.offset_x + gy * e.offset_y + e.bed_skew;
+        // First bound the normal grade by the local slopes. Then require each transfer
+        // to descend in total head. A blocked edge cannot keep snow mobile.
+        const double limit = e.normal_distance * std::max(std::hypot(gx, gy), std::abs(drop) / e.distance);
+        const auto limited = snowslide::limit_head_drop(drop, std::clamp(drop + skew, -limit, limit));
+        auto drive = limited;
+        double relief = limited.value;
+        if (transport && !lateral_edges.empty())
+        {
+            const auto& axis = lateral_edges[i][j];
+            const double along = -e.normal_distance * (gy * e.nx - gx * e.ny + axis.bed_tangent);
+            drive = snowslide::transport_drop(limited, drop + skew, along, axis.correction, ratio);
+            relief = snowslide::outward_drop(limited.value, drive.value, ratio);
+        }
+        if constexpr (transport)
+        {
+            const auto flux = snowslide::edge_flux(f.mobile, n.mobile, drive.value, e.transmissibility, mobile_density,
+                                                   e.own_scale, e.peer_scale, drive.derivative);
+            net += flux.value;
+            row.diagonal += step * flux.donor_derivative;
+            row.off_diagonal[j] = step * flux.neighbour_derivative;
+        }
+        max_outward_grade = std::max(max_outward_grade, relief / e.normal_distance);
+    }
+    row.downhill_grade = snowslide::accessible_grade(std::hypot(f.gx, f.gy), max_projected_grade, max_outward_grade);
+    return net;
+}
+
 double snowslide_pde::residual(mesh& domain, const Field& initial, const std::vector<double>& trial, double step,
                                double undershoot_weight, ResidualStage stage)
 {
@@ -498,24 +600,7 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
             update_lateral_mobility(domain);
     }
 
-    // Each owner now has the neighbouring trial heads for its gradient fit. Exchange those
-    // fitted gradients before evaluating a shared edge so both ranks use the same pair.
-    for (size_t i = 0; i < cells.size(); ++i)
-    {
-        auto& f = surfaces[i];
-        double gx = 0., gy = 0.;
-        for (const auto& e : cells[i].edges)
-        {
-            if (e.neighbour == exterior || surfaces[e.neighbour].mobile < 0.)
-                continue;
-            const double dh = surfaces[e.neighbour].head - f.head;
-            gx += e.grad_x * dh;
-            gy += e.grad_y * dh;
-        }
-        f.gx = gx;
-        f.gy = gy;
-    }
-    exchange_halo(domain, {gx_key, gy_key});
+    fit_head_gradients(domain);
 
     // A dry face keeps its stationary head throughout this implicit substep. Its fitted
     // gradient can still change as snow moves on a neighbouring face, including across MPI.
@@ -527,7 +612,6 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
         f.last_gx = f.gx;
         f.last_gy = f.gy;
     }
-    const double ratio = lateral_mobility / mobility;
     double worst = 0;
     for (size_t i = 0; i < cells.size(); ++i)
     {
@@ -544,71 +628,7 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
             continue;
         row = {};
         row.diagonal = c.area;
-        double net = 0., max_projected_grade = 0., max_outward_grade = 0.;
-        for (int j = 0; j < 3; ++j)
-        {
-            const auto& e = c.edges[j];
-            if (c.water)
-                continue;
-            // All edge normals contribute to the geometric reference slope. Positive drops
-            // to land neighbours or open outlets supply the accessible outward slope.
-            max_projected_grade = std::max(max_projected_grade, -f.gx * e.nx - f.gy * e.ny);
-            if (e.neighbour == exterior)
-            {
-                if (c.outlet)
-                {
-                    // Only a marked exterior edge can export. Clamp the extrapolated drop at
-                    // zero because there is no mobile inventory to draw from outside the mesh.
-                    const double drop = std::max(0., f.gx * e.offset_x + f.gy * e.offset_y);
-                    // Continue the interior cell mean to the outlet (zero-gradient SWE outflow).
-                    double drive = drop, relief = drop;
-                    if (!lateral_edges.empty() && drop > 0.)
-                    {
-                        const double along = e.normal_distance * (f.gx * e.ny - f.gy * e.nx);
-                        drive =
-                            snowslide::transport_drop({drop, 1.}, drop, along, lateral_edges[i][j].correction, ratio)
-                                .value;
-                        relief = snowslide::outward_drop(drop, drive, ratio);
-                    }
-                    const double speed = e.transmissibility * drive;
-                    row.export_rate += speed * trial[i] / c.area;
-                    row.diagonal += step * speed;
-                    max_outward_grade = std::max(max_outward_grade, relief / e.normal_distance);
-                }
-                continue;
-            }
-            const auto& n = surfaces[e.neighbour];
-            if (n.mobile < 0.)
-                continue;
-            // On a skew pair the centre-to-centre drop includes -grad(head)·offset along the
-            // edge. Add the tangential estimate back to isolate the normal drop. Both owners
-            // interpolate to the same edge using perpendicular distances, giving opposite fluxes.
-            const double gx = (1. - e.peer_weight) * f.gx + e.peer_weight * n.gx;
-            const double gy = (1. - e.peer_weight) * f.gy + e.peer_weight * n.gy;
-            const double drop = f.head - n.head;
-            const double skew = gx * e.offset_x + gy * e.offset_y + e.bed_skew;
-            // First bound the normal grade by the local slopes. Then require each transfer
-            // to descend in total head. A blocked edge cannot keep snow mobile.
-            const double limit = e.normal_distance * std::max(std::hypot(gx, gy), std::abs(drop) / e.distance);
-            const auto limited = snowslide::limit_head_drop(drop, std::clamp(drop + skew, -limit, limit));
-            auto drive = limited;
-            double relief = limited.value;
-            if (!lateral_edges.empty())
-            {
-                const auto& axis = lateral_edges[i][j];
-                const double along = -e.normal_distance * (gy * e.nx - gx * e.ny + axis.bed_tangent);
-                drive = snowslide::transport_drop(limited, drop + skew, along, axis.correction, ratio);
-                relief = snowslide::outward_drop(limited.value, drive.value, ratio);
-            }
-            const auto flux = snowslide::edge_flux(trial[i], n.mobile, drive.value, e.transmissibility, mobile_density,
-                                                   e.own_scale, e.peer_scale, drive.derivative);
-            net += flux.value;
-            max_outward_grade = std::max(max_outward_grade, relief / e.normal_distance);
-            row.diagonal += step * flux.donor_derivative;
-            row.off_diagonal[j] = step * flux.neighbour_derivative;
-        }
-        row.downhill_grade =
-            snowslide::accessible_grade(std::hypot(f.gx, f.gy), max_projected_grade, max_outward_grade);
+        const double net = evaluate_edges<true>(i, step, row);
         // Backward Euler balances the change in storage against outward interior and boundary
         // fluxes, all expressed as kg/m² over this interval. Settling follows transport in advance().
         row.swe = (trial[i] - initial[i].mobile) + step * (net / c.area + row.export_rate);
@@ -829,13 +849,37 @@ bool snowslide_pde::advance(mesh& domain, Field& state, double step, double bala
     return false;
 }
 
+double snowslide_pde::initialize_release(mesh& domain, Field& state)
+{
+    // All ranks, including those without local excess, supply the intact post-wind
+    // surface. Leave it unchanged until every donor has been screened. Stripping a
+    // neighbour first would create an artificial exit and make release order dependent.
+    exchange_halo(domain, {mobile_key, head_key});
+    fit_head_gradients(domain);
+
+    double released = 0.;
+    for (size_t i = 0; i < cells.size(); ++i)
+    {
+        auto& c = cells[i];
+        if (c.source.mass <= 0.)
+            continue;
+        ResidualRow row{};
+        evaluate_edges<false>(i, 0., row);
+        snowslide::limit_release(c.source, surfaces[i].head - c.bed, row.downhill_grade, shelter_length,
+                                 mobile_density);
+        state[i].mobile = c.source.mass;
+        released += c.area * c.source.mass;
+    }
+    return global_sum(domain, released);
+}
+
 void snowslide_pde::run(mesh& domain)
 {
     const auto start = timing ? Clock::now() : Clock::time_point{};
     if (timing)
         timing.emplace();
     Field state(cells.size());
-    double released = 0;
+    double eligible = 0.;
     bool invalid = false;
     const bool use_liquid = wet_dry && has_optional("Sliq[0]");
     const bool has_pending_snow = has_optional("crocus_pending_snow");
@@ -878,12 +922,18 @@ void snowslide_pde::run(mesh& domain)
         }
         c.source = snowslide::release(profile, c.slope, c.vegetation, multiplier, exponent, swe, normal, vertical,
                                       c.deposit_density);
-        state[i].mobile = c.source.mass;
-        released += c.area * c.source.mass;
+        eligible += c.area * c.source.mass;
+        // This is still one intact snow column, even on faces above the threshold.
+        surfaces[i].mobile = c.water ? -1. : 0.;
+        surfaces[i].head = c.bed + vertical;
     }
     if (global_max(domain, invalid) > 0)
         CHM_THROW_EXCEPTION(module_error, "snowslide_pde received inconsistent SWE or snow depth");
-    released = global_sum(domain, released);
+    // Skip both release halos on quiet timesteps. Only actual release contributes
+    // to the mass budget, the stopping criterion and the gross snow-column transfer.
+    eligible = global_sum(domain, eligible);
+    const double released = eligible > 0. ? initialize_release(domain, state) : 0.;
+    const double release_halo_seconds = timing ? timing->halo_seconds : 0.;
     // Both stopping tests are expressed in kg. The absolute test bounds the extra SWE even
     // if all remaining snow reaches the smallest land face. The relative test bounds the
     // total mass that could still change destination. It can allow a larger local deposit.
@@ -904,11 +954,11 @@ void snowslide_pde::run(mesh& domain)
             "cap_fraction={:.4f} step_99_99={} rejected_accuracy={} rejected_implicit={} "
             "released_kg={:.9g} remaining_kg={:.9g} target_kg={:.9g} "
             "event_abs_tol={:.6g} event_rel_tol={:.6g} event_tail_abs_tol={:.6g} event_tail_rel_tol={:.6g} "
-            "mobility_length_m={:.6g} lateral_mobility_length_m={:.6g}",
+            "mobility_length_m={:.6g} lateral_mobility_length_m={:.6g} eligible_kg={:.9g} sheltered_kg={:.9g}",
             max_step, active_transport_tol, tail_transport_tol, event_time, step, step_limit, largest_step,
             accepted_steps ? static_cast<double>(steps_at_cap) / accepted_steps : 0., step_99_99, accuracy_rejections,
             rejected_steps - accuracy_rejections, released, remaining, target_mass, abs_tol, rel_tol, tail_abs_tol,
-            tail_rel_tol, mobility, lateral_mobility);
+            tail_rel_tol, mobility, lateral_mobility, eligible, eligible - released);
     };
     Field next, fine;
     // Give every positive release one opportunity to move, even when it starts below target_mass.
@@ -1081,9 +1131,11 @@ void snowslide_pde::run(mesh& domain)
 #endif
         // Form disjoint wall-time buckets on rank zero. The older per-field maxima above
         // can come from different ranks. Milestone measurements overlap these buckets.
-        const double residual_work = timing->residual_seconds - timing->halo_seconds;
+        // The initial release exchanges precede the first residual, including on
+        // steps where every candidate is sheltered and the solver never runs.
+        const double residual_work = timing->residual_seconds - (timing->halo_seconds - release_halo_seconds);
         const double matrix_work = timing->linear_seconds - timing->ilut_seconds - timing->gmres_seconds;
-        const double other_work = local[0] - timing->residual_seconds - timing->linear_seconds;
+        const double other_work = local[0] - timing->residual_seconds - timing->linear_seconds - release_halo_seconds;
         SPDLOG_INFO(
             "[snowslide_pde] accepted={} rejected={} residuals={} linear_solves={} diagonal_sweeps={} local_sweeps={} "
             "max_seconds total={:.6f} halo={:.6f} ilut={:.6f} seconds_99_99={:.6f} residuals_99_99={} "

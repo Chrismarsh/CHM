@@ -9,7 +9,8 @@
 #include <optional>
 
 /** \ingroup modules snow
- * Once per CHM timestep each eligible face releases the SWE above its holding threshold.
+ * Once per CHM timestep each eligible face releases the portion of its excess SWE
+ * exposed by downhill relief on the intact snow surface.
  * run() advances a dimensionless event clock until the remaining mobile mass meets the stopping
  * criterion. At a fixed event interval, advance() solves for the mobile SWE at the end of transport,
  * then settles snow on the receiving faces. The next substep includes that deposit in the surface
@@ -115,6 +116,11 @@ class snowslide_pde : public module_base
                     double undershoot_weight, ResidualStage stage = ResidualStage::iterate);
     void reconstruct_mobile(mesh& domain);
     void update_lateral_mobility(mesh& domain);
+    void fit_head_gradients(mesh& domain);
+    // Both passes set row.downhill_grade. Only transport needs the net interior
+    // outflow, export rate and derivatives, so omit them when screening releases.
+    template <bool transport> double evaluate_edges(size_t i, double step, ResidualRow& row) const;
+    double initialize_release(mesh& domain, Field& state);
     void assemble_jacobian();
     void exchange_halo(mesh& domain, std::initializer_list<uint64_t> fields);
     // Advance transport and then settling over one event interval. Only a converged solve updates state.

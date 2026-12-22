@@ -73,6 +73,8 @@ struct Release
     double max_depth;      // equivalent slope-normal threshold (m)
 };
 
+// The profile sets the maximum eligible release. The intact snow surface determines how
+// much of it is exposed once all neighbours have reserved their wind erosion.
 inline Release release(Profile profile, double radians, double vegetation, double coefficient, double exponent,
                        double mass, double normal, double vertical, double deposit_density)
 {
@@ -221,14 +223,36 @@ inline double accessible_grade(double gradient, double projected, double outward
     return std::max(outward, gradient * std::min(1., outward / projected));
 }
 
-// Extrapolate the accessible grade over a physical horizontal reach. On a full track,
-// only the thickness in excess of this relief can settle. Returns kg/m² of deposited SWE.
+// The same relief exposes eligible snow at release and keeps moving snow exposed
+// during settling. A 1% grade over 50 m exposes 0.5 m, or 150 kg/m² at 300 kg/m³.
+inline double exposed_swe(double mass, double downhill_grade, double shelter_length, double mobile_density)
+{
+    return std::clamp(mobile_density * shelter_length * downhill_grade, 0., mass);
+}
+
+inline void limit_release(Release& source, double intact_vertical, double downhill_grade, double shelter_length,
+                          double mobile_density)
+{
+    const double exposed = exposed_swe(source.mass, downhill_grade, shelter_length, mobile_density);
+    if (exposed >= source.mass)
+        return;
+
+    // Only part of the calibrated excess can leave. Undo the sheltered share of the
+    // proposed erosion at the original column density. It never becomes a deposit.
+    const double fraction = exposed / source.mass;
+    source.mass = exposed;
+    source.normal_removed *= fraction;
+    source.vertical_left = std::lerp(intact_vertical, source.vertical_left, fraction);
+    // Retaining any of the excess leaves the column above its calibrated threshold.
+    source.capacity_left = 0.;
+}
+
+// On a full track, only the thickness in excess of the relief can settle.
+// Returns kg/m² of deposited SWE.
 inline double deposit(double mobile, double settling_fraction, double room, double downhill_grade,
                       double shelter_length, double mobile_density)
 {
-    // For a 1% grade over 50 m, the inferred relief is 0.5 m. At 300 kg/m³ this exposes
-    // up to 150 kg/m² of mobile SWE regardless of the spacing used to estimate that grade.
-    const double exposed = std::clamp(mobile_density * shelter_length * downhill_grade, 0., mobile);
+    const double exposed = exposed_swe(mobile, downhill_grade, shelter_length, mobile_density);
     const double sheltered_settling = settling_fraction * (mobile - exposed);
     const double capacity_settling = std::min(settling_fraction * mobile, std::max(0., room));
     // Sheltered snow can settle even on a full track. It also counts toward any room still

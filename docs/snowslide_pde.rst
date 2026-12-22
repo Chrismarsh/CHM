@@ -1,9 +1,10 @@
 SnowSlide on the triangular mesh
 ================================
 
-The ``snowslide_pde`` module releases snow above a slope-dependent holding capacity and
-routes the mobile mass over CHM's triangular faces. A face can receive snow, retain
-part of it, and pass the rest farther downslope during the same CHM timestep.
+The ``snowslide_pde`` module releases the portion of snow above a slope-dependent
+holding capacity that has access to downhill relief. It routes this mobile mass over
+CHM's triangular faces. A face can receive snow, retain part of it, and pass the
+rest farther downslope during the same CHM timestep.
 
 Configuration
 -------------
@@ -65,6 +66,37 @@ Holding depth
   canopy protection and legacy options ``avalache_mult`` (3178.4) and
   ``avalache_pow`` (-1.998). Use this setting to compare redistribution schemes
   while preserving the historical CHM release threshold.
+
+Release on the intact snow surface
+-----------------------------------
+
+The selected profile determines the eligible excess :math:`E` (mm SWE).
+After any wind erosion, SnowSlide fits the gradient of bed elevation plus
+vertical snow depth **before** removing any avalanche snow. This keeps a
+neighbour's proposed release from creating an artificial downhill exit.
+The same limited edge drops, water mask and open outlets used for settling
+give the initial accessible grade :math:`G_0` (m/m), defined below. With no
+mobile layer yet, the transverse gradient relative to the stationary surface
+is zero, so lateral mobility has no effect on this initial calculation.
+
+The release uses the same exposure rule as settling on a full track,
+
+.. math::
+
+   R = \min(E,\,\rho_{\rm mobile} L_s G_0).
+
+For example, 100 mm of excess SWE on a 0.1% accessible grade with
+:math:`L_s=150` m and :math:`\rho_{\rm mobile}=300` kg/m³ releases 45 mm.
+The other 55 mm stays in the original snow column at its existing density.
+A face with no exit retains all its excess. Only :math:`R` enters the PDE,
+the event mass budget and the erosion passed to the snow model. There is no
+separate store to checkpoint.
+
+SnowSlide evaluates release once per CHM timestep. If an exit opens during
+routing, sheltered snow becomes eligible for reassessment on the next call.
+Conversely, changing the density of released snow or filling a downstream
+face can close an exit during the event. Some released snow can therefore
+settle back on its source face.
 
 Transport and deposition
 ------------------------
@@ -390,6 +422,13 @@ stopping masses in kg. ``rejected_accuracy`` counts failed full-step versus
 half-step comparisons. ``rejected_implicit`` counts trials in which one of
 the implicit advances failed. Timing is disabled by default. The 100,000-trial
 guard reports that state and peak mobile SWE even with timing disabled.
+
+``eligible_kg`` is the mass above the calibrated threshold on eligible
+faces after wind reservation. ``sheltered_kg`` is the portion left in the
+original columns by the initial relief calculation. Their difference is
+``released_kg``. These masses describe the current call. When no face
+has excess, SnowSlide skips the two release halo exchanges. When all excess
+is sheltered, the event needs no transport solves.
 
 The timing line includes the effective step-error and stopping tolerances,
 both mobility lengths and the inner balance ceilings. It also records ``tail_batched_sweeps`` and the reason each tail
