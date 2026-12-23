@@ -113,6 +113,21 @@ inline double tail_face_tolerance(double mobile, double fraction, double floor, 
     return std::clamp(mobile * fraction, floor, ceiling);
 }
 
+// SWE (mm) that a full step would deposit while two half-steps return
+// the face to its starting partition. Require the discrepancy to be a
+// local exchange between m and D, within the implicit balance tolerance.
+// This estimate is only for choosing the next interval. Never debit it
+// from the mobile inventory or credit it to the stopping criterion.
+inline double reversed_exchange(double initial, double coarse, double fine, double coarse_deposit_change,
+                                double fine_deposit_change, double tolerance)
+{
+    const double split = fine - coarse;
+    if (split <= tolerance || std::abs(fine - initial) > tolerance || std::abs(fine_deposit_change) > tolerance ||
+        std::abs(coarse_deposit_change - (initial - coarse)) > tolerance)
+        return 0.;
+    return split;
+}
+
 // The conservative SWE after transport is trial - residual. A relaxed mass-balance
 // tolerance must still detect a negative value before the final positivity clamp.
 // Both terms have SWE units. The caller scales the undershoot so one global maximum

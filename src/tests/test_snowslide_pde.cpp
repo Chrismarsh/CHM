@@ -224,6 +224,19 @@ TEST(SnowSlidePhysics, TailDefectRespectsBothTheLocalBalanceAndPositivity)
     EXPECT_GT(snowslide::transport_defect(1e-8, 2e-8, ceiling / strict, ceiling / local), ceiling);
 }
 
+TEST(SnowSlidePhysics, DetectsReversedLocalExchangeWithoutCountingTransport)
+{
+    constexpr double tol = 1e-5;
+    EXPECT_DOUBLE_EQ(snowslide::reversed_exchange(1.6, 0., 1.6, 1.6, 0., tol), 1.6);
+    EXPECT_DOUBLE_EQ(snowslide::reversed_exchange(1.5, .5, 1.5, 1., 0., tol), 1.);
+    // A resolved change in either inventory, an outflow in the full step,
+    // or disagreement below the transport tolerance does not qualify.
+    EXPECT_EQ(snowslide::reversed_exchange(1.6, 0., 1.5, 1.6, 0., tol), 0.);
+    EXPECT_EQ(snowslide::reversed_exchange(1.6, 0., 1.6, 1.6, .1, tol), 0.);
+    EXPECT_EQ(snowslide::reversed_exchange(1.6, 0., 1.6, 0., 0., tol), 0.);
+    EXPECT_EQ(snowslide::reversed_exchange(.5 * tol, 0., .5 * tol, .5 * tol, 0., tol), 0.);
+}
+
 TEST(SnowSlidePhysics, StorageAndReliefSetTheEquilibriumBeforeRelaxation)
 {
     // At full exposure, 12 mm of storage takes up 6 mm during a half-life.

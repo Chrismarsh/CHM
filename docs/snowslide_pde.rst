@@ -427,6 +427,17 @@ With ``adaptive`` set to false, the solver uses ``event_step`` throughout unless
 a convergence failure requires subdivision. The larger tail cap applies only
 to adaptive integration.
 
+A long adaptive interval can pass the error check even when both half-steps
+together restore the starting mobile and deposited masses. If the change in
+domain mobile mass is at most :math:`\min(1,r)` times the stopping mass,
+SnowSlide checks for this reversal. It counts the extra mobile SWE relative
+to the full step on faces where the full step transfers that amount to the
+deposit and the two half-steps restore both inventories, within the balance
+tolerance. If the sum in kg can account for the entire excess over the
+stopping mass, SnowSlide shortens the next proposed interval to one exchange
+time (subject to ``min_event_step``). The ``exchange_refinements`` counter
+records these reductions. The accepted state and stopping mass stay intact.
+
 Each positive release takes at least one accepted interval. The event then
 settles the remaining mobile mass in place and checks the water budget when
 either of these conditions holds:

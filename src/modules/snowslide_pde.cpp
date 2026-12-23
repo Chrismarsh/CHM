@@ -972,6 +972,7 @@ void snowslide_pde::run(mesh& domain)
     double seconds_99_99 = 0., gmres_seconds_99_99 = 0.;
     size_t accepted_steps = 0, rejected_steps = 0, steps_at_cap = 0, step_99_99 = 0;
     size_t accuracy_rejections = 0, residuals_99_99 = 0, linear_solves_99_99 = 0, gmres_iterations_99_99 = 0;
+    size_t exchange_refinements = 0;
     bool retrying = false;
     const auto event_status = [&]
     {
@@ -982,11 +983,13 @@ void snowslide_pde::run(mesh& domain)
             "cap_fraction={:.4f} step_99_99={} rejected_accuracy={} rejected_implicit={} "
             "released_kg={:.9g} remaining_kg={:.9g} target_kg={:.9g} "
             "event_abs_tol={:.6g} event_rel_tol={:.6g} event_tail_abs_tol={:.6g} event_tail_rel_tol={:.6g} "
-            "mobility_length_m={:.6g} lateral_mobility_length_m={:.6g} eligible_kg={:.9g} sheltered_kg={:.9g}",
+            "mobility_length_m={:.6g} lateral_mobility_length_m={:.6g} eligible_kg={:.9g} sheltered_kg={:.9g} "
+            "exchange_refinements={}",
             max_step, active_transport_tol, tail_transport_tol, event_time, step, step_limit, largest_step,
             accepted_steps ? static_cast<double>(steps_at_cap) / accepted_steps : 0., step_99_99, accuracy_rejections,
             rejected_steps - accuracy_rejections, released, remaining, target_mass, abs_tol, rel_tol, tail_abs_tol,
-            tail_rel_tol, mobility, lateral_mobility, eligible, eligible - released);
+            tail_rel_tol, mobility, lateral_mobility, eligible, eligible - released,
+            exchange_refinements);
     };
     // A few mm on a large face can account for the entire remaining mass.
     // Locate that face only at progress reports or failure, outside the hot
@@ -1100,6 +1103,7 @@ void snowslide_pde::run(mesh& domain)
             continue;
         }
         state.swap(next);
+        const double previous_remaining = remaining;
         remaining = 0;
         for (size_t i = 0; i < state.size(); ++i)
             remaining += cells[i].area * state[i].mobile;
@@ -1132,7 +1136,36 @@ void snowslide_pde::run(mesh& domain)
                 step_limit = snowslide::tail_step_ceiling(step_limit, step, growth, tail_max_step);
             else
                 step_limit = max_step;
-            step = std::clamp(step * growth, min_step, step_limit);
+            double proposed = std::clamp(step * growth, min_step, step_limit);
+            // Two half-steps can undo the same local exchange even though the
+            // full step falls within event_abs_tol. Check for this only when
+            // global mass has stalled above target on a long interval. Every
+            // rank uses the same reduced masses to decide whether to enter.
+            if (step > 1. && proposed > std::max(1., min_step) && remaining > target_mass &&
+                std::abs(remaining - previous_remaining) <= std::min(1., rel_tol) * target_mass)
+            {
+                // After both swaps, next is the starting state, fine holds
+                // the full step and state holds the accepted two half-steps.
+                double reversed = 0.;
+                for (size_t i = 0; i < state.size(); ++i)
+                {
+                    const auto& initial = next[i];
+                    const auto& coarse = fine[i];
+                    const auto& accepted = state[i];
+                    reversed += cells[i].area * snowslide::reversed_exchange(
+                        initial.mobile, coarse.mobile, accepted.mobile, coarse.deposited - initial.deposited,
+                        accepted.deposited - initial.deposited, balance_tol);
+                }
+                // Resolve the next interval at tau = 1 only if the reversal
+                // could account for the entire excess. Keep the accepted
+                // state, the mass test and the ordinary error check intact.
+                if (global_sum(domain, reversed) >= remaining - target_mass)
+                {
+                    proposed = std::max(1., min_step);
+                    ++exchange_refinements;
+                }
+            }
+            step = proposed;
         }
         retrying = false;
     }
