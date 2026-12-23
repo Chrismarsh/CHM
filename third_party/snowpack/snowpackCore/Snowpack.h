@@ -45,8 +45,18 @@ class Snowpack {
  public:
 		Snowpack(const SnowpackConfig& i_cfg);
 
+        // CHM supplies the incoming wind and avalanche mass per unit area and
+        // their total mass divided by their combined volume.
+        struct LateralDeposit
+        {
+            double mass;    // kg/m²
+            double density; // kg/m³
+            bool absorbIfUnresolved(SnowStation& station) const;
+        };
+
 		void runSnowpackModel(CurrentMeteo& Mdata, SnowStation& Xdata, double& cumu_precip,
-		                      BoundCond& Bdata, SurfaceFluxes& Sdata,double mass_erode);
+		                      BoundCond& Bdata, SurfaceFluxes& Sdata, double mass_erode,
+		                      const LateralDeposit* lateral = nullptr);
 
 		/**
 		 * @brief Perform snow preparation (grooming, etc) on a given snowpack
@@ -112,6 +122,8 @@ class Snowpack {
 
 		void fillNewSnowElement(const CurrentMeteo& Mdata, const double& length, const double& density,
 		                        const bool& is_surface_hoar, const unsigned short& number_of_solutes, ElementData &elem);
+
+        void addSnowLayers(const CurrentMeteo& Mdata, SnowStation& Xdata, double hn, double rho_hn, size_t nAddE);
 
 		void compTechnicalSnow(const CurrentMeteo& Mdata, SnowStation& Xdata, double& cumu_precip);
 

@@ -54,18 +54,18 @@ inline int omp_get_max_threads() { return 1;}
 #endif
 
 // std includes
-#include <iostream>
 #include <algorithm>
-#include <fstream>
 #include <cmath>
-#include <vector>
-#include <set>
-#include <unordered_set>
-#include <stack>
 #include <fstream>
-#include <utility>
-#include <random> // for send/recv tag generation
+#include <initializer_list>
+#include <iostream>
 #include <memory>
+#include <random> // for send/recv tag generation
+#include <set>
+#include <stack>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 // other libs
 #include <armadillo>
@@ -684,6 +684,10 @@ public:
     */
   void ghost_neighbors_communicate_variable(const uint64_t& var);
 
+  /// Pack several owner fields together for each neighbouring rank's ghost faces.
+  /// Partners unpack in face order and then field order, so every rank must pass the keys in the same order.
+  void ghost_neighbors_communicate_variables(std::initializer_list<uint64_t> variables);
+
   /**
    * Transfers the variable from the local ghost-face to the corresponding non-ghost face on another MPI rank.
    *
@@ -1111,6 +1115,8 @@ protected:
     // The communication partnership for each rank
     // Partner ID, (start_local_idx, length)
     std::map< int, std::pair<int,int> > _comm_partner_ownership;
+    // setup_nearest_neighbor_communication assigns one symmetric MPI tag per peer.
+    std::map<int, int> _ghost_exchange_tags;
 
     // maps a global index to a local ghost
     std::map<int,int> _global_index_to_local_ghost_map; // key=cell_global_id, entry=local index in _ghost_neighbors array
@@ -1473,7 +1479,7 @@ std::pair<Point_2,Point_2> face<Gt, Fb>::edge_vertexes(int i)
 {
     auto a = this->vertex(_domain->ccw(i))->point();
     auto b = this->vertex(_domain->cw(i))->point();
-    return std::make_pair(a,b);
+    return {Point_2(a.x(), a.y()), Point_2(b.x(), b.y())};
 };
 template < class Gt, class Fb>
 Point_2 face<Gt, Fb>::edge_midpoint(int i)

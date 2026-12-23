@@ -40,8 +40,6 @@ public:
     double sum_pcp_sno;
     double sum_melt;
     int dead;
-    double delta_avalanche_snowdepth;
-    double delta_avalanche_swe;
 
 };
 
@@ -70,8 +68,9 @@ public:
  * - Optionally, depend on the ``_subcanopy`` variants of the above
  * - Blowing snow erosion/deposition mass "drift_mass" [mm]
  * - Ground temperature "T_g" [\f$  {}^\circ C   \f$]
- * - Change in snow mass due to avalanching "delta_avalanche_mass" [mm]
- * - Change in snow depth due to avalanching "delta_avalanche_snowdepth" [mm]
+ * - Avalanche release and deposit "avalanche_release_swe", "avalanche_deposit_swe" [mm SWE per step]
+ * - Receiving density "avalanche_deposit_density" [kg/m³]
+ * - Legacy signed volumes "delta_avalanche_mass" [m³ water] and "delta_avalanche_snowdepth" [m³ snow]
  *
  * **Provides:**
  * - Snow water equivalent "swe" [mm]

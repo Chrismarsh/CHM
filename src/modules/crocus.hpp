@@ -24,7 +24,7 @@ class Crocus : public module_base
     int layers_;
     crocus::Boundary ground_;
     // Rank-local slabs, indexed by owned face, then field, then layer (surface first).
-    std::vector<float> state_, pending_;
+    std::vector<float> state_, pending_, pending_transport_mass_, pending_transport_depth_;
     std::vector<double> cumulative_subl_;
     std::vector<crocus::Fluxes> fluxes_;
 };

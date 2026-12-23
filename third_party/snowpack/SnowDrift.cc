@@ -129,9 +129,11 @@ double SnowDrift::compMassFlux(const ElementData& Edata, const double& ustar, co
  * @param Mdata
  * @param Xdata
  * @param Sdata
- * @param forced_massErode if greater than 0, force the eroded mass to the given value (instead of computing it)
+ * @param forced_massErode Negative prescribed erosion in kg/m².
+ * @param exact_transfer CHM has already routed this mass to other faces. Remove it even in calm conditions.
 */
-void SnowDrift::compSnowDrift(const CurrentMeteo& Mdata, SnowStation& Xdata, SurfaceFluxes& Sdata, double& forced_massErode) const
+void SnowDrift::compSnowDrift(const CurrentMeteo& Mdata, SnowStation& Xdata, SurfaceFluxes& Sdata,
+                              double& forced_massErode, const bool exact_transfer) const
 {
 	size_t nE = Xdata.getNumberOfElements();
 	vector<NodeData>& NDS = Xdata.Ndata;
@@ -139,7 +141,7 @@ void SnowDrift::compSnowDrift(const CurrentMeteo& Mdata, SnowStation& Xdata, Sur
 
 	const bool no_snow = ((nE < Xdata.SoilNode+1) || (EMS[nE-1].theta[SOIL] > 0.));
 	const bool no_wind_data = (Mdata.vw_drift == mio::IOUtils::nodata);
-	if (no_snow || no_wind_data) {
+	if (no_snow || (no_wind_data && !exact_transfer)) {
 		Xdata.ErosionMass = 0.;
 		if (no_snow) {
 			Xdata.ErosionLevel = Xdata.SoilNode;
@@ -153,10 +155,10 @@ void SnowDrift::compSnowDrift(const CurrentMeteo& Mdata, SnowStation& Xdata, Sur
 	// At main station, measured snow depth controls whether erosion is possible or not
 	const bool windward = !alpine3d && snow_redistribution && Xdata.windward; // check for windward virtual slope
 	const bool erosion = snow_erosion && (Xdata.mH > (Xdata.Ground + Constants::eps)) && ((Xdata.mH + 0.02) < Xdata.cH);
-	if (windward || alpine3d || erosion) {
+	if (exact_transfer || windward || alpine3d || erosion) {
 		double massErode=0.; // Mass loss due to erosion
 
-		if (fabs(forced_massErode) > Constants::eps2) {
+		if (exact_transfer || fabs(forced_massErode) > Constants::eps2) {
 			massErode = std::max(0., -forced_massErode); //negative mass is erosion
 		} else {
             massErode = 0;
@@ -188,12 +190,15 @@ void SnowDrift::compSnowDrift(const CurrentMeteo& Mdata, SnowStation& Xdata, Sur
         if (massErode > totalmass)
             massErode = totalmass;
 
-		while (massErode > 0)
+        // Native wind erosion can round to a whole layer. A routed avalanche must
+        // leave the unrequested fraction in the donor and account for small residuals.
+        const double whole_layer_fraction = exact_transfer ? 1. : 0.95;
+		while (massErode > 0 && nE > Xdata.SoilNode)
 		{
 			unsigned int nErode = 0; // number of eroded elements
-			if (massErode >= 0.95 * EMS[nE - 1].M)
+			if (massErode >= whole_layer_fraction * EMS[nE - 1].M)
 			{
-				// Erode at most one element with a maximal error of +- 5 % on mass ...
+				// Remove the whole surface element.
 				if (windward)
 					Xdata.rho_hn = EMS[nE - 1].Rho;
 				nE--;
@@ -209,7 +214,7 @@ void SnowDrift::compSnowDrift(const CurrentMeteo& Mdata, SnowStation& Xdata, Sur
 				massErode -= EMS[nE].M; //reduce total mass to erode by what we removed
 //				forced_massErode -= massErode;
 
-			} else if (massErode > Constants::eps)
+			} else if (exact_transfer || massErode > Constants::eps)
 			{ // ... or take away massErode from top element - partial real erosion
 				if (fabs(EMS[nE - 1].L * EMS[nE - 1].Rho - EMS[nE - 1].M) > 0.001)
 				{

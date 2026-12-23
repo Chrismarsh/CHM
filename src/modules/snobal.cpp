@@ -22,6 +22,7 @@
 //
 
 #include "snobal.hpp"
+#include "snow_redistribution.hpp"
 REGISTER_MODULE_CPP(snobal);
 
 snobal::snobal(config_file cfg)
@@ -43,13 +44,10 @@ snobal::snobal(config_file cfg)
     optional("p_subcanopy");
     optional("ilwr_subcanopy");
 
-    optional("drift_mass");
+    snow_redistribution::declare_inputs(*this);
     depends("snow_albedo");
     optional("T_g");
 
-    // Optional avalanche variables
-    optional("delta_avalanche_snowdepth");
-    optional("delta_avalanche_mass");
 
     provides("swe");
     provides("snowmelt_int");
@@ -71,6 +69,7 @@ snobal::snobal(config_file cfg)
     provides("sum_snowpack_subl");
     provides("sum_snowpack_pcp");
     provides("sum_melt");
+    provides("Sliq[0]"); // retained water in the surface layer, kg/m²
     provides("snowdepthavg");
     provides("snowdepthavg_vert");
 
@@ -80,7 +79,9 @@ snobal::snobal(config_file cfg)
 void snobal::init(mesh& domain)
 {
 
-    drift_density = cfg.get("drift_density",300.);
+    drift_density = cfg.get("drift_density", snow_redistribution::wind_density);
+    if (!(std::isfinite(drift_density) && drift_density > 0.))
+        CHM_THROW_EXCEPTION(module_error, "Snobal drift_density must be finite and positive");
     const_T_g = cfg.get("const_T_g",-4.0);
 
     //use slope corrected SWE for compaction
@@ -125,8 +126,6 @@ void snobal::init(mesh& domain)
            g.sum_pcp_sno = 0;
 
            g.dead = 0;
-           g.delta_avalanche_snowdepth = 0;
-           g.delta_avalanche_swe = 0;
 
            sbal->h2o_sat = .3;
            sbal->layer_count = 0;
@@ -233,6 +232,8 @@ void snobal::init(mesh& domain)
            (*face)["sum_snowpack_pcp"_s]= g.sum_pcp_sno;
 
            (*face)["snowdepthavg"_s]= sbal->z_s;
+           (*face)["snowdepthavg_vert"_s] = sbal->z_s / std::max(.001, std::cos(face->slope()));
+           (*face)["Sliq[0]"_s] = sbal->z_s > 0 ? sbal->h2o * sbal->z_s_0 / sbal->z_s : 0.;
        }
     }
 
@@ -360,53 +361,38 @@ void snobal::run(mesh_elem &face)
         sbal->m_pp = 0.;
     }
 
-    if(has_optional("drift_mass"))
+    const auto transfer = snow_redistribution::read(*this, face);
+    const double erosion = transfer.erosion();
+    if (erosion > sbal->m_s + 1e-6 * std::max(1., sbal->m_s))
+        CHM_THROW_EXCEPTION(module_error, "Transport exceeds available Snobal SWE on face " +
+                                              std::to_string(face->cell_global_id) + ". Check reserve_drift_erosion.");
+    // Snobal has one bulk density. Evaluate removal against the old pack, then
+    // apply both increments together so intermediate thinning cannot trigger melt.
+    const double old_specific_volume = sbal->m_s > 0. ? sbal->z_s / sbal->m_s : 0.;
+    double delta_depth = transfer.incoming_depth(drift_density) - erosion * old_specific_volume;
+    // Legacy SnowSlide already supplied its net avalanche depth. Only the wind terms
+    // still need a mass-to-depth conversion on that path.
+    if (transfer.legacy_depth)
+        delta_depth = *transfer.legacy_depth + std::max(transfer.wind, 0.) / drift_density +
+                      std::min(transfer.wind, 0.) * old_specific_volume;
+    const double delta_swe = transfer.incoming() - erosion;
+    // Eroded bulk snow carries its share of the old pack's liquid water.
+    if (erosion > 0. && sbal->m_s > 0.)
+        sbal->h2o *= std::max(0., 1. - erosion / sbal->m_s);
+    double transport_melt = 0.;
+    if (delta_swe != 0. || delta_depth != 0.)
     {
-
-        double mass = (*face)["drift_mass"_s];
-        mass = is_nan(mass) ? 0 : mass;
-
-        double transport_density;
-        if(mass < 0.)   
+        const double mass_after = std::max(0., sbal->m_s + delta_swe);
+        const bool bare = sbal->layer_count == 0;
+        sbal->_adj_snow(delta_depth, delta_swe);
+        if (sbal->layer_count == 0)
+            transport_melt = mass_after; // Snobal melts a residual at or below its minimum layer mass.
+        else if (bare)
         {
-            // Erosion: use the density of snow on the ground to compute the depth of eroded snow
-            transport_density = sbal->rho;
+            sbal->T_s = sbal->T_s_0 = sbal->T_s_l = std::min(t, 0.) + FREEZE;
+            sbal->init_snow();
         }
-        else
-        {
-            // Deposition: assume snow is deposited with a given density: drift_density
-            transport_density = drift_density;
-        } 
-   
-        //m_s is kg/m^2 and mass is kg/m^2
-        //negative = mass removal
-//        if(mass < 0 && (sbal->m_s+mass ) < 0 ) // are we about to remove more mass than what exists???
-//            mass = -sbal->m_s; //cap it to remove no more than available mass
-
-        sbal->_adj_snow(mass / transport_density, mass);
     }
-
-    // If snow avalanche variables are available
-    bool snow_slide = false;
-    if(has_optional("delta_avalanche_snowdepth")) {
-        g.delta_avalanche_snowdepth = (*face)["delta_avalanche_snowdepth"_s];
-    }
-    if(has_optional("delta_avalanche_mass")) {
-        g.delta_avalanche_swe = (*face)["delta_avalanche_mass"_s];
-        snow_slide = true;
-    }
-
-    // Redistribute snow (if snow_slide is used)
-    if(snow_slide) {
-        // _adj_snow(depth change (m), swe change (kg/m^2))
-        // Convert change in volume and mass back to depth and mass per area, respectivly.
-        // Assumes snow depth is uniform across triangle
-        double area = face->get_area(); // area of current triangle (m^2)
-        double d_depth = g.delta_avalanche_snowdepth / area; // m^3 / m^2 = m
-        double d_mass  = g.delta_avalanche_swe / area * 1000; // m^3 / m^2 * 1000 kg/m^3 = kg/m^2
-        sbal->_adj_snow(d_depth,d_mass);
-    }
-
 
     if(g.dead == 1)
     {
@@ -453,14 +439,17 @@ void snobal::run(mesh_elem &face)
     }
     else
     {
-   // Normal time step. Simply increment cumulated snow melt, runoff, sublimation and precipitation. 
-       g.sum_runoff += sbal->ro_predict;
-       g.sum_melt += sbal->melt;
-       g.sum_subl = sbal->E_s_sum;
-       g.sum_pcp_sno +=  sbal->m_pp;
+        // The native step resets the liquid produced before it began.
+        sbal->ro_predict += transport_melt;
+        sbal->ro_pred_sum += transport_melt;
+        sbal->melt_sum += transport_melt;
+        g.sum_runoff += sbal->ro_predict;
+        g.sum_melt += sbal->melt + transport_melt;
+        g.sum_subl = sbal->E_s_sum;
+        g.sum_pcp_sno += sbal->m_pp;
     }
-    
 
+    (*face)["Sliq[0]"_s] = sbal->z_s > 0 ? sbal->h2o * sbal->z_s_0 / sbal->z_s : 0.;
     double sd_ver = sbal->z_s/std::max(0.001,cos(face->slope()));
 
     (*face)["dead"_s]=g.dead;
@@ -605,6 +594,7 @@ void snobal::load_checkpoint(mesh& domain, netcdf& chkpt)
 
         (*face)["snowdepthavg"_s]=sbal->z_s;
 
+        (*face)["Sliq[0]"_s] = sbal->z_s > 0 ? sbal->h2o * sbal->z_s_0 / sbal->z_s : 0.;
         double sd_ver = sbal->z_s/std::max(0.001,cos(face->slope()));
         (*face)["snowdepthavg_vert"_s]=sd_ver;
 
