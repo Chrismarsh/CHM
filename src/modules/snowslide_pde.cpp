@@ -14,6 +14,11 @@ namespace
 using Clock = std::chrono::steady_clock;
 constexpr double strict_transport_tol = 1e-9; // mm SWE, also the largest permitted positivity correction
 constexpr double milestone_fraction = 1e-4;   // remaining fraction at 99.99% settled or exported
+
+// Integrate the exchange rate at fixed target for tau = 1 event unit.
+// expm1 retains precision for short intervals.
+double relaxation_fraction(double step) { return -std::expm1(-step); }
+
 // Volume diagnostics consumed by the snow column, including the pending increment on restart.
 constexpr std::array coupling = {"delta_avalanche_mass", "delta_avalanche_snowdepth", "delta_avalanche_mass_sum",
                                  "delta_avalanche_snowdepth_sum"};
@@ -496,7 +501,8 @@ void snowslide_pde::fit_head_gradients(mesh& domain)
 // At release all snow is stationary, so the head gradient lies along the stationary
 // slope and the transverse correction vanishes. Use the geometric drops directly.
 // This also keeps the release independent of lateral axes from the previous event.
-template <bool transport> double snowslide_pde::evaluate_edges(size_t i, double step, ResidualRow& row) const
+template <bool transport>
+double snowslide_pde::evaluate_edges(size_t i, double step, double relaxed_scale, ResidualRow& row) const
 {
     const auto& f = surfaces[i];
     const auto& c = cells[i];
@@ -532,7 +538,8 @@ template <bool transport> double snowslide_pde::evaluate_edges(size_t i, double 
                     row.export_rate += speed * f.mobile / c.area;
                     row.diagonal += step * speed;
                     // An open outlet has no downstream snow surface to obstruct the deposit.
-                    row.deposit_grade = std::max(row.deposit_grade, relief / e.normal_distance);
+                    row.max_remobilization =
+                        std::max(row.max_remobilization, relaxed_scale * (relief / e.normal_distance));
                 }
                 max_outward_grade = std::max(max_outward_grade, relief / e.normal_distance);
             }
@@ -571,7 +578,9 @@ template <bool transport> double snowslide_pde::evaluate_edges(size_t i, double 
             if (relief > 0.)
             {
                 const double uncovered = drop - f.mobile / mobile_density;
-                row.deposit_grade = std::max(row.deposit_grade, std::min(relief, uncovered) / e.normal_distance);
+                const double lift = snowslide::remobilization_limit(relief, uncovered, e.normal_distance, relaxed_scale,
+                                                                    c.deposit_density * c.cosine, mobile_density);
+                row.max_remobilization = std::max(row.max_remobilization, lift);
             }
             const auto flux = snowslide::edge_flux(f.mobile, n.mobile, drive.value, e.transmissibility, mobile_density,
                                                    e.own_scale, e.peer_scale, drive.derivative);
@@ -624,6 +633,9 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
         f.last_gx = f.gx;
         f.last_gy = f.gy;
     }
+    // Multiply an exit grade by this scale to obtain the SWE that the rate
+    // law can remobilize in this interval, before the geometric depth limit.
+    const double relaxed_scale = relaxation_fraction(step) * mobile_density * shelter_length;
     double worst = 0;
     for (size_t i = 0; i < cells.size(); ++i)
     {
@@ -640,7 +652,7 @@ double snowslide_pde::residual(mesh& domain, const Field& initial, const std::ve
             continue;
         row = {};
         row.diagonal = c.area;
-        const double net = evaluate_edges<true>(i, step, row);
+        const double net = evaluate_edges<true>(i, step, relaxed_scale, row);
         // Backward Euler balances the change in storage against outward interior and boundary
         // fluxes, all expressed as kg/m² over this interval. Local exchange follows in advance().
         row.swe = (trial[i] - initial[i].mobile) + step * (net / c.area + row.export_rate);
@@ -795,10 +807,9 @@ bool snowslide_pde::advance(mesh& domain, Field& state, double step, double bala
     {
         if (norm <= balance_tol)
         {
-            // With transport paused, m + D is constant. Freeze the local target
-            // for this exchange and integrate dm/ds = (m_eq - m) / tau exactly
-            // with tau = 1 event unit. expm1 retains precision for short intervals.
-            const double fraction = -std::expm1(-step);
+            // With transport paused, m + D is constant. Each exit already
+            // bounds the relaxed return to flow for this same interval.
+            const double fraction = relaxation_fraction(step);
             for (size_t i = 0; i < state.size(); ++i)
             {
                 const auto& row = residual_rows[i];
@@ -811,11 +822,9 @@ bool snowslide_pde::advance(mesh& domain, Field& state, double step, double bala
                 // A negative change returns some of that deposit to the next
                 // transport solve without increasing the original column release.
                 const double exposure = snowslide::exposure_limit(row.downhill_grade, shelter_length, mobile_density);
-                const double exposed_deposit =
-                    snowslide::exposure_limit(row.deposit_grade, shelter_length, mobile_density);
                 const double change =
                     snowslide::deposit_change(transported, state[i].deposited, cells[i].source.capacity_left, exposure,
-                                              exposed_deposit, fraction);
+                                              row.max_remobilization, fraction);
                 state[i].mobile = transported - change;
                 state[i].deposited += change;
                 state[i].exported += step * row.export_rate;
@@ -883,7 +892,7 @@ double snowslide_pde::initialize_release(mesh& domain, Field& state)
         if (c.source.mass <= 0.)
             continue;
         ResidualRow row{};
-        evaluate_edges<false>(i, 0., row);
+        evaluate_edges<false>(i, 0., 0., row);
         snowslide::limit_release(c.source, surfaces[i].head - c.bed, row.downhill_grade, shelter_length,
                                  mobile_density);
         state[i].mobile = c.source.mass;
@@ -979,6 +988,30 @@ void snowslide_pde::run(mesh& domain)
             rejected_steps - accuracy_rejections, released, remaining, target_mass, abs_tol, rel_tol, tail_abs_tol,
             tail_rel_tol, mobility, lateral_mobility, eligible, eligible - released);
     };
+    // A few mm on a large face can account for the entire remaining mass.
+    // Locate that face only at progress reports or failure, outside the hot
+    // path. All ranks participate, even when only rank zero prints the result.
+    const auto peak_status = [&]
+    {
+        double peak = 0.;
+        for (const auto& s : state)
+            peak = std::max(peak, s.mobile);
+        peak = global_max(domain, peak);
+        size_t gid = std::numeric_limits<size_t>::max();
+        double kg = 0.;
+        for (size_t i = 0; i < state.size(); ++i)
+            if (state[i].mobile == peak && surfaces[i].global_id < gid)
+            {
+                gid = surfaces[i].global_id;
+                kg = cells[i].area * peak;
+            }
+#ifdef USE_MPI
+        const auto owner_gid = boost::mpi::all_reduce(domain->_comm_world, gid, boost::mpi::minimum<size_t>());
+        kg = global_max(domain, gid == owner_gid ? kg : 0.);
+        gid = owner_gid;
+#endif
+        return fmt::format("peak_mobile_mm={:.9g} peak_mobile_gid={} peak_mobile_kg={:.9g}", peak, gid, kg);
+    };
     Field next, fine;
     // Give every positive release one opportunity to move, even when it starts below target_mass.
     while (released > 0 && (accepted_steps == 0 || remaining > target_mass))
@@ -986,22 +1019,19 @@ void snowslide_pde::run(mesh& domain)
         const auto attempts = accepted_steps + rejected_steps;
         if (attempts == 100000)
         {
-            double peak = 0;
-            for (const auto& s : state)
-                peak = std::max(peak, s.mobile);
-            peak = global_max(domain, peak);
+            const auto peak = peak_status();
             CHM_THROW_EXCEPTION(module_error,
-                                fmt::format("snowslide_pde event did not settle: accepted={} rejected={} {} "
-                                            "peak_mobile_mm={:.9g}",
+                                fmt::format("snowslide_pde event did not settle: accepted={} rejected={} {} {}",
                                             accepted_steps, rejected_steps, event_status(), peak));
         }
         if (timing && (attempts == 1000 || attempts == 10000))
         {
+            const auto peak = peak_status();
 #ifdef USE_MPI
             if (domain->_comm_world.rank() == 0)
 #endif
-                SPDLOG_INFO("[snowslide_pde] in progress accepted={} rejected={} {}", accepted_steps, rejected_steps,
-                            event_status());
+                SPDLOG_INFO("[snowslide_pde] in progress accepted={} rejected={} {} {}", accepted_steps, rejected_steps,
+                            event_status(), peak);
         }
         // Start both integrations from the last accepted state. A failed transport solve or
         // accuracy check discards the whole trial, including its deposits and outlet export.

@@ -247,19 +247,37 @@ inline void limit_release(Release& source, double intact_vertical, double downhi
     source.capacity_left = 0.;
 }
 
+// Bound the SWE (kg/m²) that can return to flow through one land exit in this
+// interval. The rate uses limited relief, but the thickness above the neighbour
+// is a geometric depth. Compare the two on the same edge before choosing an exit.
+inline double remobilization_limit(double relief, double uncovered, double distance, double relaxed_scale,
+                                   double deposit_per_vertical_metre, double mobile_density)
+{
+    const double grade = std::max(0., std::min(relief, uncovered)) / distance;
+    const double relaxed = relaxed_scale * grade;
+    // On steep slopes lifting x mm out of D can LOWER the surface:
+    // delta head = x (1/rho_m - 1/(rho_d cos(theta))). Avoid cutting the
+    // stationary surface below the neighbour, which could shut the exit
+    // before transport and undo the entire exchange on the next half-step.
+    if (deposit_per_vertical_metre < mobile_density)
+        return std::min(relaxed, deposit_per_vertical_metre * std::max(0., uncovered));
+    return relaxed;
+}
+
 // Only mobile SWE m and this event's deposit D participate in exchange. C is
 // the fixed room left after the initial release. The retained column, including
 // sheltered excess, contributes to head but cannot supply additional mass.
 //
 // The mobile target is min(max(m + D - C, 0), exposure). When that would
 // entrain fresh snow, limit the increase to the exposed part of the deposit.
+// The exit limit already includes the relaxation fraction for this interval.
 // Evaluate m minus the target using C - D to avoid subtracting two large,
 // nearly equal mobile amounts. The signed change lies in [-D, m], even on
 // dry faces and faces with unlimited storage.
-inline double deposit_change(double mobile, double deposited, double capacity, double exposure, double exposed_deposit,
-                             double fraction)
+inline double deposit_change(double mobile, double deposited, double capacity, double exposure,
+                             double max_remobilization, double fraction)
 {
     const double storage_gap = std::min(mobile, capacity - deposited);
-    return fraction * std::max({mobile - exposure, storage_gap, -exposed_deposit});
+    return std::max(fraction * std::max(mobile - exposure, storage_gap), -max_remobilization);
 }
 } // namespace snowslide

@@ -272,9 +272,30 @@ TEST(SnowSlidePhysics, MobileHeadAloneCannotExcavateAFreshDeposit)
     // A head drop can sustain existing flow while the stationary deposit
     // still lies below the adjacent snow surface. Only exposed debris can move.
     EXPECT_EQ(snowslide::deposit_change(10., 100., 20., 150., 0., 1.), 0.);
-    EXPECT_EQ(snowslide::deposit_change(10., 100., 20., 150., 12., .5), -6.);
-    EXPECT_EQ(snowslide::deposit_change(10., 100., 20., 15., 12., .5), -2.5);
+    // 12 mm is exposed on this exit. Half can return in one half-life.
+    const double limit = snowslide::remobilization_limit(.04, .05, 100., .5 * 300. * 100., 400., 300.);
+    EXPECT_DOUBLE_EQ(limit, 6.);
+    EXPECT_EQ(snowslide::deposit_change(10., 100., 20., 150., limit, .5), -6.);
+    EXPECT_EQ(snowslide::deposit_change(10., 100., 20., 15., limit, .5), -2.5);
     EXPECT_EQ(snowslide::deposit_change(10., 100., 20., 5., 0., .5), 2.5);
+}
+
+TEST(SnowSlidePhysics, LiftingFreshSnowCannotRemoveItsOwnDownhillExit)
+{
+    // With cos(theta) = 0.4, 1 mm of fresh SWE stands 6.25 mm tall but
+    // only 3.33 mm tall when mobile. Just 3 mm of deposit clears the sill.
+    const auto lift = [](double fraction, double density, double clearance)
+    {
+        const double limit =
+            snowslide::remobilization_limit(.005, clearance, 16., fraction * 300. * 150., density, 300.);
+        return -snowslide::deposit_change(0., 10., 0., 20., limit, fraction);
+    };
+    EXPECT_NEAR(lift(1., 160., .003), .48, 1e-12);
+    // Apply the thickness limit after relaxation so short steps retain the rate law.
+    EXPECT_NEAR(lift(.01, 160., .003), .084375, 1e-12);
+    EXPECT_EQ(lift(1., 160., -.003), 0.);
+    // When lifting cannot lower the head, only the original grade and storage limits apply.
+    EXPECT_NEAR(lift(1., 300., .003), 8.4375, 1e-12);
 }
 
 TEST(SnowSlidePhysics, SettlingIsContinuousAsTheDownhillGradeCrossesZero)
@@ -653,7 +674,7 @@ TEST(SnowSlideEvent, ShelteredExcessStaysInTheColumnUntilWindOpensAnExit)
     }
 }
 
-void check_saturated_contour(double rise, double sheltered_swe = 0.)
+void check_saturated_contour(config_file cfg, double rise, double release_swe, double sheltered_swe)
 {
     auto fan = std::make_shared<FanMesh>();
     if (fan->_comm_world.size() > 2)
@@ -665,9 +686,7 @@ void check_saturated_contour(double rise, double sheltered_swe = 0.)
     (++vertex)->second.back().second.put_value(1000. + rise / 2.);
     fan->from_json(spec);
     mesh domain = fan;
-    auto cfg = strict_event();
     cfg.put("release_profile", "chm_vionnet_2021");
-    cfg.put("event_step", 8.);
     cfg.put("log_timing", true);
     snowslide_pde slide(cfg);
     slide.global_param = std::make_shared<global>();
@@ -677,7 +696,6 @@ void check_saturated_contour(double rise, double sheltered_swe = 0.)
     fan->init_timeseries(variables);
     fan->distribute();
     slide.init(domain);
-    constexpr double release_swe = 1500.;
     for (size_t i = 0; i < fan->size_local_faces(); ++i)
     {
         auto f = fan->face(i);
@@ -705,7 +723,29 @@ void check_saturated_contour(double rise, double sheltered_swe = 0.)
     EXPECT_NEAR(boost::mpi::all_reduce(fan->_comm_world, net, std::plus<double>()), 0., 1e-8);
 }
 
+void check_saturated_contour(double rise, double sheltered_swe = 0.)
+{
+    auto cfg = strict_event();
+    cfg.put("event_step", 8.);
+    check_saturated_contour(cfg, rise, 1500., sheltered_swe);
+}
+
 TEST(SnowSlideEvent, SaturatedFacesSettleAcrossALevelSharedEdge) { check_saturated_contour(110.); }
+
+TEST(SnowSlideEvent, SteepDepositDrainsInsteadOfAlternatingAcrossTwoHalfSteps)
+{
+    // Start directly at the E8 tail ceiling. The sheltered receiver stands
+    // 7 mm above the retained donor. The released layer stands 5.39 mm tall
+    // when mobile and 10.1 mm when deposited. Previously one half-step
+    // deposited it all and the next lifted it all, with zero edge flux.
+    // The 1.62 mm difference from a full step passed the 2 mm error check
+    // for 100,000 trials. Require transfer to the receiver and mass closure.
+    config_file cfg;
+    cfg.put("event_step", 4096.);
+    cfg.put("event_tail_abs_tol", .1);
+    cfg.put("lateral_mobility_length_m", 300.);
+    check_saturated_contour(cfg, 110., 1.61738518, .84);
+}
 
 TEST(SnowSlideEvent, MobileSnowCannotKeepReopeningALevelTrack)
 {

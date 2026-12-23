@@ -236,12 +236,32 @@ only the amount that can return to flow.
    d=\frac{m-m_{\rm eq}}{\tau},\qquad \tau=1.
 
 The relaxation time is fixed at one dimensionless event unit. After each
-implicit transport solve, hold this target fixed for the local exchange
-and integrate the rate exactly over :math:`\Delta s`.
+implicit transport solve, freeze the target for the local exchange. With
+:math:`f=1-\exp(-\Delta s)`, the proposed deposit change is
+:math:`f(m-m_{\rm eq})`.
+
+On steep faces a deposit can be taller than the same SWE in motion.
+Lifting the entire deposit can then close the exit that triggered the
+lift. The next half-step deposits it again without moving snow downhill.
+To prevent this, let :math:`p=\rho_{\rm deposit}\cos\theta` be the SWE
+per vertical metre of fresh deposit. When :math:`p<\rho_{\rm mobile}`,
+limit the amount lifted on each interior exit to the thickness above
+the neighbour's surface. For exit grade :math:`G_{D,ij}` defined above,
+the maximum return to flow through that exit in one interval is
 
 .. math::
 
-   \Delta D=(1-\exp(-\Delta s))(m-m_{\rm eq}),\qquad
+   U_{ij}=\min\left(f\rho_{\rm mobile} L_s G_{D,ij},\
+                     p[B_i-\eta_j]_+\right).
+
+On other slopes and at open outlets use just the first term. Take the
+maximum across exits after applying the bound to each one. This leaves
+short intervals governed by the original rate as the interval tends
+to zero. The update is
+
+.. math::
+
+   \Delta D=\max\left(f(m-m_{\rm eq}),-\max_j U_{ij}\right),\qquad
    (m,D)\leftarrow(m-\Delta D, D+\Delta D).
 
 This conserves :math:`m+D` on each face. The next transport solve uses
@@ -445,8 +465,12 @@ deposit. Progress lines at 1,000 and
 10,000 trials report the same event state, including released, remaining and
 stopping masses in kg. ``rejected_accuracy`` counts failed full-step versus
 half-step comparisons. ``rejected_implicit`` counts trials in which one of
-the implicit advances failed. Timing is disabled by default. The 100,000-trial
-guard reports that state and peak mobile SWE even with timing disabled.
+the implicit advances failed. Progress lines also report the global face ID
+at peak mobile SWE (the smallest ID on a tie) as ``peak_mobile_gid``
+and the mobile mass on that face as ``peak_mobile_kg``. Compare that mass
+with ``remaining_kg`` to see whether one face dominates the event.
+Timing is disabled by default. The 100,000-trial guard reports the same
+state and peak diagnostics even with timing disabled.
 
 ``eligible_kg`` is the mass above the calibrated threshold on eligible
 faces after wind reservation. ``sheltered_kg`` is the portion left in the

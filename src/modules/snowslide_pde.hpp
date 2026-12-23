@@ -89,8 +89,8 @@ class snowslide_pde : public module_base
     {
         double swe{}, export_rate{}, diagonal{};
         std::array<double, 3> off_diagonal{};
-        double downhill_grade{}; // accessible downhill head gradient, m/m
-        double deposit_grade{};  // outward grade available to the fresh deposit itself, m/m
+        double downhill_grade{};     // accessible downhill head gradient, m/m
+        double max_remobilization{}; // kg/m² of fresh deposit that can return to flow this interval
     };
     struct EventTiming
     {
@@ -121,7 +121,8 @@ class snowslide_pde : public module_base
     void fit_head_gradients(mesh& domain);
     // Both passes set row.downhill_grade. Only transport needs the net interior
     // outflow, export rate and derivatives, so omit them when screening releases.
-    template <bool transport> double evaluate_edges(size_t i, double step, ResidualRow& row) const;
+    template <bool transport>
+    double evaluate_edges(size_t i, double step, double relaxed_scale, ResidualRow& row) const;
     double initialize_release(mesh& domain, Field& state);
     void assemble_jacobian();
     void exchange_halo(mesh& domain, std::initializer_list<uint64_t> fields);
