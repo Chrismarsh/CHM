@@ -291,6 +291,8 @@ TEST(SnowSlidePhysics, LiftingFreshSnowCannotRemoveItsOwnDownhillExit)
         return -snowslide::deposit_change(0., 10., 0., 20., limit, fraction);
     };
     EXPECT_NEAR(lift(1., 160., .003), .48, 1e-12);
+    // A 10 m centre drop on a skew pair still gives just 5 mm of outward relief.
+    EXPECT_NEAR(lift(1., 160., 10.), .8, 1e-12);
     // Apply the thickness limit after relaxation so short steps retain the rate law.
     EXPECT_NEAR(lift(.01, 160., .003), .084375, 1e-12);
     EXPECT_EQ(lift(1., 160., -.003), 0.);
@@ -674,7 +676,8 @@ TEST(SnowSlideEvent, ShelteredExcessStaysInTheColumnUntilWindOpensAnExit)
     }
 }
 
-void check_saturated_contour(config_file cfg, double rise, double release_swe, double sheltered_swe)
+void check_saturated_contour(config_file cfg, double rise, double release_swe, double sheltered_swe,
+                             double apex_shift = 0.)
 {
     auto fan = std::make_shared<FanMesh>();
     if (fan->_comm_world.size() > 2)
@@ -682,8 +685,14 @@ void check_saturated_contour(config_file cfg, double rise, double release_swe, d
     auto spec = contour_pair();
     auto vertex = std::next(spec.get_child("mesh.vertex").begin());
     vertex->second.back().second.put_value(1000. + rise);
-    (++vertex)->second.back().second.put_value(1000. + rise / 2.);
-    (++vertex)->second.back().second.put_value(1000. + rise / 2.);
+    // Shift the two apices along the same inclined plane. Areas, normal
+    // separation and holding depths stay fixed as the centre line rotates.
+    for (double x : {24. + apex_shift, 24. - apex_shift})
+    {
+        ++vertex;
+        vertex->second.front().second.put_value(x);
+        vertex->second.back().second.put_value(1000. + rise * x / 48.);
+    }
     fan->from_json(spec);
     mesh domain = fan;
     cfg.put("release_profile", "chm_vionnet_2021");
@@ -707,8 +716,8 @@ void check_saturated_contour(config_file cfg, double rise, double release_swe, d
     }
     slide.run(domain);
     // Both original columns hold the same threshold depth. The receiver
-    // also retains sheltered snow at 300 kg/m³. Equal final heads therefore
-    // require that much extra depth of 400 kg/m³ debris on the donor.
+    // also retains sheltered snow at 300 kg/m³. Zero grade across the edge
+    // requires that much extra depth of 400 kg/m³ debris on the donor.
     const double difference = sheltered_swe * snow_redistribution::default_deposit_density / 300.;
     double net = 0.;
     for (size_t i = 0; i < fan->size_local_faces(); ++i)
@@ -745,6 +754,19 @@ TEST(SnowSlideEvent, SteepDepositDrainsInsteadOfAlternatingAcrossTwoHalfSteps)
     cfg.put("event_tail_abs_tol", .1);
     cfg.put("lateral_mobility_length_m", 300.);
     check_saturated_contour(cfg, 110., 1.61738518, .84);
+}
+
+TEST(SnowSlideEvent, SteepDepositRespectsNormalReliefOnASkewTrack)
+{
+    // At a 12 m apex shift the centres differ by 18.33 m in elevation,
+    // all along the edge. The corrected normal drop is +2.49 mm with
+    // the layer deposited and -1.28 mm with it fully mobile. Using just
+    // the centre clearance let the two half-steps undo each other forever.
+    config_file cfg;
+    cfg.put("event_step", 4096.);
+    cfg.put("event_tail_abs_tol", .1);
+    cfg.put("lateral_mobility_length_m", 300.);
+    check_saturated_contour(cfg, 110., 1.61888267, .84, 12.);
 }
 
 TEST(SnowSlideEvent, MobileSnowCannotKeepReopeningALevelTrack)

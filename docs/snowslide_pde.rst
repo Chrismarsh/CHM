@@ -224,8 +224,9 @@ difference that repeatedly lifts settled snow back into motion.
 
 On each interior edge, take the smaller of the limited outward head drop
 used for exposure and the drop from the stationary surface :math:`B_i` to
-the neighbour's total head :math:`\eta_j`. Divide the positive part by the
-normal distance. The maximum over accessible edges gives :math:`G_D`.
+the neighbour's total head :math:`\eta_j`. Call the positive part of that
+minimum :math:`h_{ij}`. Divide by the normal distance to obtain the exit
+grade :math:`G_{D,ij}`. The maximum over accessible edges gives :math:`G_D`.
 A marked outlet uses its outward grade directly. Closed and water edges
 contribute zero. Define :math:`X_D=\rho_{\rm mobile} L_s G_D`. This limits
 only the amount that can return to flow.
@@ -245,14 +246,16 @@ Lifting the entire deposit can then close the exit that triggered the
 lift. The next half-step deposits it again without moving snow downhill.
 To prevent this, let :math:`p=\rho_{\rm deposit}\cos\theta` be the SWE
 per vertical metre of fresh deposit. When :math:`p<\rho_{\rm mobile}`,
-limit the amount lifted on each interior exit to the thickness above
-the neighbour's surface. For exit grade :math:`G_{D,ij}` defined above,
-the maximum return to flow through that exit in one interval is
+limit the lift through each interior exit to the accessible thickness
+:math:`h_{ij}`. On skew triangles much of the centre-to-centre elevation
+difference can be along the shared edge. Counting that difference as
+available depth can reopen a blocked path every other half-step. The
+maximum return to flow through this exit in one interval is
 
 .. math::
 
    U_{ij}=\min\left(f\rho_{\rm mobile} L_s G_{D,ij},\
-                     p[B_i-\eta_j]_+\right).
+                     p h_{ij}\right).
 
 On other slopes and at open outlets use just the first term. Take the
 maximum across exits after applying the bound to each one. This leaves

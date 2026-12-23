@@ -248,19 +248,19 @@ inline void limit_release(Release& source, double intact_vertical, double downhi
 }
 
 // Bound the SWE (kg/m²) that can return to flow through one land exit in this
-// interval. The rate uses limited relief, but the thickness above the neighbour
-// is a geometric depth. Compare the two on the same edge before choosing an exit.
+// interval. Both the rate and the depth limit need a usable exit on this edge.
 inline double remobilization_limit(double relief, double uncovered, double distance, double relaxed_scale,
                                    double deposit_per_vertical_metre, double mobile_density)
 {
-    const double grade = std::max(0., std::min(relief, uncovered)) / distance;
-    const double relaxed = relaxed_scale * grade;
-    // On steep slopes lifting x mm out of D can LOWER the surface:
-    // delta head = x (1/rho_m - 1/(rho_d cos(theta))). Avoid cutting the
-    // stationary surface below the neighbour, which could shut the exit
-    // before transport and undo the entire exchange on the next half-step.
+    const double accessible = std::max(0., std::min(relief, uncovered));
+    const double relaxed = relaxed_scale * (accessible / distance);
+    // Lifting x mm changes the head by x (1/rho_m - 1/(rho_d cos(theta))).
+    // When that lowers the surface, do not lift more than the exposed
+    // thickness. On a skew pair the centres can be metres apart in elevation
+    // along the shared edge, with only millimetres of relief across it.
+    // Use the same corrected, limited drop that actually drives outward flow.
     if (deposit_per_vertical_metre < mobile_density)
-        return std::min(relaxed, deposit_per_vertical_metre * std::max(0., uncovered));
+        return std::min(relaxed, deposit_per_vertical_metre * accessible);
     return relaxed;
 }
 
