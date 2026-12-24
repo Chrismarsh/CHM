@@ -237,6 +237,27 @@ TEST(SnowSlidePhysics, DetectsReversedLocalExchangeWithoutCountingTransport)
     EXPECT_EQ(snowslide::reversed_exchange(.5 * tol, 0., .5 * tol, .5 * tol, 0., tol), 0.);
 }
 
+TEST(SnowSlidePhysics, ContinuousExchangeIsTheShortIntervalLimit)
+{
+    // Full storage, an exposed track, an exit through the deposit only
+    // and a blocked exit. D=0 must never be a source for entrainment.
+    constexpr double h = 1e-7;
+    const double fraction = -std::expm1(-h);
+    for (double m : {0., 10., 200.})
+        for (double d : {0., 100.})
+            for (double room : {0., 20., 500.})
+                for (double uncovered : {-.1, .002, .05})
+                {
+                    const double lift = snowslide::remobilization_rate(.04, uncovered, 100., 30000.);
+                    const double interval =
+                        snowslide::remobilization_limit(.04, uncovered, 100., 30000. * fraction, 160., 300.);
+                    const auto rate = snowslide::exchange_rate(m, d, room, 150., lift);
+                    EXPECT_NEAR(rate.rate, snowslide::deposit_change(m, d, room, 150., interval, fraction) / h, 2e-5);
+                    EXPECT_GE(rate.rate, -d);
+                    EXPECT_LE(rate.rate, m);
+                }
+}
+
 TEST(SnowSlidePhysics, StorageAndReliefSetTheEquilibriumBeforeRelaxation)
 {
     // At full exposure, 12 mm of storage takes up 6 mm during a half-life.
@@ -1018,8 +1039,15 @@ void compare_event_runs(pt::ptree spec, config_file cfg, SnowField snow_swe, boo
         snowslide_pde replay(cfg);
         replay.global_param = reference.global_param;
         replay.init(domain);
-        replay.run(domain);
-        double balance = 0., exported = 0., released = 0., max_deposit_difference = 0.;
+        try
+        {
+            replay.run(domain);
+        }
+        catch (const module_error& e)
+        {
+            FAIL() << boost::diagnostic_information(e);
+        }
+        double balance = 0., exported = 0., released = 0., max_deposit_difference = 0., change = 0.;
         for (size_t i = 0; i < fan->size_local_faces(); ++i)
         {
             auto f = fan->face(i);
@@ -1031,6 +1059,7 @@ void compare_event_runs(pt::ptree spec, config_file cfg, SnowField snow_swe, boo
             EXPECT_NEAR(deposit, expected[i][1], deposit_tolerance); // mm SWE
             EXPECT_NEAR(1000. * (out - expected[i][2]) / f->get_area(), 0., deposit_tolerance);
             max_deposit_difference = std::max(max_deposit_difference, std::abs(deposit - expected[i][1]));
+            change += f->get_area() * std::abs(deposit - expected[i][1]) + 1000. * std::abs(out - expected[i][2]);
             expected[i] = {release, deposit, out};
             released += f->get_area() * release;
             exported += out;
@@ -1040,15 +1069,152 @@ void compare_event_runs(pt::ptree spec, config_file cfg, SnowField snow_swe, boo
         const double mass = boost::mpi::all_reduce(comm, released, std::plus<double>());
         EXPECT_GT(mass, 0.);
         EXPECT_EQ(boost::mpi::all_reduce(comm, exported, std::plus<double>()) > 0., outlet);
-        EXPECT_NEAR(boost::mpi::all_reduce(comm, balance, std::plus<double>()), 0., 1e-11 * mass);
+        const double imbalance = boost::mpi::all_reduce(comm, balance, std::plus<double>());
+        const bool coupled = cfg.get("event_integrator", "legacy") == "cvode";
+        // Use a tighter budget than the module's production guard even
+        // with the iterative coupled solve and BDF history corrections.
+        EXPECT_NEAR(imbalance, 0., (coupled ? 1e-9 : 1e-11) * mass);
         if (cfg.get("log_timing", false))
         {
             const double maximum = boost::mpi::all_reduce(comm, max_deposit_difference, boost::mpi::maximum<double>());
+            // The releases match. Half the L1 change in destination masses
+            // measures the minimum fraction relocated by the solver change.
+            const double fraction = boost::mpi::all_reduce(comm, change, std::plus<double>()) / (2. * mass);
             if (comm.rank() == 0)
-                SPDLOG_INFO("[snowslide_pde benchmark] changed={} max_deposit_difference_mm={:.9g}", key, maximum);
+                SPDLOG_INFO("[snowslide_pde benchmark] changed={} max_deposit_difference_mm={:.9g} "
+                            "relocated_fraction={:.9g} imbalance_kg={:.9g}",
+                            key, maximum, fraction, imbalance);
         }
     }
 }
+
+TEST(SnowSlideEvent, RejectsUnavailableEventIntegrator)
+{
+    config_file cfg;
+    cfg.put("event_integrator", "unknown");
+    EXPECT_THROW({ snowslide_pde slide(cfg); }, module_error);
+#ifndef CHM_USE_SUNDIALS
+    cfg.put("event_integrator", "cvode");
+    EXPECT_THROW({ snowslide_pde slide(cfg); }, module_error);
+#endif
+}
+
+#ifdef CHM_USE_SUNDIALS
+TEST(SnowSlideEvent, CvodeRejectsInvalidControls)
+{
+    const ConfigChanges invalid{
+        {"cvode_abs_tol", "0"}, {"cvode_rel_tol", "-1"}, {"cvode_max_order", "0"}, {"cvode_max_order", "3"}};
+    for (const auto& [key, value] : invalid)
+    {
+        SCOPED_TRACE(key);
+        config_file cfg;
+        cfg.put("event_integrator", "cvode");
+        cfg.put(key, value);
+        EXPECT_THROW({ snowslide_pde slide(cfg); }, module_error);
+    }
+}
+
+TEST(SnowSlideEvent, CvodeSettlesSkewReversalAndProtectsShelteredExcess)
+{
+    config_file cfg;
+    cfg.put("event_integrator", "cvode");
+    cfg.put("event_tail_abs_tol", .1);
+    cfg.put("lateral_mobility_length_m", 300.);
+    // The sign of the normal drop changes as mobile snow settles. The second
+    // case overfills the receiver, whose original 1,100 mm must stay put.
+    check_saturated_contour(cfg, 110., 1.61888267, .84, 12.);
+    check_saturated_contour(cfg, 30., 1500., 1100.);
+}
+
+TEST(SnowSlideEvent, CvodeClosesOpenAndClosedFanBudgets)
+{
+    // Compare both BDF orders with the same two donors. Refine the legacy
+    // reference and allow a small difference in where the slide settles.
+    auto cfg = strict_event();
+    cfg.put("event_step", .025);
+    for (bool outlet : {false, true})
+    {
+        SCOPED_TRACE(outlet);
+        auto spec = fan_spec();
+        spec.get_child("parameters.snowslide_outlet").back().second.put_value(outlet ? 1. : 0.);
+        compare_event_runs(spec, cfg, [](mesh_elem f)
+                           { return f->cell_global_id == 0 || f->cell_global_id == 2 ? 200. : 0.; }, outlet, 2.,
+                           {{"event_integrator", "cvode"}, {"cvode_max_order", "1"}, {"cvode_max_order", "2"}});
+    }
+}
+
+TEST(SnowSlideEvent, CvodeDrainsSteepInteriorFaceOnProjectedMesh)
+{
+    auto fan = std::make_shared<FanMesh>();
+    if (fan->_comm_world.size() > 4)
+        GTEST_SKIP() << "The fixture has four faces";
+    // Project the six UGRID vertices back into the input mesh's Albers CRS.
+    // Faces 0..3 correspond to 146484, 146481, 146597 and 148002. The three
+    // neighbours have closed outer edges. This isolates the interior face
+    // where the November 10 event stalled, with synthetic initial snow.
+    std::istringstream json(R"({"mesh":{"version":"1.0.0",
+        "proj4":"+proj=aea +lat_0=40 +lon_0=-96 +lat_1=20 +lat_2=60 +x_0=0 +y_0=0 +datum=NAD83 +units=m +no_defs",
+        "is_geographic":0,"nvertex":6,"nelem":4,"vertex":[
+            [-1285451.3855387077,1389124.6802854883,2664.639892578125],
+            [-1285525.1909049293,1389114.2706796834,2559.360107421875],
+            [-1285481.701742002,1389094.9147739606,2646.139892578125],
+            [-1285513.3216785071,1389051.5114624817,2616.68994140625],
+            [-1285539.0148906366,1389164.017589163,2581.010009765625],
+            [-1285441.1428299272,1389056.1006008051,2767.510009765625]],
+        "elem":[[0,1,2],[2,1,3],[4,1,0],[0,2,5]],"neigh":[[1,3,2],[-1,-1,0],[0,-1,-1],[-1,-1,0]]},
+        "parameters":{}})");
+    pt::ptree spec;
+    pt::read_json(json, spec);
+    fan->from_json(spec);
+    mesh domain = fan;
+    config_file cfg;
+    cfg.put("event_integrator", "cvode");
+    cfg.put("release_profile", "chm_vionnet_2021");
+    cfg.put("lateral_mobility_length_m", 300.);
+    cfg.put("log_timing", true);
+    cfg.put("event_tail_abs_tol", .01); // The entire release is smaller than the default tail allowance.
+    snowslide_pde slide(cfg);
+    slide.global_param = std::make_shared<global>();
+    std::set<std::string> variables{"swe", "snowdepthavg", "snowdepthavg_vert"};
+    for (const auto& v : *slide.provides())
+        variables.insert(v.name);
+    fan->init_timeseries(variables);
+    fan->distribute();
+    slide.init(domain);
+
+    // With a 0.513 m column on face 1, the corrected exit closes when the
+    // release is fully mobile and reopens as the denser debris settles.
+    constexpr double excess = 1.61888267;
+    constexpr std::array vertical{0., .513, .6, .5};
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        const auto id = f->cell_global_id;
+        const double normal = id == 0 ? snowslide::chm_depth(f->slope(), 0., 3178.4, -1.998) + excess / 300.
+                                      : vertical[id] * std::cos(f->slope());
+        (*f)["swe"_s] = normal * 300.;
+        (*f)["snowdepthavg"_s] = normal;
+        (*f)["snowdepthavg_vert"_s] = normal / std::cos(f->slope());
+    }
+    slide.run(domain);
+    double net = 0.;
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        const auto id = f->cell_global_id;
+        EXPECT_NEAR((*f)["avalanche_release_swe"_s], id == 0 ? excess : 0., 1e-9);
+        const double deposit = (*f)["avalanche_deposit_swe"_s];
+        EXPECT_GE(deposit, 0.);
+        if (id == 1)
+            EXPECT_GT(deposit, 0.);
+        if (id >= 2)
+            EXPECT_NEAR(deposit, 0., 1e-8);
+        EXPECT_DOUBLE_EQ((*f)["avalanche_export_volume"_s], 0.);
+        net += (*f)["delta_avalanche_mass"_s];
+    }
+    EXPECT_NEAR(boost::mpi::all_reduce(fan->_comm_world, net, std::plus<double>()), 0., 1e-8);
+}
+#endif
 
 TEST(SnowSlideEvent, DefaultEventMatchesExplicitE8)
 {
@@ -1057,7 +1223,8 @@ TEST(SnowSlideEvent, DefaultEventMatchesExplicitE8)
     spec.get_child("parameters.snowslide_outlet").back().second.put_value(1.);
     compare_event_runs(spec, {}, [](mesh_elem f)
                        { return f->cell_global_id == 0 || f->cell_global_id == 2 ? 500. : 0.; }, true, 0.,
-                       {{"event_step", "8"},
+                       {{"event_integrator", "legacy"},
+                        {"event_step", "8"},
                         {"event_abs_tol", "2"},
                         {"event_rel_tol", "0.001"},
                         {"event_tail_abs_tol", "5"},
@@ -1132,6 +1299,18 @@ void replay_connected_valley(double scale, config_file cfg, double deposit_toler
         },
         false, deposit_tolerance, changes);
 }
+
+#ifdef CHM_USE_SUNDIALS
+TEST(SnowSlideEvent, DISABLED_CvodeConnectedValley)
+{
+    // Replay the same release, default E8 stopping mass and 2:1 anisotropy.
+    // Log the maximum local displacement of deposition as well as wall time.
+    config_file cfg;
+    cfg.put("lateral_mobility_length_m", 300.);
+    replay_connected_valley(1., cfg, 60.,
+                            {{"event_integrator", "cvode"}, {"cvode_abs_tol", ".001"}, {"cvode_abs_tol", ".01"}});
+}
+#endif
 
 TEST(SnowSlideEvent, DISABLED_ConnectedValleyBurst)
 {

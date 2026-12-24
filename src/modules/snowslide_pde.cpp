@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "snowslide_pde.hpp"
 #include "snow_redistribution.hpp"
+#ifdef CHM_USE_SUNDIALS
+#include "cvode_integrator.hpp"
+#endif
 
 #include <chrono>
 #include <fmt/format.h>
@@ -107,7 +110,25 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
         tail_max_step = std::max(4096., max_step);
     min_step = cfg.get("min_event_step", 1e-5);
     adaptive = cfg.get("adaptive", true);
-    batch_tail_sweeps = cfg.get("event_tail_batched_sweeps", true);
+    const auto integrator = cfg.get<std::string>("event_integrator", "legacy");
+    use_cvode = integrator == "cvode";
+    if (!use_cvode && integrator != "legacy")
+        CHM_THROW_EXCEPTION(module_error, "Unknown snowslide_pde event_integrator: " + integrator);
+    if (use_cvode)
+    {
+#ifndef CHM_USE_SUNDIALS
+        CHM_THROW_EXCEPTION(module_error, "snowslide_pde event_integrator=cvode requires -DCHM_USE_SUNDIALS=ON");
+#else
+        cvode_abs_tol = cfg.get("cvode_abs_tol", 1e-4);
+        cvode_rel_tol = cfg.get("cvode_rel_tol", 1e-4);
+        cvode_max_order = cfg.get("cvode_max_order", 2);
+        if (!adaptive || !std::isfinite(cvode_abs_tol) || cvode_abs_tol <= 0. || !std::isfinite(cvode_rel_tol) ||
+            cvode_rel_tol < 0. || cvode_max_order < 1 || cvode_max_order > 2)
+            CHM_THROW_EXCEPTION(module_error, "CVODE needs adaptive=true, positive cvode_abs_tol, nonnegative "
+                                              "cvode_rel_tol and cvode_max_order 1 or 2");
+#endif
+    }
+    batch_tail_sweeps = !use_cvode && cfg.get("event_tail_batched_sweeps", true);
     // abs_tol (mm SWE) and rel_tol scale the per-face error in a trial interval.
     // The tail tolerances determine when the event's remaining mass can settle in place.
     abs_tol = cfg.get("event_abs_tol", 2.);
@@ -175,7 +196,8 @@ void snowslide_pde::init(mesh& domain)
     cells.assign(count, {});
     if (lateral_mobility != mobility)
         lateral_edges.assign(count, {});
-    residual_rows.resize(count);
+    if (!use_cvode)
+        residual_rows.resize(count);
     surfaces.clear();
     surfaces.reserve(count);
     std::unordered_map<size_t, size_t> ghost_indices;
@@ -501,8 +523,8 @@ void snowslide_pde::fit_head_gradients(mesh& domain)
 // At release all snow is stationary, so the head gradient lies along the stationary
 // slope and the transverse correction vanishes. Use the geometric drops directly.
 // This also keeps the release independent of lateral axes from the previous event.
-template <bool transport>
-double snowslide_pde::evaluate_edges(size_t i, double step, double relaxed_scale, ResidualRow& row) const
+template <bool transport, bool continuous>
+double snowslide_pde::evaluate_edges(size_t i, double step, double relaxed_scale, auto& row) const
 {
     const auto& f = surfaces[i];
     const auto& c = cells[i];
@@ -536,6 +558,14 @@ double snowslide_pde::evaluate_edges(size_t i, double step, double relaxed_scale
                 {
                     const double speed = e.transmissibility * drive;
                     row.export_rate += speed * f.mobile / c.area;
+                    if constexpr (continuous)
+                    {
+                        row.export_speed += speed / c.area;
+                        if (relief / e.normal_distance > max_outward_grade)
+                            row.exposure_slope = 0.;
+                        if (relaxed_scale * (relief / e.normal_distance) > row.max_remobilization)
+                            row.lift_slope = 0.;
+                    }
                     row.diagonal += step * speed;
                     // An open outlet has no downstream snow surface to obstruct the deposit.
                     row.max_remobilization =
@@ -578,10 +608,31 @@ double snowslide_pde::evaluate_edges(size_t i, double step, double relaxed_scale
             if (relief > 0.)
             {
                 const double uncovered = drop - f.mobile / mobile_density;
-                const double lift = snowslide::remobilization_limit(relief, uncovered, e.normal_distance, relaxed_scale,
-                                                                    c.deposit_density * c.cosine, mobile_density);
+                double lift;
+                if constexpr (continuous)
+                {
+                    lift = snowslide::remobilization_rate(relief, uncovered, e.normal_distance, relaxed_scale);
+                    // Linearize the controlling exit only. The aperture from the
+                    // deposit surface excludes the donor's own mobile thickness.
+                    const double slope = relaxed_scale * limited.derivative / e.normal_distance;
+                    if (relief / e.normal_distance > max_outward_grade)
+                        row.exposure_slope = slope;
+                    if (lift > row.max_remobilization)
+                    {
+                        row.deposit_only = uncovered < relief;
+                        row.lift_slope = row.deposit_only ? relaxed_scale / e.normal_distance : slope;
+                    }
+                }
+                else
+                    lift = snowslide::remobilization_limit(relief, uncovered, e.normal_distance, relaxed_scale,
+                                                           c.deposit_density * c.cosine, mobile_density);
                 row.max_remobilization = std::max(row.max_remobilization, lift);
             }
+            // A zero drive has no unique upwind face. Use the same zero
+            // pressure derivative on both sides in the coupled linear solve.
+            if constexpr (continuous)
+                if (drive.value == 0.)
+                    drive.derivative = 0.;
             const auto flux = snowslide::edge_flux(f.mobile, n.mobile, drive.value, e.transmissibility, mobile_density,
                                                    e.own_scale, e.peer_scale, drive.derivative);
             net += flux.value;
@@ -591,6 +642,13 @@ double snowslide_pde::evaluate_edges(size_t i, double step, double relaxed_scale
         max_outward_grade = std::max(max_outward_grade, relief / e.normal_distance);
     }
     row.downhill_grade = snowslide::accessible_grade(std::hypot(f.gx, f.gy), max_projected_grade, max_outward_grade);
+    if constexpr (continuous)
+    {
+        if (max_projected_grade > 0. && max_outward_grade < max_projected_grade)
+            row.exposure_slope *= std::hypot(f.gx, f.gy) / max_projected_grade;
+        else if (max_outward_grade < std::hypot(f.gx, f.gy))
+            row.exposure_slope = 0.;
+    }
     return net;
 }
 
@@ -901,6 +959,215 @@ double snowslide_pde::initialize_release(mesh& domain, Field& state)
     return global_sum(domain, released);
 }
 
+#ifdef CHM_USE_SUNDIALS
+void snowslide_pde::cvode_rates(mesh& domain, std::span<const double> y, std::span<double> rates)
+{
+    const auto start = timing ? Clock::now() : Clock::time_point{};
+    const size_t n = cells.size();
+    // The three blocks are mobile SWE m, total on-face event SWE S=m+D
+    // and cumulative export W. Advancing S directly keeps exchange out of
+    // the budget even if CVODE corrects a tiny negative m during drying.
+    // Evaluate trial rates on the physical interval 0 <= m <= S. Never
+    // modify CVODE's input or mistake a negative probe for a water mask.
+    for (size_t i = 0; i < n; ++i)
+    {
+        const auto& c = cells[i];
+        auto& f = surfaces[i];
+        const double total = std::max(0., y[n + i]);
+        const double m = std::clamp(y[i], 0., total);
+        f.mobile = c.water ? -1. : m;
+        f.head = c.bed + c.source.vertical_left + (total - m) / (c.deposit_density * c.cosine) + m / mobile_density;
+    }
+    exchange_halo(domain, {mobile_key, head_key});
+    // Both m and D evolve in a single nonlinear system. Even the stationary
+    // gradient must be recomputed for a new iterate, including for an MPI peer.
+    reconstruct_mobile(domain);
+    if (lateral_mobility != mobility)
+        update_lateral_mobility(domain);
+    fit_head_gradients(domain);
+
+    for (size_t i = 0; i < n; ++i)
+    {
+        auto& row = cvode_rows[i];
+        row = {};
+        const auto& c = cells[i];
+        const double m = std::max(0., surfaces[i].mobile), d = std::max(0., y[n + i] - m);
+        // Unit multipliers give flux derivatives and exchange rates per unit
+        // event time. No CVODE trial step size enters the right-hand side.
+        const double net = evaluate_edges<true, true>(i, 1., mobile_density * shelter_length, row);
+        const double exposure = snowslide::exposure_limit(row.downhill_grade, shelter_length, mobile_density);
+        auto exchange = snowslide::exchange_rate(m, d, c.source.capacity_left, exposure, row.max_remobilization);
+        // On a steep contour, replacing m by D can raise the surface enough
+        // to reopen the exit. Include the stiff local exchange mode, holding
+        // neighbouring heads and the reconstructed slopes fixed. Only damp
+        // the Jacobian where the linearization would amplify an exchange at
+        // constant m+D. The evaluated rate is unchanged.
+        if (exchange.rate < m && exchange.d_deposit == 0.)
+        {
+            const bool lifting = exchange.d_mobile == 0.;
+            const double slope = lifting ? row.lift_slope : row.exposure_slope;
+            exchange.d_deposit = -slope / (c.deposit_density * c.cosine);
+            if (!lifting || !row.deposit_only)
+                exchange.d_mobile = std::max(exchange.d_deposit, exchange.d_mobile - slope / mobile_density);
+        }
+        rates[n + i] = -net / c.area - row.export_rate;
+        rates[i] = rates[n + i] - exchange.rate;
+        rates[2 * n + i] = row.export_rate;
+        row.exchange = exchange;
+    }
+    if (timing)
+    {
+        ++timing->residuals;
+        timing->residual_seconds += std::chrono::duration<double>(Clock::now() - start).count();
+    }
+}
+
+bool snowslide_pde::cvode_project(std::span<const double> y, std::span<double> correction) const
+{
+    // CVODE's component-wise nonnegativity correction can add mass when
+    // many cells dry together. Reject the interval if the *total* inventory
+    // or export would need such a correction beyond roundoff. Partition
+    // errors move SWE only between m and D and leave S exactly unchanged.
+    const size_t n = cells.size();
+    for (size_t i = 0; i < n; ++i)
+    {
+        const double total = y[n + i], out = y[2 * n + i];
+        if (total < -strict_transport_tol || out < -strict_transport_tol || !std::isfinite(total + out + y[i]))
+            return false;
+        const double m = std::clamp(y[i], 0., std::max(0., total));
+        if (std::abs(m - y[i]) > cvode_abs_tol + cvode_rel_tol * m)
+            return false;
+        correction[i] = m - y[i];
+        correction[n + i] = std::max(0., -total);
+        correction[2 * n + i] = std::max(0., -out);
+    }
+    return true;
+}
+
+bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const double> rhs, std::span<double> correction)
+{
+    const auto start = timing ? Clock::now() : Clock::time_point{};
+    const size_t n = cells.size();
+    // CVODE's Newton RHS evaluation just refreshed the transport rows and
+    // local exchange derivatives. Freeze the edge reconstruction and the
+    // dependence of flux on deposit thickness in this approximate Jacobian only.
+    //
+    // For (I - gamma J) x = b the D equation is local:
+    //   x_D = (b_D + gamma R_m x_m) / (1 - gamma R_D), b_D = b_S - b_m.
+    // Adding the m and D equations cancels exchange. Substituting x_D
+    // leaves just the existing one-layer Tpetra graph for the global solve.
+    // Outlet export has no feedback and is recovered after the solve.
+    for (size_t i = 0; i < n; ++i)
+    {
+        auto& row = cvode_rows[i];
+        const auto& r = row.exchange;
+        const double scale = gamma / (1. - gamma * r.d_deposit);
+        const double storage = (1. + gamma * (r.d_mobile - r.d_deposit)) / (1. - gamma * r.d_deposit);
+        row.shifted_diagonal = cells[i].area * storage + gamma * row.diagonal;
+        row.swe = cells[i].area * (rhs[i] - scale * r.d_deposit * (rhs[n + i] - rhs[i]));
+    }
+
+    // For short BDF steps the mass term dominates. Try a few symmetric
+    // Gauss-Seidel sweeps before rebuilding ILUT. The head fit has already
+    // been consumed by the rows, so reuse its first halo slot for x_m.
+    // Every subsequent rate evaluation refits both gradient components.
+    for (auto& f : surfaces)
+        f.gx = 0.;
+    const auto neighbours = [&](size_t i)
+    {
+        double sum = 0.;
+        for (size_t j = 0; j < 3; ++j)
+            if (const auto k = cells[i].edges[j].neighbour; k != exterior)
+                sum += cvode_rows[i].off_diagonal[j] * surfaces[k].gx;
+        return gamma * sum;
+    };
+    const auto sweep = [&](size_t i)
+    {
+        const auto& row = cvode_rows[i];
+        surfaces[i].gx = (row.swe - neighbours(i)) / row.shifted_diagonal;
+    };
+    const double halo_before = timing ? timing->halo_seconds : 0.;
+    for (int batch = 0; batch < 5; ++batch)
+    {
+        for (int pair = 0; pair < 2; ++pair)
+        {
+            for (size_t i = 0; i < n; ++i)
+                sweep(i);
+            for (size_t i = n; i > 0; --i)
+                sweep(i - 1);
+        }
+        exchange_halo(domain, {gx_key});
+        if (timing)
+            timing->local_sweeps += 2;
+
+        // Check the full shifted system, including off-rank neighbours.
+        // Recover x_S from the flux divergence so internal edge corrections
+        // cancel even before a sweep has converged to machine precision.
+        double defect = 0.;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const auto& row = cvode_rows[i];
+            const double x = surfaces[i].gx, off = neighbours(i);
+            // Allow at most 1% of the local error scale for this inexact
+            // linear solve. Scale by the smaller diagonal so this test
+            // covers both the mobile increment and total SWE balance.
+            const double weight = cvode_abs_tol + cvode_rel_tol * std::max(0., surfaces[i].mobile);
+            const double error = std::abs(row.swe - row.shifted_diagonal * x - off) /
+                                 (weight * std::min(cells[i].area, row.shifted_diagonal));
+            defect = std::isfinite(error) ? std::max(defect, error) : std::numeric_limits<double>::infinity();
+            correction[i] = x;
+            correction[n + i] = rhs[n + i] - (gamma * row.diagonal * x + off) / cells[i].area;
+            correction[2 * n + i] = rhs[2 * n + i] + gamma * row.export_speed * x;
+        }
+        if (global_max(domain, defect) <= .01)
+        {
+            if (timing)
+            {
+                timing->linear_seconds += std::chrono::duration<double>(Clock::now() - start).count();
+                timing->linear_halo_seconds += timing->halo_seconds - halo_before;
+            }
+            return true;
+        }
+    }
+    problem->zeroSystem();
+    for (size_t i = 0; i < n; ++i)
+    {
+        const auto gid = surfaces[i].global_id;
+        const auto& row = cvode_rows[i];
+        problem->matrixReplaceGlobalValues(gid, gid, row.shifted_diagonal);
+        for (size_t j = 0; j < cells[i].edges.size(); ++j)
+            if (row.off_diagonal[j] != 0.)
+                problem->matrixSumIntoGlobalValues(gid, surfaces[cells[i].edges[j].neighbour].global_id,
+                                                   gamma * row.off_diagonal[j]);
+        problem->rhsSumIntoGlobalValue(gid, row.swe);
+    }
+
+    const auto result =
+        problem->Solve(false, timing ? &timing->ilut_seconds : nullptr, timing ? &timing->gmres_seconds : nullptr);
+    if (timing)
+    {
+        ++timing->linear_solves;
+        timing->gmres_iterations += result.numIters;
+        timing->gmres_max_iterations = std::max(timing->gmres_max_iterations, result.numIters);
+        timing->linear_seconds += std::chrono::duration<double>(Clock::now() - start).count();
+        timing->linear_halo_seconds += timing->halo_seconds - halo_before;
+    }
+    if (!result.converged)
+        return false;
+    const auto x = problem->getSolutionView();
+    for (size_t i = 0; i < n; ++i)
+    {
+        const auto& r = cvode_rows[i].exchange;
+        const double speed = cvode_rows[i].export_speed;
+        correction[i] = x[i];
+        const double deposit_rhs = rhs[n + i] - rhs[i];
+        correction[n + i] = x[i] + (deposit_rhs + gamma * r.d_mobile * x[i]) / (1. - gamma * r.d_deposit);
+        correction[2 * n + i] = rhs[2 * n + i] + gamma * speed * x[i];
+    }
+    return true;
+}
+#endif
+
 void snowslide_pde::run(mesh& domain)
 {
     const auto start = timing ? Clock::now() : Clock::time_point{};
@@ -974,8 +1241,27 @@ void snowslide_pde::run(mesh& domain)
     size_t accuracy_rejections = 0, residuals_99_99 = 0, linear_solves_99_99 = 0, gmres_iterations_99_99 = 0;
     size_t exchange_refinements = 0;
     bool retrying = false;
+#ifdef CHM_USE_SUNDIALS
+    int last_order = 0;
+    long newton_iterations = 0, projection_failures = 0;
+#endif
     const auto event_status = [&]
     {
+#ifdef CHM_USE_SUNDIALS
+        if (use_cvode)
+            return fmt::format(
+                "event_integrator=cvode event_step={:.6g} cvode_abs_tol={:.6g} cvode_rel_tol={:.6g} "
+                "cvode_order={} newton_iterations={} event_time={:.6g} next_step={:.6g} "
+                "step_limit={:.6g} largest_step={:.6g} cap_fraction={:.4f} step_99_99={} "
+                "error_test_failures={} nonlinear_failures={} projection_failures={} released_kg={:.9g} "
+                "remaining_kg={:.9g} "
+                "target_kg={:.9g} mobility_length_m={:.6g} lateral_mobility_length_m={:.6g} "
+                "eligible_kg={:.9g} sheltered_kg={:.9g}",
+                max_step, cvode_abs_tol, cvode_rel_tol, last_order, newton_iterations, event_time, step, step_limit,
+                largest_step, accepted_steps ? static_cast<double>(steps_at_cap) / accepted_steps : 0., step_99_99,
+                accuracy_rejections, rejected_steps - accuracy_rejections - projection_failures, projection_failures,
+                released, remaining, target_mass, mobility, lateral_mobility, eligible, eligible - released);
+#endif
         return fmt::format(
             "event_step={:.6g} active_transport_tol_mm={:.6g} tail_transport_tol_mm={:.6g} "
             "event_time={:.6g} next_step={:.6g} "
@@ -988,8 +1274,7 @@ void snowslide_pde::run(mesh& domain)
             max_step, active_transport_tol, tail_transport_tol, event_time, step, step_limit, largest_step,
             accepted_steps ? static_cast<double>(steps_at_cap) / accepted_steps : 0., step_99_99, accuracy_rejections,
             rejected_steps - accuracy_rejections, released, remaining, target_mass, abs_tol, rel_tol, tail_abs_tol,
-            tail_rel_tol, mobility, lateral_mobility, eligible, eligible - released,
-            exchange_refinements);
+            tail_rel_tol, mobility, lateral_mobility, eligible, eligible - released, exchange_refinements);
     };
     // A few mm on a large face can account for the entire remaining mass.
     // Locate that face only at progress reports or failure, outside the hot
@@ -1015,9 +1300,109 @@ void snowslide_pde::run(mesh& domain)
 #endif
         return fmt::format("peak_mobile_mm={:.9g} peak_mobile_gid={} peak_mobile_kg={:.9g}", peak, gid, kg);
     };
+    const auto record_milestone = [&]
+    {
+        // Record the first crossing only. Fresh deposits can become mobile again,
+        // so the solver chooses its tolerances from current mass on every trial.
+        if (step_99_99 == 0 && remaining <= released * milestone_fraction)
+        {
+            step_99_99 = accepted_steps;
+            if (timing)
+            {
+                seconds_99_99 = std::chrono::duration<double>(Clock::now() - start).count();
+                residuals_99_99 = timing->residuals;
+                linear_solves_99_99 = timing->linear_solves;
+                gmres_iterations_99_99 = timing->gmres_iterations;
+                gmres_seconds_99_99 = timing->gmres_seconds;
+            }
+        }
+    };
+#ifdef CHM_USE_SUNDIALS
+    if (use_cvode && released > 0.)
+    {
+        const size_t n = cells.size();
+        std::vector<double> initial(3 * n);
+        for (size_t i = 0; i < n; ++i)
+            initial[i] = initial[n + i] = state[i].mobile;
+        cvode_rows.resize(n);
+        try
+        {
+            math::CvodeIntegrator integrator(
+                domain->_comm_world, initial, {cvode_abs_tol, cvode_rel_tol, max_step, cvode_max_order},
+                [&](double, auto y, auto rates) { cvode_rates(domain, y, rates); },
+                [&](double gamma, auto, auto b, auto x) { return cvode_solve(domain, gamma, b, x); },
+                [&](auto y, auto x) { return cvode_project(y, x); });
+            // Only the accepted state is visible outside CVODE. Check the
+            // same global mass threshold as legacy after every accepted step,
+            // including one opportunity for a sub-threshold release to move.
+            do
+            {
+                const auto y = integrator.step();
+                const auto stats = integrator.statistics();
+                event_time = integrator.time();
+                accepted_steps = stats.steps;
+                projection_failures = stats.projection_failures;
+                rejected_steps = stats.error_failures + stats.nonlinear_failures + projection_failures;
+                accuracy_rejections = stats.error_failures;
+                last_order = stats.last_order;
+                newton_iterations = stats.nonlinear_iterations;
+                largest_step = std::max(largest_step, stats.last_step);
+                steps_at_cap += stats.last_step >= step_limit * (1. - 1e-12);
+                bool bad_state = false;
+                double local_mass = 0.;
+                for (size_t i = 0; i < n; ++i)
+                {
+                    // CVODE's projection can leave signed roundoff
+                    // after the BDF history update. Use the same tiny allowance
+                    // as legacy. The final domain mass audit is unconditional.
+                    const double total = std::max(0., y[n + i]);
+                    const double m = std::clamp(y[i], 0., total);
+                    state[i] = {m, total - m, std::max(0., y[2 * n + i])};
+                    bad_state |= std::min({y[i], y[n + i], y[2 * n + i]}) < -strict_transport_tol ||
+                                 !std::isfinite(y[i] + y[n + i] + y[2 * n + i]);
+                    local_mass += cells[i].area * m;
+                }
+                remaining = global_sum(domain, bad_state ? std::numeric_limits<double>::infinity() : local_mass);
+                if (!std::isfinite(remaining))
+                    throw std::runtime_error("invalid accepted mass");
+                record_milestone();
+                // CVODE reports its next proposal *after* applying hmax.
+                // In auto mode allow a larger ceiling when it stays at the
+                // cap. CVODE still chooses and error-tests the actual step.
+                const bool capped = std::min(stats.last_step, stats.next_step) >= step_limit * (1. - 1e-12);
+                const double limit =
+                    remaining <= 0.1 * released
+                        ? snowslide::tail_step_ceiling(step_limit, step_limit, capped ? 2. : 1., tail_max_step)
+                        : max_step;
+                if (limit != step_limit)
+                {
+                    step_limit = limit;
+                    integrator.set_max_step(limit);
+                }
+                step = std::min(step_limit, stats.next_step);
+                if (remaining > target_mass && accepted_steps >= 100000)
+                    throw std::runtime_error("event did not settle");
+                if (timing && (accepted_steps == 1000 || accepted_steps == 10000))
+                {
+                    const auto peak = peak_status();
+                    if (domain->_comm_world.rank() == 0)
+                        SPDLOG_INFO("[snowslide_pde] in progress accepted={} rejected={} {} {}", accepted_steps,
+                                    rejected_steps, event_status(), peak);
+                }
+            } while (remaining > target_mass);
+        }
+        catch (const std::exception& e)
+        {
+            const auto peak = peak_status();
+            CHM_THROW_EXCEPTION(module_error,
+                                fmt::format("snowslide_pde CVODE failed ({}), accepted={} rejected={} {} {}", e.what(),
+                                            accepted_steps, rejected_steps, event_status(), peak));
+        }
+    }
+#endif
     Field next, fine;
     // Give every positive release one opportunity to move, even when it starts below target_mass.
-    while (released > 0 && (accepted_steps == 0 || remaining > target_mass))
+    while (!use_cvode && released > 0 && (accepted_steps == 0 || remaining > target_mass))
     {
         const auto attempts = accepted_steps + rejected_steps;
         if (attempts == 100000)
@@ -1112,20 +1497,7 @@ void snowslide_pde::run(mesh& domain)
         event_time += step;
         largest_step = std::max(largest_step, step);
         steps_at_cap += step == step_limit;
-        // Record the first crossing only. Fresh deposits can become mobile again,
-        // so the solver chooses its tolerances from current mass on every trial.
-        if (step_99_99 == 0 && remaining <= released * milestone_fraction)
-        {
-            step_99_99 = accepted_steps;
-            if (timing)
-            {
-                seconds_99_99 = std::chrono::duration<double>(Clock::now() - start).count();
-                residuals_99_99 = timing->residuals;
-                linear_solves_99_99 = timing->linear_solves;
-                gmres_iterations_99_99 = timing->gmres_iterations;
-                gmres_seconds_99_99 = timing->gmres_seconds;
-            }
-        }
+        record_milestone();
         if (adaptive)
         {
             // Step doubling for this first-order update estimates a local error proportional to step².
@@ -1152,9 +1524,10 @@ void snowslide_pde::run(mesh& domain)
                     const auto& initial = next[i];
                     const auto& coarse = fine[i];
                     const auto& accepted = state[i];
-                    reversed += cells[i].area * snowslide::reversed_exchange(
-                        initial.mobile, coarse.mobile, accepted.mobile, coarse.deposited - initial.deposited,
-                        accepted.deposited - initial.deposited, balance_tol);
+                    reversed += cells[i].area *
+                                snowslide::reversed_exchange(initial.mobile, coarse.mobile, accepted.mobile,
+                                                             coarse.deposited - initial.deposited,
+                                                             accepted.deposited - initial.deposited, balance_tol);
                 }
                 // Resolve the next interval at tau = 1 only if the reversal
                 // could account for the entire excess. Keep the accepted
@@ -1218,8 +1591,10 @@ void snowslide_pde::run(mesh& domain)
         // can come from different ranks. Milestone measurements overlap these buckets.
         // The initial release exchanges precede the first residual, including on
         // steps where every candidate is sheltered and the solver never runs.
-        const double residual_work = timing->residual_seconds - (timing->halo_seconds - release_halo_seconds);
-        const double matrix_work = timing->linear_seconds - timing->ilut_seconds - timing->gmres_seconds;
+        const double residual_work =
+            timing->residual_seconds - (timing->halo_seconds - release_halo_seconds - timing->linear_halo_seconds);
+        const double matrix_work =
+            timing->linear_seconds - timing->linear_halo_seconds - timing->ilut_seconds - timing->gmres_seconds;
         const double other_work = local[0] - timing->residual_seconds - timing->linear_seconds - release_halo_seconds;
         SPDLOG_INFO(
             "[snowslide_pde] accepted={} rejected={} residuals={} linear_solves={} diagonal_sweeps={} local_sweeps={} "

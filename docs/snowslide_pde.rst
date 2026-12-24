@@ -44,6 +44,29 @@ Crocus includes unlayered snowfall and lateral deposits in ``swe`` and publishes
 ``crocus_pending_snow`` (mm SWE). A face with zero snow depth and only pending
 snow can receive avalanche deposits. Its trace snow stays in the column.
 
+Choosing the event integrator
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The default ``event_integrator`` is ``"legacy"``. It advances transport
+with backward Euler, then exchanges mobile snow and fresh deposits locally.
+The experimental ``"cvode"`` option advances transport and exchange together
+using SUNDIALS' adaptive backward differentiation formulas (BDF).
+
+For the optional build, export ``CHM_USE_SUNDIALS=ON`` before concretizing
+the Spack environment and configure CMake with ``-DCHM_USE_SUNDIALS=ON``
+(see :doc:`build`). Add these overrides to a run that already uses
+``snowslide_pde`` to test CVODE from the same checkpoint.
+
+.. code-block:: bash
+
+   -c config.snowslide_pde.event_integrator:cvode -c config.snowslide_pde.log_timing:true
+
+A build without SUNDIALS rejects this selection. CVODE requires
+``adaptive=true``. To run the reference case with the same binary, change
+``cvode`` to ``legacy``. Compare final deposits and outlet export alongside
+wall time. The two methods can take different paths through the event even
+with identical release and stopping masses.
+
 Holding depth
 -------------
 
@@ -148,7 +171,7 @@ entries inside ``config.snowslide_pde``.
        "shelter_length_m": 150
    }
 
-For unequal lengths, the solver fits the stationary surface once per substep
+For unequal lengths, the legacy solver fits the stationary surface once per substep
 and exchanges its gradient components together. The full and first half step
 share this calculation. Each trial projects both normal and tangential
 components of the new total head gradient onto the fixed tensor. Near a
@@ -176,9 +199,9 @@ when the flow supports at least the lower principal mobility. As the
 projected flow cancels, the exit closes continuously. Higher mobility
 alone cannot amplify the inferred relief.
 
-At the beginning of each backward-Euler substep, a limited linear reconstruction
-estimates the donor's mobile SWE at the edge midpoint using neighbouring land
-faces (Barth and Jespersen, 1989). Its values stay within the local range of
+The legacy solver starts each backward-Euler substep with a limited linear
+reconstruction that estimates the donor's mobile SWE at the edge midpoint
+using neighbouring land faces (Barth and Jespersen, 1989). Its values stay within the local range of
 cell means. The limiter also keeps a positive donor connected to a dry
 neighbour. One paired halo exchange shares the limited gradients. During
 the implicit solve the edge-to-mean ratio stays fixed and multiplies the
@@ -237,9 +260,9 @@ only the amount that can return to flow.
    d=\frac{m-m_{\rm eq}}{\tau},\qquad \tau=1.
 
 The relaxation time is fixed at one dimensionless event unit. After each
-implicit transport solve, freeze the target for the local exchange. With
-:math:`f=1-\exp(-\Delta s)`, the proposed deposit change is
-:math:`f(m-m_{\rm eq})`.
+implicit transport solve, the legacy integrator freezes the target for the
+local exchange. With :math:`f=1-\exp(-\Delta s)`, the proposed deposit
+change is :math:`f(m-m_{\rm eq})`.
 
 On steep faces a deposit can be taller than the same SWE in motion.
 Lifting the entire deposit can then close the exit that triggered the
@@ -311,14 +334,60 @@ face. It creates the incoming snow layers at the combined deposit density,
 then processes precipitation with its original rain fraction. With PBSM3D
 alone, SNOWPACK uses its existing wind-drift and precipitation treatment.
 
+Coupled CVODE integration
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For each face, CVODE evolves mobile SWE :math:`m_i`, fresh deposits
+:math:`D_i` and cumulative outlet export :math:`W_i`, all in mm SWE.
+Let :math:`F_{ij}` be the signed outward land-edge flux in kg per event
+time, :math:`A_i` the plan area in m² and :math:`w_i` the outlet rate
+per unit area. The equations are
+
+.. math::
+
+   \frac{dm_i}{ds}=-\frac{1}{A_i}\sum_j F_{ij}-w_i-d_i,\qquad
+   \frac{dD_i}{ds}=d_i,\qquad \frac{dW_i}{ds}=w_i.
+
+Internally the second state is :math:`S_i=m_i+D_i`. Its derivative contains
+only net transport and export. Evaluating :math:`m_i` in the range
+:math:`[0,S_i]` and reconstructing :math:`D_i=S_i-m_i` keeps the partition
+between mobile and deposited snow separate from the face's total.
+Before accepting each interval, a projection corrects the mobile fraction
+at fixed total. If the correction exceeds :math:`a+r|m_i|`, or if total
+snow or export would be negative by more than :math:`10^{-9}` mm, CVODE
+retries the interval on every rank. The final domain budget check still
+applies, including any roundoff corrections at drying fronts.
+
+At every rate evaluation, SnowSlide recomputes the donor reconstruction,
+stationary surface, head gradients and accessible exits. It uses the
+continuous exchange rate :math:`d_i` above. As the interval shrinks to
+zero, :math:`U_{ij}/\Delta s` tends to :math:`\rho_{\rm mobile} L_s G_{D,ij}`.
+CVODE uses that rate and rechecks the exit on the evolving surface.
+Initially sheltered snow stays in its original column.
+
+In each Newton solve, SnowSlide eliminates deposit and export locally.
+The remaining linear system uses one mobile unknown per face. The approximate
+Jacobian holds edge reconstructions fixed and includes the sensitivity of
+local exchange to the deposit height. The rates still use the live state.
+
+Short intervals often give a diagonally dominant system. SnowSlide tries up
+to five batches of two forward and backward Gauss–Seidel sweep pairs.
+After each batch it exchanges the corrections at partition boundaries and
+checks the full linear residual on all ranks. The defect, scaled by the
+smaller of the plan area and the shifted diagonal, must be at most 1% of
+:math:`a+r|m_i|` on every face. Otherwise CHM solves the same system on its Trilinos
+graph with Belos GMRES and Ifpack2 ILUT. CVODE still checks Newton
+convergence and the BDF error after a successful sweep.
+
 Event timing and boundaries
 ---------------------------
 
 One CHM call runs a released event to completion. The solver advances a
-dimensionless event clock within that CHM timestep. The first trial interval is
-``event_step`` (default 8). It also caps the interval until 90% of the
-released mass has settled or left the domain. With ``adaptive`` enabled (default),
-subsequent intervals can grow by up to a factor of two per accepted step.
+dimensionless event clock within that CHM timestep. Both integrators cap the
+interval at ``event_step`` (default 8) until 90% of the released mass has
+settled or left the domain. CVODE chooses its own first interval. The legacy
+solver starts at ``event_step`` and, with ``adaptive`` enabled (default),
+allows growth by up to a factor of two per accepted step.
 While at most 10% of the release is mobile, ``event_tail_max_step`` sets the
 ceiling. If fresh deposits return to flow and the fraction rises above 10%,
 the next trial again uses ``event_step`` as its ceiling.
@@ -327,7 +396,29 @@ the next trial again uses ``event_step`` as its ceiling.
 Setting both values equal keeps one cap throughout the event. To restore automatic growth use
 ``"event_tail_max_step": "auto"``. Its ceiling starts at the larger of 1024
 and ``event_step`` and doubles when an accepted interval reaches that ceiling
-and the error estimate permits growth.
+and the error estimate permits growth. CVODE reports its proposal after
+applying the ceiling, so it allows the ceiling to double when both the
+accepted interval and the next proposal reach it.
+
+CVODE accuracy controls
+~~~~~~~~~~~~~~~~~~~~~~~
+
+The absolute tolerance :math:`a` is ``cvode_abs_tol`` (default ``1e-4`` mm
+SWE, positive). The relative tolerance :math:`r` is ``cvode_rel_tol``
+(default ``1e-4``, nonnegative). CVODE divides each estimated local error
+by :math:`a+r|u|` and tests the weighted root mean square over
+all state components on all ranks. A large error on a single face can be
+diluted by many inactive faces. These tolerances have no direct conversion
+to the legacy maximum-error test. Check sensitivity on the affected tracks.
+``cvode_max_order`` defaults to 2. Set it to 1 to restrict CVODE to backward
+Euler with the same coupled equations.
+
+Legacy accuracy controls
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+The following step-doubling and transport controls, local sweeps and
+``min_event_step`` apply to the legacy solver. Both integrators use the
+same event stopping tolerances and step ceilings.
 
 The E8 numerical defaults are equivalent to these entries inside
 ``config.snowslide_pde``. They apply to either release profile.
@@ -438,6 +529,9 @@ stopping mass, SnowSlide shortens the next proposed interval to one exchange
 time (subject to ``min_event_step``). The ``exchange_refinements`` counter
 records these reductions. The accepted state and stopping mass stay intact.
 
+Event completion and diagnostics
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 Each positive release takes at least one accepted interval. The event then
 settles the remaining mobile mass in place and checks the water budget when
 either of these conditions holds:
@@ -454,7 +548,9 @@ face. The relative condition can allow a larger local addition. For example,
 has settled or exited. Both tests measure currently mobile snow. More
 deposits could become exposed if the event were continued, so the cutoff
 alone cannot bound the difference from a longer integration.
-``event_rel_tol`` controls the accuracy of individual substeps.
+Both integrators check the total deposit plus outlet export against the
+released mass before publishing transfers. The allowed imbalance is
+:math:`10^{-7}\max(1~\mathrm{kg}, M_{\rm released})`.
 
 Set ``config.snowslide_pde.log_timing`` to ``true`` to write one timing line
 on rank zero per completed CHM timestep. It reports accepted and rejected event steps,
@@ -462,9 +558,8 @@ residual evaluations, diagonal updates, pairs of local Gauss–Seidel sweeps
 (``local_sweeps``) and global linear solves. The total module time, time in
 event halo exchanges, and time computing the ILUT
 factors are each reported in seconds on the slowest rank for that measurement.
-The log includes the configured ``event_step``, the effective active balance
-tolerance (``active_transport_tol_mm``), the tail ceiling (``tail_transport_tol_mm``),
-elapsed dimensionless event time, the next trial interval,
+Both integrators log the configured ``event_step``, elapsed dimensionless
+event time, the next trial interval,
 the current ceiling (``step_limit``), the largest accepted interval
 (``largest_step``), the fraction of accepted steps taken at their active
 ceiling (``cap_fraction``), and the first accepted step
@@ -475,16 +570,23 @@ the evaluations and global solves through that same accepted interval, including
 work on rejected trials. Subtract each from its event total to measure the tail.
 All three read zero if the milestone was never reached. ``peak_mobile_mm``
 reports the largest mobile SWE on any face just before the final in-place
-deposit. Progress lines at 1,000 and
-10,000 trials report the same event state, including released, remaining and
-stopping masses in kg. ``rejected_accuracy`` counts failed full-step versus
-half-step comparisons. ``rejected_implicit`` counts trials in which one of
-the implicit advances failed. Progress lines also report the global face ID
+deposit. Progress lines at 1,000 and 10,000 trials (accepted steps for
+CVODE) include released, remaining and stopping masses in kg. Progress
+lines also report the global face ID
 at peak mobile SWE (the smallest ID on a tie) as ``peak_mobile_gid``
 and the mobile mass on that face as ``peak_mobile_kg``. Compare that mass
 with ``remaining_kg`` to see whether one face dominates the event.
-Timing is disabled by default. The 100,000-trial guard reports the same
-state and peak diagnostics even with timing disabled.
+Timing is disabled by default. The event guard allows 100,000 trials for
+legacy or 100,000 accepted steps for CVODE.
+
+CVODE reports ``cvode_order`` for the last accepted step, cumulative
+``newton_iterations`` and ``residuals`` (rate evaluations). Its ``rejected``
+counter sums ``error_test_failures``, ``nonlinear_failures`` and
+``projection_failures`` (inventory retries). For CVODE, ``local_sweeps``
+counts sweep pairs for the shifted Newton system, ``linear_solves`` counts
+calls to Belos, and the legacy tail GMRES counters stay zero. For legacy, ``rejected_accuracy``
+counts failed full-step versus half-step comparisons and ``rejected_implicit``
+counts trials in which an implicit advance failed.
 
 ``eligible_kg`` is the mass above the calibrated threshold on eligible
 faces after wind reservation. ``sheltered_kg`` is the portion left in the
@@ -493,10 +595,11 @@ original columns by the initial relief calculation. Their difference is
 has excess, SnowSlide skips the two release halo exchanges. When all excess
 is sheltered, the event needs no transport solves.
 
-The timing line includes the effective step-error and stopping tolerances,
-both mobility lengths and the inner balance ceilings. It also records ``tail_batched_sweeps`` and the reason each tail
-implicit advance first entered GMRES. ``tail_gmres_stalled`` counts local
-updates that failed to reduce the defect, ``tail_gmres_slow`` counts
+The legacy timing line includes the effective step-error and stopping tolerances,
+both mobility lengths and the inner balance ceilings (``active_transport_tol_mm``
+and ``tail_transport_tol_mm``). It also records ``tail_batched_sweeps`` and the
+reason each tail implicit advance first entered GMRES. ``tail_gmres_stalled``
+counts local updates that failed to reduce the defect, ``tail_gmres_slow`` counts
 insufficient progress over the assessment window, and ``tail_gmres_limit``
 counts advances that exhausted their candidate allowance. Their sum counts
 the tail advances that used GMRES. Each advance can require several Newton
@@ -507,17 +610,19 @@ For runtime attribution, the following rank-zero wall times sum to
 ``r0_total_s`` to the precision of the log. They refer to the same rank.
 The previously described per-field maxima can come from different ranks.
 
-* ``r0_residual_s`` measures the nonlinear residual work, including its
-  maximum-defect MPI reduction, after deducting face-field halo exchanges.
+* ``r0_residual_s`` measures the nonlinear residual or CVODE rate evaluations,
+  after deducting face-field halo exchanges. For legacy it includes the
+  maximum-defect MPI reduction.
 * ``r0_halo_s`` measures those exchanges, including packing and unpacking.
 * ``r0_matrix_s`` measures the rest of linear-system setup and bookkeeping,
-  including Jacobian and RHS assembly and Tpetra matrix finalization.
+  including Jacobian and RHS assembly, the CVODE linear sweeps and Tpetra
+  matrix finalization.
 * ``r0_ilut_s`` measures numeric preconditioner construction.
 * ``r0_gmres_s`` measures the Belos reset and solve, including Krylov reductions.
-* ``r0_other_s`` includes the local sweeps, error controller, other collectives,
+* ``r0_other_s`` includes the legacy local sweeps, error controller, other collectives,
   event initialization and final deposition and coupling.
 
-``r0_defect_reduce_s`` is the portion of ``r0_residual_s`` spent finding
+For legacy, ``r0_defect_reduce_s`` is the portion of ``r0_residual_s`` spent finding
 the maximum transport defect across MPI ranks. It includes any time rank
 zero waits for other ranks to finish their local residual calculations.
 Subtract it from ``r0_residual_s`` to obtain rank zero's local residual work.
@@ -543,6 +648,18 @@ same 57.55 kg target, repeats at 46,084.33 kg, checks the mass budget, and
 compares the final deposits on every face::
 
    mpiexec -n 3 build/tests/runUnitTests --gtest_also_run_disabled_tests --gtest_filter=SnowSlideEvent.DISABLED_ConnectedValleyTail
+
+With SUNDIALS enabled, compare the legacy and coupled solvers with 2:1
+lateral mobility and the same E8 stopping mass on the connected valley.
+The test starts with CVODE defaults, then repeats at absolute tolerances
+of 0.001 and 0.01 mm SWE. Each comparison uses the preceding run. It reports
+the largest deposit difference in mm SWE, the mass imbalance in kg and
+``relocated_fraction``, the sum of absolute destination mass changes
+divided by twice the common released mass.
+
+.. code-block:: bash
+
+   mpiexec -n 3 build/tests/runUnitTests --gtest_also_run_disabled_tests --gtest_filter=SnowSlideEvent.DISABLED_CvodeConnectedValley
 
 Domain edges and interfaces with water faces are closed. A positive face
 parameter ``snowslide_outlet`` opens its exterior edges to outward transport.

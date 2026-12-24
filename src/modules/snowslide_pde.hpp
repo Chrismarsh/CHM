@@ -7,14 +7,16 @@
 
 #include <limits>
 #include <optional>
+#include <span>
 
 /** \ingroup modules snow
  * Once per CHM timestep each eligible face releases the portion of its excess SWE
  * exposed by downhill relief on the intact snow surface.
  * run() advances a dimensionless event clock until the remaining mobile mass meets the stopping
- * criterion. At a fixed event interval, advance() solves for the mobile SWE at the end of transport,
- * then exchanges it with this event's fresh deposits at unit relaxation rate. The next substep
- * uses both updated masses in the head. The snow column receives the initial release and final
+ * criterion. The default advance() solves for mobile SWE at the end of transport,
+ * then exchanges it with this event's fresh deposits at unit relaxation rate. The optional
+ * CVODE integrator solves both processes together at the same rate and recomputes the head
+ * from the coupled state. The snow column receives the initial release and final
  * deposit once the event is complete. Initially sheltered snow stays in the original column.
  *
  * With mobile SWE m and stationary surface elevation B, the flux is -m K grad(B + m/rho).
@@ -99,8 +101,8 @@ class snowslide_pde : public module_base
         // Count tail implicit advances entering GMRES once, classified by the local sweep exit.
         size_t tail_gmres_stalled{}, tail_gmres_slow{}, tail_gmres_limit{};
         int gmres_max_iterations{};
-        double residual_seconds{}, defect_reduce_seconds{}, halo_seconds{}, linear_seconds{}, ilut_seconds{},
-            gmres_seconds{};
+        double residual_seconds{}, defect_reduce_seconds{}, halo_seconds{}, linear_halo_seconds{}, linear_seconds{},
+            ilut_seconds{}, gmres_seconds{};
     };
     using Field = std::vector<State>;
     // new_substep reconstructs the donor profiles. shared_start is the first half step taken from
@@ -121,14 +123,30 @@ class snowslide_pde : public module_base
     void fit_head_gradients(mesh& domain);
     // Both passes set row.downhill_grade. Only transport needs the net interior
     // outflow, export rate and derivatives, so omit them when screening releases.
-    template <bool transport>
-    double evaluate_edges(size_t i, double step, double relaxed_scale, ResidualRow& row) const;
+    template <bool transport, bool continuous = false>
+    double evaluate_edges(size_t i, double step, double relaxed_scale, auto& row) const;
     double initialize_release(mesh& domain, Field& state);
     void assemble_jacobian();
     void exchange_halo(mesh& domain, std::initializer_list<uint64_t> fields);
     // Advance transport and then reversible exchange. Only a converged solve updates state.
     bool advance(mesh& domain, Field& state, double step, double balance_tol, bool tail,
                  ResidualStage start = ResidualStage::new_substep);
+    bool use_cvode = false;
+#ifdef CHM_USE_SUNDIALS
+    double cvode_abs_tol{}, cvode_rel_tol{};
+    int cvode_max_order{};
+    struct CvodeRow : ResidualRow
+    {
+        // Frozen-gradient sensitivities for the coupled CVODE Newton solve.
+        double export_speed{}, exposure_slope{}, lift_slope{}, shifted_diagonal{};
+        bool deposit_only{};
+        snowslide::ExchangeRate exchange{};
+    };
+    std::vector<CvodeRow> cvode_rows;
+    void cvode_rates(mesh& domain, std::span<const double> y, std::span<double> rates);
+    bool cvode_project(std::span<const double> y, std::span<double> correction) const;
+    bool cvode_solve(mesh& domain, double gamma, std::span<const double> rhs, std::span<double> correction);
+#endif
     std::vector<Cell> cells;
     std::vector<std::array<LateralEdge, 3>> lateral_edges;
     std::vector<Surface> surfaces;

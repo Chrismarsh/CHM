@@ -279,6 +279,36 @@ inline double remobilization_limit(double relief, double uncovered, double dista
     return relaxed;
 }
 
+// In continuous event time the geometric bound on *one lift* is not
+// a rate. For accessible depth a the discrete limit on a steep face is
+// min((1-exp(-h)) rho_m L a / distance, rho_d cos(slope) a). Divide
+// by h and take h -> 0. The instantaneous exit is re-evaluated on the
+// coupled live surface, so entrainment stops when the aperture closes.
+inline double remobilization_rate(double relief, double uncovered, double distance, double scale)
+{
+    return scale * (std::max(0., std::min(relief, uncovered)) / distance);
+}
+
+struct ExchangeRate
+{
+    double rate, d_mobile, d_deposit;
+};
+
+// Signed deposition in mm SWE per unit of event time (tau = 1). Only
+// fresh deposits can supply a negative rate. Derivatives freeze the
+// exposure and aperture for the approximate Newton matrix.
+inline ExchangeRate exchange_rate(double mobile, double deposited, double capacity, double exposure, double lift)
+{
+    const double room = capacity - deposited;
+    if (room >= mobile || exposure == 0.)
+        return {mobile, 1., 0.};
+    if (std::max(mobile - exposure, room) < -lift)
+        return {-lift, 0., 0.};
+    if (mobile - exposure >= room)
+        return {mobile - exposure, 1., 0.};
+    return {room, 0., -1.};
+}
+
 // Only mobile SWE m and this event's deposit D participate in exchange. C is
 // the fixed room left after the initial release. The retained column, including
 // sheltered excess, contributes to head but cannot supply additional mass.
