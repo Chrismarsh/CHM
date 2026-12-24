@@ -23,6 +23,10 @@ class CvodeIntegrator
     // false for a recoverable failure. Without a callback CVODE uses SPGMR.
     using LinearSolve = std::function<bool(double gamma, Values state, Values rhs, Output correction)>;
 
+    // Supply an additive correction before CVODE accepts a step. Returning
+    // false on any rank requests a shorter interval on all ranks.
+    using Projection = std::function<bool(Values state, Output correction)>;
+
     struct Options
     {
         double absolute_tolerance;
@@ -35,13 +39,15 @@ class CvodeIntegrator
     struct Statistics
     {
         long steps{}, rhs_evaluations{}, error_failures{}, nonlinear_iterations{}, nonlinear_failures{};
+        long projection_failures{};
         int last_order{};
         double last_step{}, next_step{};
     };
 
     // All ranks must supply the same options and call the same collective
     // operations. Initial conditions are copied. Time starts at zero.
-    CvodeIntegrator(MPI_Comm comm, Values initial, Options options, Rates rates, LinearSolve solve = {});
+    CvodeIntegrator(MPI_Comm comm, Values initial, Options options, Rates rates, LinearSolve solve = {},
+                    Projection project = {});
     ~CvodeIntegrator();
     CvodeIntegrator(const CvodeIntegrator&) = delete;
     CvodeIntegrator& operator=(const CvodeIntegrator&) = delete;

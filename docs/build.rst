@@ -311,6 +311,11 @@ solve the integrator uses SUNDIALS' matrix-free GMRES. All ranks, including
 empty partitions, must call the integrator together and use a common stopping
 decision. The integrator returns after each accepted step.
 
+For inventory models the caller may supply a projection instead of
+component-wise nonnegativity constraints. This callback writes a correction
+for every local component. Returning false on any rank retries the step on
+all ranks. CVODE still checks the original local truncation error.
+
 Build docs
 ***********
 To build the documentation requires `Doxygen <https://www.doxygen.nl/download.html>`__ and Sphinx+Breathe+Exhale.

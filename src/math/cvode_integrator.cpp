@@ -2,6 +2,7 @@
 #include "cvode_integrator.hpp"
 
 #include <cvode/cvode.h>
+#include <cvode/cvode_proj.h>
 #include <nvector/nvector_parallel.h>
 #include <sunlinsol/sunlinsol_spgmr.h>
 
@@ -37,6 +38,7 @@ struct CvodeIntegrator::Impl
     void* memory{};
     Rates rates;
     LinearSolve solve;
+    Projection project;
     double time{}, max_step{};
     std::exception_ptr exception;
 
@@ -83,6 +85,12 @@ struct CvodeIntegrator::Impl
             });
     }
 
+    static int project_state(sunrealtype, N_Vector y, N_Vector correction, sunrealtype, N_Vector, void* data)
+    {
+        auto& self = *static_cast<Impl*>(data);
+        return self.invoke([&] { return self.project(local(y), local(correction)); });
+    }
+
     static int linear_solve(SUNLinearSolver solver, SUNMatrix, N_Vector x, N_Vector b, sunrealtype)
     {
         auto& self = *static_cast<Impl*>(solver->content);
@@ -105,7 +113,8 @@ struct CvodeIntegrator::Impl
     }
 };
 
-CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options, Rates rates, LinearSolve solve)
+CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options, Rates rates, LinearSolve solve,
+                                 Projection project)
     : impl(std::make_unique<Impl>())
 {
     if (!rates || !(options.absolute_tolerance > 0.) || !std::isfinite(options.absolute_tolerance) ||
@@ -117,6 +126,9 @@ CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options,
     s.comm = comm;
     s.rates = std::move(rates);
     s.solve = std::move(solve);
+    s.project = std::move(project);
+    if (s.project && options.nonnegative)
+        throw std::invalid_argument("Choose either CVODE constraints or a custom projection");
     const auto count = static_cast<unsigned long long>(initial.size());
     unsigned long long global_count = 0;
     MPI_Allreduce(&count, &global_count, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm);
@@ -143,6 +155,12 @@ CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options,
         // output vector here, before the first call to CVode.
         N_VConst(1., s.state);
         check(CVodeSetConstraints(s.memory, s.state), "CVodeSetConstraints");
+    }
+    if (s.project)
+    {
+        check(CVodeSetProjFn(s.memory, Impl::project_state), "CVodeSetProjFn");
+        // Keep the unprojected local truncation error in the BDF error test.
+        check(CVodeSetProjErrEst(s.memory, SUNFALSE), "CVodeSetProjErrEst");
     }
     if (s.solve)
     {
@@ -206,6 +224,8 @@ CvodeIntegrator::Statistics CvodeIntegrator::statistics() const
     check(CVodeGetNumErrTestFails(mem, &stats.error_failures), "CVodeGetNumErrTestFails");
     check(CVodeGetNonlinSolvStats(mem, &stats.nonlinear_iterations, &stats.nonlinear_failures),
           "CVodeGetNonlinSolvStats");
+    if (impl->project)
+        check(CVodeGetNumProjFails(mem, &stats.projection_failures), "CVodeGetNumProjFails");
     check(CVodeGetLastOrder(mem, &stats.last_order), "CVodeGetLastOrder");
     check(CVodeGetLastStep(mem, &stats.last_step), "CVodeGetLastStep");
     check(CVodeGetCurrentStep(mem, &stats.next_step), "CVodeGetCurrentStep");

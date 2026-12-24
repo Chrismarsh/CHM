@@ -65,6 +65,34 @@ void test_exchange(int rank, bool embedded)
     require(max_error < 2e-5 && imbalance < 1e-10, "Incorrect exchange or mass balance");
 }
 
+void test_projection(int rank)
+{
+    const std::array initial{1., 0.};
+    int calls = 0;
+    Solver integrator(
+        MPI_COMM_WORLD, initial, {1e-6, 1e-6, .2},
+        [](double, auto, auto f)
+        {
+            f[0] = 1.;
+            f[1] = -1.;
+        },
+        {},
+        [&](auto y, auto correction)
+        {
+            // A single rank requests a retry. On acceptance move the
+            // negative component back to zero while preserving the sum.
+            ++calls;
+            if (rank == 0 && calls == 1)
+                return false;
+            correction[0] = y[1];
+            correction[1] = -y[1];
+            return true;
+        });
+    const auto y = integrator.step();
+    require(calls >= 2 && integrator.statistics().projection_failures == 1, "Projection retry was not collective");
+    require(std::abs(y[0] - 1.) < 1e-14 && std::abs(y[1]) < 1e-14, "Incorrect projected state");
+}
+
 void test_empty_partition(int rank)
 {
     const std::vector<double> initial(rank == 0 ? 1 : 0, 2.);
@@ -121,6 +149,7 @@ int main(int argc, char** argv)
     {
         test_exchange(rank, false);
         test_exchange(rank, true);
+        test_projection(rank);
         test_empty_partition(rank);
         test_callback_failure(rank, false);
         test_callback_failure(rank, true);
