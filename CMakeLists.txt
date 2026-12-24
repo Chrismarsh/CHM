@@ -35,7 +35,6 @@ endif()
 
 # Options. Turn on with 'cmake -Dmyvarname=ON'.
 option(USE_MPI "Enable MPI"  ON )
-option(CHM_USE_SUNDIALS "Enable the distributed SUNDIALS CVODE integrator" OFF)
 option(USE_OMP "Enable OpenMP. Use MPI for better parallelism"  OFF )
 option(OMP_SAFE_EXCEPTION "Enables safe exception handling from within OMP regions." OFF)
 option(ENABLE_SAFE_CHECKS "Enable variable map checking. Runtime perf cost. Allows for ensuring a variable is indeed available to be lookedup." ON)

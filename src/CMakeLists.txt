@@ -170,10 +170,7 @@ set(EXT_TARGETS
 
 		CACHE INTERNAL "" FORCE)
 
-#handle the optionals
-if(CHM_USE_SUNDIALS)
-    add_subdirectory(math)
-endif()
+add_subdirectory(math)
 
 if(USE_OMP)
 	list( APPEND EXT_TARGETS OpenMP::OpenMP_CXX)
@@ -257,6 +254,7 @@ target_compile_features(CHM PRIVATE cxx_std_20)
 target_link_libraries(
 		CHM
 		CHMmath
+		chm_cvode
 		${EXT_TARGETS}
 		${THIRD_PARTY_TARGETS}
 		${THIRD_PARTY_TARGETS}
@@ -268,10 +266,6 @@ set_target_properties(CHM
 		UNITY_BUILD OFF
 		UNITY_BUILD_BATCH_SIZE 2
 		)
-
-if(CHM_USE_SUNDIALS)
-    target_link_libraries(CHM chm_cvode)
-endif()
 
 # Explicitly disable OpenMP on CHM if requested and supported.
 if(NOT USE_OMP AND CHM_HAS_FNO_OPENMP)
@@ -478,6 +472,7 @@ if (BUILD_TESTS)
 	target_link_libraries(
 			runUnitTests
 			CHMmath
+			chm_cvode
 			${EXT_TARGETS}
 			${GTEST_LINK}
 			${THIRD_PARTY_TARGETS}
@@ -487,10 +482,6 @@ if (BUILD_TESTS)
 			PROPERTIES
 			RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
 			)
-
-    if(CHM_USE_SUNDIALS)
-        target_link_libraries(runUnitTests chm_cvode)
-    endif()
 
 	add_test(NAME crocus_checkpoint COMMAND runUnitTests --gtest_filter=Crocus.*)
 	add_test(NAME snowpack_transport COMMAND runUnitTests --gtest_filter=SnowpackTransport.*)

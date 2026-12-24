@@ -158,6 +158,9 @@ Ensure the environment is correctly setup
    module load jemalloc/5.3.0
    module load cmake
 
+Also load or install a compatible MPI build of SUNDIALS as described in
+`SUNDIALS integration`_ below.
+
 Optionally you can save this with ``module save chm``.
 
 
@@ -277,29 +280,24 @@ Generally not needed for developemnt.
 
 ``make install``/``ninja install``
 
-Optional SUNDIALS integration
-******************************
+SUNDIALS integration
+********************
 
-To enable the distributed CVODE integrator, export ``CHM_USE_SUNDIALS=ON`` before
-concretizing the repository's Spack environment. Keep it set when working with
-that environment. Enable the corresponding CMake option explicitly. For example,
+CHM requires double precision SUNDIALS 7 with CVODE, parallel vectors and
+SPGMR built with the same MPI as CHM. The repository's Spack environment
+includes these dependencies. If you work directly in the checkout, run
+``spack -e . concretize`` and ``spack -e . install`` before reconfiguring CHM.
+For an existing named environment, first copy the SUNDIALS spec from
+``spack.yaml`` into that environment, then concretize and install there.
+For an external installation, add its prefix to ``CMAKE_PREFIX_PATH``.
+
+The integrator tests can run independently of CHM's other dependencies.
 
 .. code-block:: bash
 
-   export CHM_USE_SUNDIALS=ON
-   spack -e . concretize
-   spack -e . install
-   # With the CHM build dependencies on CMAKE_PREFIX_PATH
-   cmake -S . -B build -DCHM_USE_SUNDIALS=ON -DBUILD_TESTS=ON
-   cmake --build build --target test_cvode
-   ctest --test-dir build -R cvode_mpi --output-on-failure
-
-An external installation needs double precision SUNDIALS 7, CVODE, parallel
-vectors and SPGMR built with the same MPI as CHM. Pass its prefix through
-``CMAKE_PREFIX_PATH`` if necessary. No SUNDIALS dependency is required in
-the default build. To run just the integrator tests without CHM's other
-dependencies, configure ``cmake -S src/math -B build-cvode``, build that
-directory, and run ``ctest --test-dir build-cvode --output-on-failure``.
+   cmake -S src/math -B build-cvode
+   cmake --build build-cvode
+   ctest --test-dir build-cvode --output-on-failure
 
 The C++ interface in ``src/math/cvode_integrator.hpp`` takes local, owned
 state in MPI rank order. A module provides its rates and handles its own

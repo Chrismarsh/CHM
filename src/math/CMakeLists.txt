@@ -12,7 +12,6 @@ endif()
 find_package(SUNDIALS 7.0 CONFIG REQUIRED COMPONENTS cvode nvecparallel sunlinsolspgmr)
 add_library(chm_cvode STATIC cvode_integrator.cpp)
 target_compile_features(chm_cvode PUBLIC cxx_std_20)
-target_compile_definitions(chm_cvode PUBLIC CHM_USE_SUNDIALS)
 target_include_directories(chm_cvode PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(chm_cvode PUBLIC MPI::MPI_CXX SUNDIALS::cvode
                                        SUNDIALS::nvecparallel SUNDIALS::sunlinsolspgmr)
