@@ -167,7 +167,11 @@ void snowslide_pde::init(mesh& domain)
     }
     // Build every stencil using the owner's water mask, including across a partition.
     domain->ghost_neighbors_communicate_variable(mobile_key);
-    bool invalid = false;
+    // Preserve the values at the failing check. In particular, a ghost's
+    // index in surfaces is local to this rank and is not its mesh ID.
+    constexpr size_t max_examples = 20;
+    size_t invalid_count = 0;
+    std::vector<std::string> examples;
     min_land_area = std::numeric_limits<double>::infinity();
     for (size_t i = 0; i < count; ++i)
     {
@@ -180,26 +184,54 @@ void snowslide_pde::init(mesh& domain)
         if (!c.water)
             min_land_area = std::min(min_land_area, c.area);
         c.vegetation = 0.0;
+        const char* holding_source = "none";
         if (!c.water && profile == snowslide::Profile::bernhardt_schulz)
         {
             const auto landcover = f->has_parameter("landcover"_s)
                                        ? "landcover." + std::to_string(static_cast<int>(f->parameter("landcover"_s)))
                                        : std::string{};
             if (f->has_parameter("snow_holding_depth"_s))
+            {
                 c.vegetation = f->parameter("snow_holding_depth"_s);
+                holding_source = "face.snow_holding_depth";
+            }
             else if (auto value = global_param->parameters.get_optional<double>(landcover + ".snow_holding_depth"))
+            {
                 c.vegetation = *value;
+                holding_source = "landcover.snow_holding_depth";
+            }
             else if (f->has_parameter("CanopyHeight"_s))
+            {
                 c.vegetation = f->parameter("CanopyHeight"_s);
+                holding_source = "face.CanopyHeight";
+            }
             else if (!landcover.empty())
+            {
                 c.vegetation = global_param->parameters.get(landcover + ".CanopyHeight", 0.0);
+                holding_source = "landcover.CanopyHeight";
+            }
         }
         else if (!c.water && f->has_vegetation())
+        {
             c.vegetation = f->veg_attribute("CanopyHeight");
+            holding_source = f->has_parameter("CanopyHeight"_s) ? "face.CanopyHeight" : "landcover.CanopyHeight";
+        }
         c.outlet = f->has_parameter("snowslide_outlet"_s) && f->parameter("snowslide_outlet"_s) > 0;
-        invalid |= !(c.area > 0 && std::isfinite(c.area) && std::isfinite(c.slope) && c.vegetation >= 0 &&
-                     std::isfinite(c.vegetation)) ||
-                   (geographic && !f->has_parameter("area"_s));
+        const char* failed = nullptr;
+        if (!(c.area > 0.) || !std::isfinite(c.area))
+            failed = "area";
+        else if (!std::isfinite(c.slope))
+            failed = "slope";
+        else if (!(c.vegetation >= 0.) || !std::isfinite(c.vegetation))
+            failed = "holding_depth";
+        else if (geographic && !f->has_parameter("area"_s))
+            failed = "missing_geographic_area";
+        if (failed && invalid_count++ < max_examples)
+            examples.push_back(fmt::format(
+                "check={} local_face={} gid={} water={} area={:.17g} has_area={} slope={:.17g} vegetation={:.17g} "
+                "source={} centre=({:.17g},{:.17g},{:.17g})",
+                failed, i, f->cell_global_id, c.water, c.area, f->has_parameter("area"_s), c.slope, c.vegetation,
+                holding_source, f->center().x(), f->center().y(), c.bed));
         double xx = 0., xy = 0., yy = 0.;
         for (int j = 0; j < 3; ++j)
         {
@@ -215,16 +247,32 @@ void snowslide_pde::init(mesh& domain)
                                           : XY{(to_a.x + to_b.x) * 0.5, (to_a.y + to_b.y) * 0.5};
             auto& e = c.edges[j];
             const double length = std::hypot(tangent.x, tangent.y);
-            XY normal{tangent.y / length, -tangent.x / length};
-            if (normal.x * delta.x + normal.y * delta.y < 0)
-                normal = {-normal.x, -normal.y};
+            // Do not divide through a collapsed edge while collecting errors.
+            const bool valid_length = length > 0. && std::isfinite(length);
+            XY normal{};
+            if (valid_length)
+            {
+                normal = {tangent.y / length, -tangent.x / length};
+                if (normal.x * delta.x + normal.y * delta.y < 0)
+                    normal = {-normal.x, -normal.y};
+            }
             e.nx = normal.x;
             e.ny = normal.y;
             e.mid_x = 0.5 * (to_a.x + to_b.x);
             e.mid_y = 0.5 * (to_a.y + to_b.y);
             e.normal_distance = normal.x * delta.x + normal.y * delta.y;
             e.distance = std::hypot(delta.x, delta.y);
-            invalid |= !(e.normal_distance > 0 && std::isfinite(e.normal_distance));
+            if (!valid_length || !(e.normal_distance > 0.) || !std::isfinite(e.normal_distance))
+            {
+                if (invalid_count++ < max_examples)
+                    examples.push_back(fmt::format(
+                        "check={} local_face={} gid={} edge={} neighbour_gid={} ghost={} length={:.17g} "
+                        "normal_distance={:.17g} delta=({:.17g},{:.17g}) a=({:.17g},{:.17g}) b=({:.17g},{:.17g})",
+                        valid_length ? "normal_distance" : "edge_length", i, f->cell_global_id, j,
+                        n != nullptr ? std::to_string(n->cell_global_id) : "exterior", n != nullptr && n->is_ghost,
+                        length, e.normal_distance, delta.x, delta.y, a.x(), a.y(), b.x(), b.y()));
+                continue;
+            }
             // The head drop divided by normal_distance gives a grade (m/m). The shared edge
             // length integrates the flux across the boundary. The same mobility length applies
             // on both sides of a coarse-to-fine transition.
@@ -302,8 +350,26 @@ void snowslide_pde::init(mesh& domain)
         (*f)["avalanche_release_swe"_s] = (*f)["avalanche_deposit_swe"_s] = 0.;
         (*f)["avalanche_deposit_density"_s] = deposit_density;
     }
-    if (global_max(domain, invalid) > 0)
-        CHM_THROW_EXCEPTION(module_error, "Invalid snowslide_pde mesh geometry or holding depth");
+    // One reduction on the valid path. On failure, finish the same collectives
+    // everywhere and include the first bad rank's example in rank zero's exception.
+    const auto& comm = domain->_comm_world;
+    const int first_bad_rank =
+        boost::mpi::all_reduce(comm, examples.empty() ? comm.size() : comm.rank(), boost::mpi::minimum<int>());
+    if (first_bad_rank < comm.size())
+    {
+        std::string first;
+        if (!examples.empty())
+        {
+            const auto context =
+                fmt::format("rank={} geographic={} local_faces={} min_land_area={:.17g} invalid_checks={}", comm.rank(),
+                            geographic, count, min_land_area, invalid_count);
+            for (const auto& example : examples)
+                SPDLOG_ERROR("[snowslide_pde] init {} {}", context, example);
+            first = context + " " + examples.front();
+        }
+        boost::mpi::broadcast(comm, first, first_bad_rank);
+        CHM_THROW_EXCEPTION(module_error, "Invalid snowslide_pde mesh geometry or holding depth. " + first);
+    }
     // The runtime fit to total head already includes the bed. Store measured minus fitted
     // tangential bed relief here. Adding that difference at the edge uses the vertex elevations
     // for terrain while allowing the fitted snow-thickness gradient to evolve.

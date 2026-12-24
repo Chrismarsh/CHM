@@ -933,6 +933,62 @@ pt::ptree fan_spec()
     return spec;
 }
 
+TEST(SnowSlideEvent, InitIdentifiesInvalidFacesAndEdgesOnEveryRank)
+{
+    const boost::mpi::communicator comm;
+    if (comm.size() > 4)
+        GTEST_SKIP() << "The fixture has four faces";
+    // Face 3 belongs to the last rank. Its details must also reach rank zero,
+    // even if all of rank zero's own checks passed.
+    const auto owner = "rank=" + std::to_string(comm.size() - 1);
+    const auto check = [&](pt::ptree spec, std::initializer_list<std::string> expected)
+    {
+        auto fan = std::make_shared<FanMesh>();
+        fan->from_json(spec);
+        mesh domain = fan;
+        config_file cfg;
+        cfg.put("release_profile", "chm_vionnet_2021");
+        snowslide_pde slide(cfg);
+        slide.global_param = std::make_shared<global>();
+        std::set<std::string> variables;
+        for (const auto& v : *slide.provides())
+            variables.insert(v.name);
+        fan->init_timeseries(variables);
+        fan->distribute();
+        try
+        {
+            slide.init(domain);
+            FAIL() << "Accepted invalid mesh";
+        }
+        catch (const module_error& e)
+        {
+            const auto message = boost::diagnostic_information(e);
+            for (const auto& field : expected)
+                EXPECT_NE(message.find(field), std::string::npos) << field << " missing from " << message;
+        }
+    };
+
+    auto spec = fan_spec();
+    spec.put_child("parameters.CanopyHeight", spec.get_child("parameters.snowslide_outlet"));
+    spec.get_child("parameters.CanopyHeight").back().second.put_value(-1.25);
+    check(spec, {owner, "gid=3", "check=holding_depth", "vegetation=-1.25", "source=face.CanopyHeight"});
+
+    // Incorrectly pair two horizontal exterior edges. Their centres are
+    // separated along the edge but the normal distance is zero. Keep the
+    // neighbour table reciprocal so the MPI halo exchange still completes.
+    spec = graded_fan({0, 10, 20}, 1, 10);
+    auto& neighbours = spec.get_child("mesh.neigh");
+    std::next(neighbours.begin())->second.front().second.put_value(3);
+    neighbours.back().second.front().second.put_value(1);
+    check(spec, {"check=normal_distance", "gid=1 edge=0 neighbour_gid=3", "length=10",
+                 comm.size() > 1 ? "ghost=true" : "ghost=false"});
+
+    // The geometric area can be positive but in square degrees.
+    spec = fan_spec();
+    spec.put("mesh.is_geographic", 1);
+    check(spec, {"rank=0", "geographic=true", "check=missing_geographic_area", "has_area=false"});
+}
+
 using ConfigChanges = std::initializer_list<std::pair<const char*, const char*>>;
 template <typename SnowField>
 void compare_event_runs(pt::ptree spec, config_file cfg, SnowField snow_swe, bool outlet, double deposit_tolerance,
