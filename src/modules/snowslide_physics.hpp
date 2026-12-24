@@ -16,18 +16,18 @@ enum class Profile
     chm_vionnet
 };
 
-// run() calls this after at least 90% of the release has settled or exited. A configured
-// tail ceiling stays fixed. The automatic ceiling can rise when an accepted interval reaches
-// it and its error estimate permits growth. The proposed larger step still undergoes the
-// full-step versus two-half-step check. Limit the doubling to the range of double.
-inline double tail_step_ceiling(double current, double accepted_step, double growth, std::optional<double> configured)
+// Once 90% of the release has settled or exited, CVODE may take longer steps.
+// In automatic mode, start at 1024 and only double after both the accepted
+// step and the next proposal reach the ceiling. CVODE tests each larger step.
+inline double tail_step_ceiling(double current, bool capped, std::optional<double> configured)
 {
     if (configured)
         return *configured;
-    const double ceiling = std::max(1024., current);
-    if (accepted_step == ceiling && growth > 1.)
-        return ceiling + std::min(ceiling, std::numeric_limits<double>::max() - ceiling);
-    return ceiling;
+    if (current < 1024.)
+        return 1024.;
+    if (capped)
+        return current + std::min(current, std::numeric_limits<double>::max() - current);
+    return current;
 }
 
 // Metres of vertical snow depth digitized every 5 degrees from Bernhardt & Schulz
@@ -106,40 +106,6 @@ inline Release release(Profile profile, double radians, double vegetation, doubl
             paper ? capacity / normal_density : normal_cap};
 }
 
-// Allocate a share of the trial's mass budget per unit plan area (mm SWE).
-// The fraction is common to all faces, so larger triangles get their share through area.
-inline double tail_face_tolerance(double mobile, double fraction, double floor, double ceiling)
-{
-    return std::clamp(mobile * fraction, floor, ceiling);
-}
-
-// SWE (mm) that a full step would deposit while two half-steps return
-// the face to its starting partition. Require the discrepancy to be a
-// local exchange between m and D, within the implicit balance tolerance.
-// This estimate is only for choosing the next interval. Never debit it
-// from the mobile inventory or credit it to the stopping criterion.
-inline double reversed_exchange(double initial, double coarse, double fine, double coarse_deposit_change,
-                                double fine_deposit_change, double tolerance)
-{
-    const double split = fine - coarse;
-    if (split <= tolerance || std::abs(fine - initial) > tolerance || std::abs(fine_deposit_change) > tolerance ||
-        std::abs(coarse_deposit_change - (initial - coarse)) > tolerance)
-        return 0.;
-    return split;
-}
-
-// The conservative SWE after transport is trial - residual. A relaxed mass-balance
-// tolerance must still detect a negative value before the final positivity clamp.
-// Both terms have SWE units. The caller scales the undershoot so one global maximum
-// can enforce the balance and positivity tolerances on every rank. For a mass-weighted tail
-// solve, balance_weight is the common ceiling divided by this face's allowed balance defect.
-inline double transport_defect(double trial, double residual, double undershoot_weight, double balance_weight = 1.)
-{
-    if (!std::isfinite(residual))
-        return std::numeric_limits<double>::infinity();
-    return std::max(std::abs(residual) * balance_weight, (residual - trial) * undershoot_weight);
-}
-
 struct LimitedDrop
 {
     double value;      // signed normal drop (m)
@@ -215,7 +181,7 @@ struct Flux
 
 // Across this edge the SWE flux is positive out of i. Transmissibility times head drop is swept
 // plan area per unit event time. Its sign selects the donor. The bounded ratio of edge
-// SWE to donor mean is held fixed within this substep, including through a flux reversal.
+// SWE to donor mean is refreshed with the state and held fixed for the Jacobian.
 inline Flux edge_flux(double mi, double mj, double head_drop, double transmissibility, double mobile_density,
                       double own_scale, double peer_scale, double drop_derivative = 1.)
 {
@@ -262,28 +228,8 @@ inline void limit_release(Release& source, double intact_vertical, double downhi
     source.capacity_left = 0.;
 }
 
-// Bound the SWE (kg/m²) that can return to flow through one land exit in this
-// interval. Both the rate and the depth limit need a usable exit on this edge.
-inline double remobilization_limit(double relief, double uncovered, double distance, double relaxed_scale,
-                                   double deposit_per_vertical_metre, double mobile_density)
-{
-    const double accessible = std::max(0., std::min(relief, uncovered));
-    const double relaxed = relaxed_scale * (accessible / distance);
-    // Lifting x mm changes the head by x (1/rho_m - 1/(rho_d cos(theta))).
-    // When that lowers the surface, do not lift more than the exposed
-    // thickness. On a skew pair the centres can be metres apart in elevation
-    // along the shared edge, with only millimetres of relief across it.
-    // Use the same corrected, limited drop that actually drives outward flow.
-    if (deposit_per_vertical_metre < mobile_density)
-        return std::min(relaxed, deposit_per_vertical_metre * accessible);
-    return relaxed;
-}
-
-// In continuous event time the geometric bound on *one lift* is not
-// a rate. For accessible depth a the discrete limit on a steep face is
-// min((1-exp(-h)) rho_m L a / distance, rho_d cos(slope) a). Divide
-// by h and take h -> 0. The instantaneous exit is re-evaluated on the
-// coupled live surface, so entrainment stops when the aperture closes.
+// Fresh deposits can return to flow only through an open exit. Re-evaluate
+// its aperture on the live surface so entrainment stops when the exit closes.
 inline double remobilization_rate(double relief, double uncovered, double distance, double scale)
 {
     return scale * (std::max(0., std::min(relief, uncovered)) / distance);
@@ -294,9 +240,13 @@ struct ExchangeRate
     double rate, d_mobile, d_deposit;
 };
 
-// Signed deposition in mm SWE per unit of event time (tau = 1). Only
-// fresh deposits can supply a negative rate. Derivatives freeze the
-// exposure and aperture for the approximate Newton matrix.
+// Signed deposition in mm SWE per unit of event time (tau = 1). Only this
+// event's mobile SWE m and fresh deposits D exchange mass. The protected
+// column affects the surface head but cannot supply additional snow.
+// The mobile target is min(max(m + D - capacity, 0), exposure). Limit
+// entrainment to the exposed part of the deposit. Writing the storage
+// term as capacity - D avoids cancellation for a large mobile layer.
+// These partial derivatives hold the exposure and aperture fixed.
 inline ExchangeRate exchange_rate(double mobile, double deposited, double capacity, double exposure, double lift)
 {
     const double room = capacity - deposited;
@@ -307,22 +257,5 @@ inline ExchangeRate exchange_rate(double mobile, double deposited, double capaci
     if (mobile - exposure >= room)
         return {mobile - exposure, 1., 0.};
     return {room, 0., -1.};
-}
-
-// Only mobile SWE m and this event's deposit D participate in exchange. C is
-// the fixed room left after the initial release. The retained column, including
-// sheltered excess, contributes to head but cannot supply additional mass.
-//
-// The mobile target is min(max(m + D - C, 0), exposure). When that would
-// entrain fresh snow, limit the increase to the exposed part of the deposit.
-// The exit limit already includes the relaxation fraction for this interval.
-// Evaluate m minus the target using C - D to avoid subtracting two large,
-// nearly equal mobile amounts. The signed change lies in [-D, m], even on
-// dry faces and faces with unlimited storage.
-inline double deposit_change(double mobile, double deposited, double capacity, double exposure,
-                             double max_remobilization, double fraction)
-{
-    const double storage_gap = std::min(mobile, capacity - deposited);
-    return std::max(fraction * std::max(mobile - exposure, storage_gap), -max_remobilization);
 }
 } // namespace snowslide
