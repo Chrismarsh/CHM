@@ -277,6 +277,40 @@ Generally not needed for developemnt.
 
 ``make install``/``ninja install``
 
+Optional SUNDIALS integration
+******************************
+
+To enable the distributed CVODE integrator, export ``CHM_USE_SUNDIALS=ON`` before
+concretizing the repository's Spack environment. Keep it set when working with
+that environment. Enable the corresponding CMake option explicitly. For example,
+
+.. code-block:: bash
+
+   export CHM_USE_SUNDIALS=ON
+   spack -e . concretize
+   spack -e . install
+   # With the CHM build dependencies on CMAKE_PREFIX_PATH
+   cmake -S . -B build -DCHM_USE_SUNDIALS=ON -DBUILD_TESTS=ON
+   cmake --build build --target test_cvode
+   ctest --test-dir build -R cvode_mpi --output-on-failure
+
+An external installation needs double precision SUNDIALS 7, CVODE, parallel
+vectors and SPGMR built with the same MPI as CHM. Pass its prefix through
+``CMAKE_PREFIX_PATH`` if necessary. No SUNDIALS dependency is required in
+the default build. To run just the integrator tests without CHM's other
+dependencies, configure ``cmake -S src/math -B build-cvode``, build that
+directory, and run ``ctest --test-dir build-cvode --output-on-failure``.
+
+The C++ interface in ``src/math/cvode_integrator.hpp`` takes local, owned
+state in MPI rank order. A module provides its rates and handles its own
+ghost exchanges. It can supply a linear solve for the shifted Newton system
+:math:`(I-\\gamma J)x=b` in its own storage, for example a Tpetra matrix
+with Belos and Ifpack2. The parallel SUNDIALS vector and the sparse solver
+do not have to use the same global index type. In the absence of a custom
+solve the integrator uses SUNDIALS' matrix-free GMRES. All ranks, including
+empty partitions, must call the integrator together and use a common stopping
+decision. The integrator returns after each accepted step.
+
 Build docs
 ***********
 To build the documentation requires `Doxygen <https://www.doxygen.nl/download.html>`__ and Sphinx+Breathe+Exhale.

@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// This small MPI executable also runs outside a CHM build.
+#include "cvode_integrator.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace
+{
+using Solver = math::CvodeIntegrator;
+
+void require(bool condition, const char* failure)
+{
+    if (!condition)
+        throw std::runtime_error(failure);
+}
+
+void test_exchange(int rank, bool embedded)
+{
+    // Each rank owns a different amount. The transfer is conservative and
+    // has an analytic solution that can be evaluated at CVODE's actual times.
+    const std::array initial{10. * (rank + 1), 0.};
+    const double k = 1. + rank;
+    int calls = 0;
+    Solver::LinearSolve solve;
+    if (embedded)
+        solve = [&](double gamma, auto y, auto b, auto x)
+        {
+            ++calls;
+            require(y.size() == initial.size(), "Wrong local solve size");
+            x[0] = b[0] / (1. + gamma * k);
+            x[1] = b[1] + gamma * k * x[0];
+            return true;
+        };
+
+    Solver integrator(
+        MPI_COMM_WORLD, initial, {1e-9, 1e-7, .1, 2, true},
+        [k](double, auto y, auto f)
+        {
+            f[0] = -k * y[0];
+            f[1] = -f[0];
+        },
+        solve);
+    long steps = 0;
+    double max_error = 0., imbalance = 0.;
+    while (integrator.time() < 1. && steps < 10000)
+    {
+        const auto y = integrator.step();
+        ++steps;
+        max_error = std::max(max_error, std::abs(y[0] / initial[0] - std::exp(-k * integrator.time())));
+        imbalance = std::max(imbalance, std::abs(y[0] + y[1] - initial[0]));
+    }
+    const auto stats = integrator.statistics();
+    const double before = integrator.time();
+    integrator.set_max_step(1e-5);
+    integrator.step();
+    require(integrator.time() > before && integrator.time() <= before + 1.001e-5, "Ignored new ceiling");
+    require(steps < 10000 && steps == stats.steps && stats.last_order == 2, "Unexpected BDF step statistics");
+    require(!embedded || calls > 0, "No application linear solves");
+    require(max_error < 2e-5 && imbalance < 1e-10, "Incorrect exchange or mass balance");
+}
+
+void test_empty_partition(int rank)
+{
+    const std::vector<double> initial(rank == 0 ? 1 : 0, 2.);
+    Solver integrator(MPI_COMM_WORLD, initial, {1e-8, 1e-6, .2},
+                      [](double, auto, auto f)
+                      {
+                          for (double& value : f)
+                              value = 1.;
+                      });
+    const auto y = integrator.step();
+    require(y.size() == initial.size(), "An empty rank acquired state");
+    require(y.empty() || std::abs(y.front() - (2. + integrator.time())) < 1e-12, "Lost constant source");
+}
+
+void test_callback_failure(int rank, bool embedded)
+{
+    const std::array initial{1.};
+    Solver::LinearSolve solve;
+    if (embedded)
+        solve = [rank](double, auto, auto, auto) -> bool
+        {
+            if (rank == 0)
+                throw std::runtime_error("Invalid forcing");
+            return true;
+        };
+    Solver integrator(
+        MPI_COMM_WORLD, initial, {1e-8, 1e-6, 1.},
+        [rank, embedded](double, auto y, auto f)
+        {
+            if (!embedded && rank == 0)
+                throw std::runtime_error("Invalid forcing");
+            f[0] = -y[0];
+        },
+        solve);
+    try
+    {
+        integrator.step();
+    }
+    catch (const std::runtime_error& e)
+    {
+        require(rank != 0 || std::string(e.what()) == "Invalid forcing", "Lost original exception");
+        return;
+    }
+    throw std::runtime_error("Callback failure did not reach all ranks");
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+    MPI_Init(&argc, &argv);
+    int rank;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    try
+    {
+        test_exchange(rank, false);
+        test_exchange(rank, true);
+        test_empty_partition(rank);
+        test_callback_failure(rank, false);
+        test_callback_failure(rank, true);
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "Rank " << rank << " failed CVODE tests, " << e.what() << '\n';
+        MPI_Abort(MPI_COMM_WORLD, 1);
+        return 1;
+    }
+    MPI_Finalize();
+}

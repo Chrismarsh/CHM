@@ -8,7 +8,12 @@ spack:
       when: '"darwin" in platform'
     - tbb: [ "intel-oneapi-tbb" ]
       when: '"linux" in platform'
+    # Export CHM_USE_SUNDIALS=ON before concretizing for a -DCHM_USE_SUNDIALS=ON build.
+    - cvode: []
+    - cvode: ["sundials@7: +CVODE +mpi +int64 precision=double ~examples ~examples-install"]
+      when: 'env.get("CHM_USE_SUNDIALS") == "ON"'
   specs:
+    - $cvode
     - "boost@1.85.0: +system+filesystem+date_time+thread+chrono+regex+iostreams+program_options+mpi+serialization~python"
     - "cgal@6: ~gmp"
     - "hdf5 +cxx"
