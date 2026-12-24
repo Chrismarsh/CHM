@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "cvode_integrator.hpp"
+
+#include <cvode/cvode.h>
+#include <cvode/cvode_proj.h>
+#include <nvector/nvector_parallel.h>
+#include <sunlinsol/sunlinsol_spgmr.h>
+
+#include <algorithm>
+#include <cmath>
+#include <exception>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
+
+namespace math
+{
+namespace
+{
+static_assert(std::is_same_v<sunrealtype, double>, "CHM requires a double precision SUNDIALS build");
+
+void check(int code, const char* operation)
+{
+    if (code != SUN_SUCCESS)
+        throw std::runtime_error(std::string(operation) + " failed with code " + std::to_string(code));
+}
+
+std::span<double> local(N_Vector v) { return {NV_DATA_P(v), static_cast<size_t>(NV_LOCLENGTH_P(v))}; }
+} // namespace
+
+struct CvodeIntegrator::Impl
+{
+    MPI_Comm comm;
+    SUNContext context{};
+    N_Vector state{};
+    SUNLinearSolver linear{};
+    void* memory{};
+    Rates rates;
+    LinearSolve solve;
+    Projection project;
+    double time{}, max_step{};
+    std::exception_ptr exception;
+
+    ~Impl()
+    {
+        if (memory)
+            CVodeFree(&memory);
+        if (linear)
+            SUNLinSolFree(linear);
+        if (state)
+            N_VDestroy(state);
+        if (context)
+            SUNContext_Free(&context);
+    }
+
+    // No exception may cross the C API. Agree on retry/failure even if just
+    // one rank rejects the solve. Collective callbacks must finish their own
+    // communication before reporting a rank-local error.
+    template <typename Function> int invoke(Function&& callback)
+    {
+        int status = 0;
+        try
+        {
+            if (!callback())
+                status = 1;
+        }
+        catch (...)
+        {
+            exception = std::current_exception();
+            status = 2;
+        }
+        MPI_Allreduce(MPI_IN_PLACE, &status, 1, MPI_INT, MPI_MAX, comm);
+        return status == 2 ? -1 : status;
+    }
+
+    static int rhs(sunrealtype t, N_Vector y, N_Vector dy, void* data)
+    {
+        auto& self = *static_cast<Impl*>(data);
+        return self.invoke(
+            [&]
+            {
+                self.rates(t, local(y), local(dy));
+                return true;
+            });
+    }
+
+    static int project_state(sunrealtype, N_Vector y, N_Vector correction, sunrealtype, N_Vector, void* data)
+    {
+        auto& self = *static_cast<Impl*>(data);
+        return self.invoke([&] { return self.project(local(y), local(correction)); });
+    }
+
+    static int linear_solve(SUNLinearSolver solver, SUNMatrix, N_Vector x, N_Vector b, sunrealtype)
+    {
+        auto& self = *static_cast<Impl*>(solver->content);
+        const int status = self.invoke(
+            [&]
+            {
+                // gamma changes with both the interval and BDF order. Using h here
+                // would give the wrong Newton matrix as soon as CVODE changes order.
+                sunrealtype t, gamma, rl1;
+                N_Vector predictor, y, fy, zn1;
+                void* user;
+                check(CVodeGetNonlinearSystemData(self.memory, &t, &predictor, &y, &fy, &gamma, &rl1, &zn1, &user),
+                      "CVodeGetNonlinearSystemData");
+                return self.solve(gamma, local(y), local(b), local(x));
+            });
+        // CVODE recognises a specific set of linear solver failure codes.
+        if (status < 0)
+            return SUN_ERR_EXT_FAIL;
+        return status > 0 ? SUNLS_CONV_FAIL : SUN_SUCCESS;
+    }
+};
+
+CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options, Rates rates, LinearSolve solve,
+                                 Projection project)
+    : impl(std::make_unique<Impl>())
+{
+    if (!rates || !(options.absolute_tolerance > 0.) || !std::isfinite(options.absolute_tolerance) ||
+        !(options.relative_tolerance >= 0.) || !std::isfinite(options.relative_tolerance) || options.max_order < 1 ||
+        options.max_order > 5)
+        throw std::invalid_argument("Invalid CVODE options or missing rate function");
+
+    auto& s = *impl;
+    s.comm = comm;
+    s.rates = std::move(rates);
+    s.solve = std::move(solve);
+    s.project = std::move(project);
+    if (s.project && options.nonnegative)
+        throw std::invalid_argument("Choose either CVODE constraints or a custom projection");
+    const auto count = static_cast<unsigned long long>(initial.size());
+    unsigned long long global_count = 0;
+    MPI_Allreduce(&count, &global_count, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm);
+    if (!global_count || !std::in_range<sunindextype>(global_count))
+        throw std::invalid_argument("Invalid CVODE global vector length");
+
+    check(SUNContext_Create(comm, &s.context), "SUNContext_Create");
+    s.state =
+        N_VNew_Parallel(comm, static_cast<sunindextype>(count), static_cast<sunindextype>(global_count), s.context);
+    if (!s.state)
+        throw std::bad_alloc();
+    std::copy(initial.begin(), initial.end(), local(s.state).begin());
+    s.memory = CVodeCreate(CV_BDF, s.context);
+    if (!s.memory)
+        throw std::bad_alloc();
+    check(CVodeInit(s.memory, Impl::rhs, 0., s.state), "CVodeInit");
+    check(CVodeSetUserData(s.memory, &s), "CVodeSetUserData");
+    check(CVodeSStolerances(s.memory, options.relative_tolerance, options.absolute_tolerance), "CVodeSStolerances");
+    check(CVodeSetMaxOrd(s.memory, options.max_order), "CVodeSetMaxOrd");
+    set_max_step(options.max_step);
+    if (options.nonnegative)
+    {
+        // Both CVodeInit and CVodeSetConstraints copy their input. Reuse the
+        // output vector here, before the first call to CVode.
+        N_VConst(1., s.state);
+        check(CVodeSetConstraints(s.memory, s.state), "CVodeSetConstraints");
+    }
+    if (s.project)
+    {
+        check(CVodeSetProjFn(s.memory, Impl::project_state), "CVodeSetProjFn");
+        // Keep the unprojected local truncation error in the BDF error test.
+        check(CVodeSetProjErrEst(s.memory, SUNFALSE), "CVodeSetProjErrEst");
+    }
+    if (s.solve)
+    {
+        s.linear = SUNLinSolNewEmpty(s.context);
+        if (!s.linear)
+            throw std::bad_alloc();
+        s.linear->content = &s;
+        s.linear->ops->gettype = [](SUNLinearSolver) { return SUNLINEARSOLVER_MATRIX_EMBEDDED; };
+        s.linear->ops->solve = Impl::linear_solve;
+        s.linear->ops->free = [](SUNLinearSolver solver) -> SUNErrCode
+        {
+            solver->content = nullptr; // Impl owns the callback context.
+            SUNLinSolFreeEmpty(solver);
+            return SUN_SUCCESS;
+        };
+    }
+    else
+        s.linear = SUNLinSol_SPGMR(s.state, SUN_PREC_NONE, 0, s.context);
+    if (!s.linear)
+        throw std::bad_alloc();
+    check(CVodeSetLinearSolver(s.memory, s.linear, nullptr), "CVodeSetLinearSolver");
+}
+
+CvodeIntegrator::~CvodeIntegrator() = default;
+
+CvodeIntegrator::Values CvodeIntegrator::step()
+{
+    // In one-step mode tout sets only the initial direction and time scale.
+    auto& s = *impl;
+    const double horizon = s.time + s.max_step;
+    if (!(horizon > s.time))
+        throw std::runtime_error("CVODE interval too small to advance time");
+    const int result = CVode(s.memory, horizon, s.state, &s.time, CV_ONE_STEP);
+    if (s.exception)
+        std::rethrow_exception(s.exception);
+    if (result != CV_TSTOP_RETURN)
+        check(result, "CVode");
+    return local(s.state);
+}
+
+double CvodeIntegrator::time() const { return impl->time; }
+
+void CvodeIntegrator::set_max_step(double limit)
+{
+    if (!(limit > 0.) || !std::isfinite(limit))
+        throw std::invalid_argument("CVODE max_step must be finite and positive");
+    // CVodeSetMaxStep alone does not shorten an already proposed step.
+    // Enforce a lowered ceiling immediately, even after a long interval.
+    if (impl->time > 0. && limit < impl->max_step)
+        check(CVodeSetStopTime(impl->memory, impl->time + limit), "CVodeSetStopTime");
+    impl->max_step = limit;
+    check(CVodeSetMaxStep(impl->memory, limit), "CVodeSetMaxStep");
+}
+
+CvodeIntegrator::Statistics CvodeIntegrator::statistics() const
+{
+    Statistics stats;
+    auto mem = impl->memory;
+    check(CVodeGetNumSteps(mem, &stats.steps), "CVodeGetNumSteps");
+    check(CVodeGetNumRhsEvals(mem, &stats.rhs_evaluations), "CVodeGetNumRhsEvals");
+    check(CVodeGetNumErrTestFails(mem, &stats.error_failures), "CVodeGetNumErrTestFails");
+    check(CVodeGetNonlinSolvStats(mem, &stats.nonlinear_iterations, &stats.nonlinear_failures),
+          "CVodeGetNonlinSolvStats");
+    if (impl->project)
+        check(CVodeGetNumProjFails(mem, &stats.projection_failures), "CVodeGetNumProjFails");
+    check(CVodeGetLastOrder(mem, &stats.last_order), "CVodeGetLastOrder");
+    check(CVodeGetLastStep(mem, &stats.last_step), "CVodeGetLastStep");
+    check(CVodeGetCurrentStep(mem, &stats.next_step), "CVodeGetCurrentStep");
+    return stats;
+}
+} // namespace math

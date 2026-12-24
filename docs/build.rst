@@ -158,6 +158,9 @@ Ensure the environment is correctly setup
    module load jemalloc/5.3.0
    module load cmake
 
+Also load or install a compatible MPI build of SUNDIALS as described in
+`SUNDIALS integration`_ below.
+
 Optionally you can save this with ``module save chm``.
 
 
@@ -276,6 +279,40 @@ Install
 Generally not needed for developemnt.
 
 ``make install``/``ninja install``
+
+SUNDIALS integration
+********************
+
+CHM requires double precision SUNDIALS 7 with CVODE, parallel vectors and
+SPGMR built with the same MPI as CHM. The repository's Spack environment
+includes these dependencies. If you work directly in the checkout, run
+``spack -e . concretize`` and ``spack -e . install`` before reconfiguring CHM.
+For an existing named environment, first copy the SUNDIALS spec from
+``spack.yaml`` into that environment, then concretize and install there.
+For an external installation, add its prefix to ``CMAKE_PREFIX_PATH``.
+
+The integrator tests can run independently of CHM's other dependencies.
+
+.. code-block:: bash
+
+   cmake -S src/math -B build-cvode
+   cmake --build build-cvode
+   ctest --test-dir build-cvode --output-on-failure
+
+The C++ interface in ``src/math/cvode_integrator.hpp`` takes local, owned
+state in MPI rank order. A module provides its rates and handles its own
+ghost exchanges. It can supply a linear solve for the shifted Newton system
+:math:`(I-\\gamma J)x=b` in its own storage, for example a Tpetra matrix
+with Belos and Ifpack2. The parallel SUNDIALS vector and the sparse solver
+do not have to use the same global index type. In the absence of a custom
+solve the integrator uses SUNDIALS' matrix-free GMRES. All ranks, including
+empty partitions, must call the integrator together and use a common stopping
+decision. The integrator returns after each accepted step.
+
+For inventory models the caller may supply a projection instead of
+component-wise nonnegativity constraints. This callback writes a correction
+for every local component. Returning false on any rank retries the step on
+all ranks. CVODE still checks the original local truncation error.
 
 Build docs
 ***********

@@ -170,7 +170,8 @@ set(EXT_TARGETS
 
 		CACHE INTERNAL "" FORCE)
 
-#handle the optionals
+add_subdirectory(math)
+
 if(USE_OMP)
 	list( APPEND EXT_TARGETS OpenMP::OpenMP_CXX)
 endif()
@@ -253,6 +254,7 @@ target_compile_features(CHM PRIVATE cxx_std_20)
 target_link_libraries(
 		CHM
 		CHMmath
+		chm_cvode
 		${EXT_TARGETS}
 		${THIRD_PARTY_TARGETS}
 		${THIRD_PARTY_TARGETS}
@@ -470,6 +472,7 @@ if (BUILD_TESTS)
 	target_link_libraries(
 			runUnitTests
 			CHMmath
+			chm_cvode
 			${EXT_TARGETS}
 			${GTEST_LINK}
 			${THIRD_PARTY_TARGETS}
