@@ -1079,6 +1079,35 @@ void compare_event_runs(pt::ptree spec, config_file cfg, SnowField snow_swe, boo
     }
 }
 
+TEST(SnowSlideEvent, CvodeDriesAnIsolatedReleaseAmongQuietFaces)
+{
+    // A small release moves down a steep chute and settles on a level fan.
+    // The other faces dilute the global RMS norm. In the old solve a single
+    // drying donor forced repeated retries even at BDF order one.
+    auto spec = graded_fan({0, 20, 40, 60, 80, 100}, 12, 20);
+    for (auto& vertex : spec.get_child("mesh.vertex"))
+    {
+        const double x = vertex.second.front().second.get_value<double>();
+        vertex.second.back().second.put_value(1000. + 2. * std::max(0., 40. - x));
+    }
+    config_file cfg;
+    cfg.put("release_profile", "chm_vionnet_2021");
+    cfg.put("lateral_mobility_length_m", 300.);
+    cfg.put("cvode_abs_tol", .001);
+    cfg.put("cvode_rel_tol", .0001);
+    cfg.put("event_tail_abs_tol", .00005); // 0.01 kg target for a 2 kg release
+    cfg.put("log_timing", true);
+    compare_event_runs(spec, cfg,
+                       [](mesh_elem f)
+                       {
+                           const double capacity = 300. * snowslide::chm_depth(f->slope(), 0., 3178.4, -1.998);
+                           if (f->cell_global_id == 1)
+                               return capacity + .01;
+                           return f->center().x() < 40. ? capacity : 0.;
+                       },
+                       false, .001, {{"cvode_max_order", "1"}});
+}
+
 TEST(SnowSlideEvent, CvodeRejectsInvalidControls)
 {
     const ConfigChanges invalid{

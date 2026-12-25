@@ -116,8 +116,10 @@ class snowslide_pde : public module_base
     int cvode_max_order{};
     std::vector<CvodeRow> cvode_rows;
     void cvode_rates(mesh& domain, std::span<const double> y, std::span<double> rates);
-    bool cvode_project(std::span<const double> y, std::span<double> correction) const;
-    bool cvode_solve(mesh& domain, double gamma, std::span<const double> rhs, std::span<double> correction);
+    struct ProjectionStats;
+    bool cvode_project(std::span<const double> y, std::span<double> correction, ProjectionStats& stats) const;
+    bool cvode_solve(mesh& domain, double gamma, std::span<const double> y, std::span<const double> rhs,
+                     std::span<double> correction);
     std::vector<Cell> cells;
     std::vector<std::array<LateralEdge, 3>> lateral_edges;
     std::vector<Surface> surfaces;

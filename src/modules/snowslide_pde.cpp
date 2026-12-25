@@ -761,29 +761,101 @@ void snowslide_pde::cvode_rates(mesh& domain, std::span<const double> y, std::sp
     }
 }
 
-bool snowslide_pde::cvode_project(std::span<const double> y, std::span<double> correction) const
+// The face with the most mobile snow need not be forcing retries. Count
+// each violating face once per trial. One rejected trial can have many hits.
+struct snowslide_pde::ProjectionStats
 {
-    // CVODE's component-wise nonnegativity correction can add mass when
-    // many cells dry together. Reject the interval if the *total* inventory
-    // or export would need such a correction beyond roundoff. Partition
-    // errors move SWE only between m and D and leave S exactly unchanged.
+    enum Reason
+    {
+        inventory,
+        exported,
+        below_zero,
+        above_total,
+        nonfinite
+    };
+    std::array<size_t, 5> counts{};
+    std::vector<size_t> hits;
+    size_t most_hits{}, gid{};
+    Reason reason{};
+    double mobile{}, total{}, out{};
+
+    void record(size_t n, size_t i, size_t global_id, Reason cause, double m, double s, double w)
+    {
+        if (hits.empty())
+            hits.resize(n);
+        ++counts[cause];
+        if (++hits[i] > most_hits || (hits[i] == most_hits && global_id <= gid))
+        {
+            most_hits = hits[i];
+            gid = global_id;
+            reason = cause;
+            mobile = m;
+            total = s;
+            out = w;
+        }
+    }
+
+    // Extra reductions only at report time, outside the projection callback.
+    std::string report(const boost::mpi::communicator& comm) const
+    {
+        const auto peak = boost::mpi::all_reduce(comm, most_hits, boost::mpi::maximum<size_t>());
+        if (!peak)
+            return {};
+        auto sums = counts;
+        boost::mpi::all_reduce(comm, counts.data(), static_cast<int>(counts.size()), sums.data(), std::plus<size_t>());
+        const int owner =
+            boost::mpi::all_reduce(comm, most_hits == peak ? comm.rank() : comm.size(), boost::mpi::minimum<int>());
+        std::string example;
+        if (comm.rank() == owner)
+        {
+            constexpr std::array names{"negative_total", "negative_export", "negative_mobile", "excess_mobile",
+                                       "nonfinite"};
+            example = fmt::format("projection_gid={} projection_hits={} projection_reason={} "
+                                  "trial_mobile_mm={:.9g} trial_total_mm={:.9g} trial_export_mm={:.9g}",
+                                  gid, peak, names[reason], mobile, total, out);
+        }
+        boost::mpi::broadcast(comm, example, owner);
+        return fmt::format(" negative_total_hits={} negative_export_hits={} negative_mobile_hits={} "
+                           "excess_mobile_hits={} nonfinite_hits={} {}",
+                           sums[inventory], sums[exported], sums[below_zero], sums[above_total], sums[nonfinite],
+                           example);
+    }
+};
+
+bool snowslide_pde::cvode_project(std::span<const double> y, std::span<double> correction, ProjectionStats& stats) const
+{
+    // Changing the partition between m and D leaves S fixed. Reject any
+    // correction to S or export beyond roundoff, even on a single face.
     const size_t n = cells.size();
+    bool valid = true;
     for (size_t i = 0; i < n; ++i)
     {
         const double total = y[n + i], out = y[2 * n + i];
-        if (total < -mass_roundoff_mm || out < -mass_roundoff_mm || !std::isfinite(total + out + y[i]))
-            return false;
         const double m = std::clamp(y[i], 0., std::max(0., total));
-        if (std::abs(m - y[i]) > cvode_abs_tol + cvode_rel_tol * m)
-            return false;
-        correction[i] = m - y[i];
-        correction[n + i] = std::max(0., -total);
-        correction[2 * n + i] = std::max(0., -out);
+        ProjectionStats::Reason reason;
+        if (!std::isfinite(total + out + y[i]))
+            reason = ProjectionStats::nonfinite;
+        else if (total < -mass_roundoff_mm)
+            reason = ProjectionStats::inventory;
+        else if (out < -mass_roundoff_mm)
+            reason = ProjectionStats::exported;
+        else if (std::abs(m - y[i]) > cvode_abs_tol + cvode_rel_tol * m)
+            reason = y[i] < 0. ? ProjectionStats::below_zero : ProjectionStats::above_total;
+        else
+        {
+            correction[i] = m - y[i];
+            correction[n + i] = std::max(0., -total);
+            correction[2 * n + i] = std::max(0., -out);
+            continue;
+        }
+        valid = false;
+        stats.record(n, i, surfaces[i].global_id, reason, y[i], total, out);
     }
-    return true;
+    return valid;
 }
 
-bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const double> rhs, std::span<double> correction)
+bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const double> y, std::span<const double> rhs,
+                                std::span<double> correction)
 {
     const auto start = timing ? Clock::now() : Clock::time_point{};
     const size_t n = cells.size();
@@ -791,7 +863,18 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
     // local exchange derivatives. Freeze the edge reconstruction and the
     // dependence of flux on deposit thickness in this approximate Jacobian only.
     //
-    // For (I - gamma J) x = b the D equation is local:
+    // CVODE can predict a negative inventory at a drying front. The rates
+    // and J are evaluated at the feasible state P(y), not that predictor.
+    // Start the Newton linearization there too. With d = P(y) - y, solve
+    // (I - gamma J) x = b - d, then return d + x. For a donor draining
+    // at k*m this recovers m_old/(1+gamma*k) at order one even when the
+    // predictor is negative. No inventory is added to the accepted state.
+    const auto mobile_shift = [&](size_t i) { return std::max(0., surfaces[i].mobile) - y[i]; };
+    const auto total_shift = [&](size_t i) { return std::max(0., -y[n + i]); };
+    const auto mobile_rhs = [&](size_t i) { return rhs[i] - mobile_shift(i); };
+    const auto deposit_rhs = [&](size_t i) { return rhs[n + i] - total_shift(i) - mobile_rhs(i); };
+
+    // For the shifted RHS the D equation is local:
     //   x_D = (b_D + gamma R_m x_m) / (1 - gamma R_D), b_D = b_S - b_m.
     // Adding the m and D equations cancels exchange. Substituting x_D
     // leaves just the existing one-layer Tpetra graph for the global solve.
@@ -803,7 +886,7 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
         const double scale = gamma / (1. - gamma * r.d_deposit);
         const double storage = (1. + gamma * (r.d_mobile - r.d_deposit)) / (1. - gamma * r.d_deposit);
         row.shifted_diagonal = cells[i].area * storage + gamma * row.diagonal;
-        row.shifted_rhs = cells[i].area * (rhs[i] - scale * r.d_deposit * (rhs[n + i] - rhs[i]));
+        row.shifted_rhs = cells[i].area * (mobile_rhs(i) - scale * r.d_deposit * deposit_rhs(i));
     }
 
     // For short BDF steps the mass term dominates. Try a few symmetric
@@ -854,7 +937,9 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
             const double error = std::abs(row.shifted_rhs - row.shifted_diagonal * x - off) /
                                  (weight * std::min(cells[i].area, row.shifted_diagonal));
             defect = std::isfinite(error) ? std::max(defect, error) : std::numeric_limits<double>::infinity();
-            correction[i] = x;
+            correction[i] = mobile_shift(i) + x;
+            // The total shift cancels in this flux form. Neighbours and
+            // outlets see only x, the increment relative to P(y).
             correction[n + i] = rhs[n + i] - (gamma * row.diagonal * x + off) / cells[i].area;
             correction[2 * n + i] = rhs[2 * n + i] + gamma * row.export_speed * x;
         }
@@ -898,9 +983,9 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
     {
         const auto& r = cvode_rows[i].exchange;
         const double speed = cvode_rows[i].export_speed;
-        correction[i] = x[i];
-        const double deposit_rhs = rhs[n + i] - rhs[i];
-        correction[n + i] = x[i] + (deposit_rhs + gamma * r.d_mobile * x[i]) / (1. - gamma * r.d_deposit);
+        correction[i] = mobile_shift(i) + x[i];
+        correction[n + i] =
+            total_shift(i) + x[i] + (deposit_rhs(i) + gamma * r.d_mobile * x[i]) / (1. - gamma * r.d_deposit);
         correction[2 * n + i] = rhs[2 * n + i] + gamma * speed * x[i];
     }
     return true;
@@ -978,6 +1063,7 @@ void snowslide_pde::run(mesh& domain)
     size_t steps_at_cap = 0, step_99_99 = 0;
     size_t residuals_99_99 = 0, linear_solves_99_99 = 0, gmres_iterations_99_99 = 0;
     math::CvodeIntegrator::Statistics stats{};
+    ProjectionStats projections;
     const auto failures = [&] { return stats.error_failures + stats.nonlinear_failures + stats.projection_failures; };
     const auto event_status = [&]
     {
@@ -1015,7 +1101,8 @@ void snowslide_pde::run(mesh& domain)
         kg = global_max(domain, gid == owner_gid ? kg : 0.);
         gid = owner_gid;
 #endif
-        return fmt::format("peak_mobile_mm={:.9g} peak_mobile_gid={} peak_mobile_kg={:.9g}", peak, gid, kg);
+        return fmt::format("peak_mobile_mm={:.9g} peak_mobile_gid={} peak_mobile_kg={:.9g}{}", peak, gid, kg,
+                           projections.report(domain->_comm_world));
     };
     const auto record_milestone = [&]
     {
@@ -1046,8 +1133,8 @@ void snowslide_pde::run(mesh& domain)
             math::CvodeIntegrator integrator(
                 domain->_comm_world, initial, {cvode_abs_tol, cvode_rel_tol, max_step, cvode_max_order},
                 [&](double, auto y, auto rates) { cvode_rates(domain, y, rates); },
-                [&](double gamma, auto, auto b, auto x) { return cvode_solve(domain, gamma, b, x); },
-                [&](auto y, auto x) { return cvode_project(y, x); });
+                [&](double gamma, auto y, auto b, auto x) { return cvode_solve(domain, gamma, y, b, x); },
+                [&](auto y, auto x) { return cvode_project(y, x, projections); });
             // Only the accepted state is visible outside CVODE. Check the
             // global mass threshold after every accepted step,
             // including one opportunity for a sub-threshold release to move.
@@ -1142,6 +1229,7 @@ void snowslide_pde::run(mesh& domain)
     {
         const std::array local = {std::chrono::duration<double>(Clock::now() - start).count(), timing->halo_seconds,
                                   timing->ilut_seconds, seconds_99_99, peak_mobile};
+        const auto projection_status = stats.projection_failures ? projections.report(domain->_comm_world) : "";
         auto maxima = local;
 #ifdef USE_MPI
         // Each maximum is taken separately. The largest halo time and largest ILUT time
@@ -1164,12 +1252,12 @@ void snowslide_pde::run(mesh& domain)
                     "max_seconds total={:.6f} halo={:.6f} ilut={:.6f} seconds_99_99={:.6f} residuals_99_99={} "
                     "linear_solves_99_99={} peak_mobile_mm={:.9g} {} gmres_iterations={} gmres_max_iterations={} "
                     "gmres_iterations_99_99={} r0_gmres_99_99_s={:.6f} r0_total_s={:.6f} r0_residual_s={:.6f} "
-                    "r0_halo_s={:.6f} r0_matrix_s={:.6f} r0_ilut_s={:.6f} r0_gmres_s={:.6f} r0_other_s={:.6f}",
+                    "r0_halo_s={:.6f} r0_matrix_s={:.6f} r0_ilut_s={:.6f} r0_gmres_s={:.6f} r0_other_s={:.6f}{}",
                     stats.steps, failures(), timing->residuals, timing->linear_solves, timing->local_sweeps, maxima[0],
                     maxima[1], maxima[2], maxima[3], residuals_99_99, linear_solves_99_99, maxima[4], event_status(),
                     timing->gmres_iterations, timing->gmres_max_iterations, gmres_iterations_99_99, gmres_seconds_99_99,
                     local[0], residual_work, timing->halo_seconds, matrix_work, timing->ilut_seconds,
-                    timing->gmres_seconds, other_work);
+                    timing->gmres_seconds, other_work, projection_status);
     }
 }
 

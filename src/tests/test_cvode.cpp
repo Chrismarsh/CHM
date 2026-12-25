@@ -93,6 +93,42 @@ void test_projection(int rank)
     require(std::abs(y[0] - 1.) < 1e-14 && std::abs(y[1]) < 1e-14, "Incorrect projected state");
 }
 
+void test_drying(int max_order)
+{
+    // The fast donor becomes smaller than the WRMS linear-solve cutoff.
+    // Its inventory constraint must still be respected on every rank.
+    const std::array initial{1e-6, 0.};
+    int solves = 0;
+    Solver integrator(
+        MPI_COMM_WORLD, initial, {.001, .0001, 8., max_order},
+        [](double, auto y, auto f)
+        {
+            f[0] = -std::max(0., y[0]);
+            f[1] = -f[0];
+        },
+        [&](double gamma, auto y, auto b, auto x)
+        {
+            ++solves;
+            const double d = std::max(0., -y[0]);
+            x[0] = d + (b[0] - d) / (1. + gamma);
+            x[1] = b[1] + gamma * (x[0] - d);
+            return true;
+        },
+        [](auto y, auto c)
+        {
+            c[0] = std::max(0., -y[0]);
+            c[1] = -c[0];
+            return c[0] <= 1e-9;
+        });
+    for (int i = 0; i < 100 && integrator.time() < 40.; ++i)
+    {
+        const auto y = integrator.step();
+        require(y[0] >= -1e-15 && std::abs(y[0] + y[1] - initial[0]) < 1e-15, "Invalid drying step");
+    }
+    require(solves > 0 && integrator.time() >= 40., "Drying solve was skipped");
+    require(integrator.statistics().projection_failures == 0, "Projection retries during implicit drying");
+}
+
 void test_empty_partition(int rank)
 {
     const std::vector<double> initial(rank == 0 ? 1 : 0, 2.);
@@ -150,6 +186,8 @@ int main(int argc, char** argv)
         test_exchange(rank, false);
         test_exchange(rank, true);
         test_projection(rank);
+        test_drying(1);
+        test_drying(2);
         test_empty_partition(rank);
         test_callback_failure(rank, false);
         test_callback_failure(rank, true);

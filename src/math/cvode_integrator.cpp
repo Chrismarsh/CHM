@@ -2,6 +2,7 @@
 #include "cvode_integrator.hpp"
 
 #include <cvode/cvode.h>
+#include <cvode/cvode_ls.h>
 #include <cvode/cvode_proj.h>
 #include <nvector/nvector_parallel.h>
 #include <sunlinsol/sunlinsol_spgmr.h>
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -182,6 +184,15 @@ CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options,
     if (!s.linear)
         throw std::bad_alloc();
     check(CVodeSetLinearSolver(s.memory, s.linear, nullptr), "CVodeSetLinearSolver");
+    if (s.solve && s.project)
+    {
+        // CVODE treats a matrix-embedded solver as iterative. For a small
+        // weighted RMS residual it can skip the callback and use b as the
+        // first Newton correction. A stiff drying face can then overshoot
+        // zero even when most faces are quiet. Let the application solve
+        // enforce its own local accuracy. Zero would restore CVODE's default.
+        check(CVodeSetEpsLin(s.memory, std::numeric_limits<double>::epsilon()), "CVodeSetEpsLin");
+    }
 }
 
 CvodeIntegrator::~CvodeIntegrator() = default;

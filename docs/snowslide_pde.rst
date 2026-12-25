@@ -321,6 +321,26 @@ The remaining linear system uses one mobile unknown per face. The approximate
 Jacobian holds edge reconstructions fixed and includes the sensitivity of
 local exchange to the deposit height. The rates still use the live state.
 
+A predictor can put a drying donor below zero. Let :math:`P(y)` be the state
+used for the rates, with nonnegative total and mobile SWE bounded by that
+total. With :math:`d=P(y)-y`, the Newton solve uses
+
+.. math::
+
+   (I-\gamma J)x=b-d,\qquad \Delta y=d+x.
+
+Here :math:`b` is the original Newton right-hand side. This evaluates both
+rates and increments about the same physical state. For backward Euler
+and a donor draining at rate :math:`km`, the update gives
+:math:`m_{\rm old}/(1+hk)` even for a negative predictor. The shift only
+affects Newton iterations. The acceptance and conservation tests above
+are unchanged.
+
+CVODE can skip an iterative linear solve when the right-hand side is
+small in the global weighted norm. Many inactive faces can hide a local
+violation. With a custom solver and projection, CHM sets this shortcut
+threshold near machine precision so the local defect check runs.
+
 Short intervals often give a diagonally dominant system. SnowSlide tries up
 to five batches of two forward and backward Gauss–Seidel sweep pairs.
 After each batch it exchanges the corrections at partition boundaries and
@@ -387,6 +407,15 @@ step. ``newton_iterations`` counts Newton iterations and ``residuals`` counts
 rate evaluations. ``local_sweeps`` counts forward/backward Gauss–Seidel
 pairs for the shifted Newton system and ``linear_solves`` counts calls to
 Belos.
+
+When projections fail, ``negative_total_hits``, ``negative_export_hits``,
+``negative_mobile_hits``, ``excess_mobile_hits`` and ``nonfinite_hits`` count
+violating faces summed over all rejected trials. A face is counted once
+per trial and several faces can reject the same interval. The most
+frequent offender is ``projection_gid`` with ``projection_hits`` violations.
+``projection_reason``, ``trial_mobile_mm``, ``trial_total_mm`` and
+``trial_export_mm`` describe its latest rejected trial. This face may
+differ from the peak mobile SWE face in the accepted solution.
 
 The timing line includes the configured ``event_step``, elapsed dimensionless
 event time, the next proposed interval,
