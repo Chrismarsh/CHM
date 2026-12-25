@@ -178,6 +178,7 @@ void snowslide_pde::init(mesh& domain)
         auto f = domain->face(i);
         auto& c = cells[i];
         c.area = f->get_area();
+        const auto before = f->slope_cache_state();
         c.slope = f->slope();
         c.cosine = std::max(0.001, std::cos(c.slope));
         c.bed = f->center().z();
@@ -227,11 +228,27 @@ void snowslide_pde::init(mesh& domain)
         else if (geographic && !f->has_parameter("area"_s))
             failed = "missing_geographic_area";
         if (failed && invalid_count++ < max_examples)
+        {
             examples.push_back(fmt::format(
                 "check={} local_face={} gid={} water={} area={:.17g} has_area={} slope={:.17g} vegetation={:.17g} "
                 "source={} centre=({:.17g},{:.17g},{:.17g})",
                 failed, i, f->cell_global_id, c.water, c.area, f->has_parameter("area"_s), c.slope, c.vegetation,
                 holding_source, f->center().x(), f->center().y(), c.bed));
+            if (!std::isfinite(c.slope))
+            {
+                // A previous module can have populated either cache. A cached
+                // NaN with no normal must stay that way for diagnosis.
+                examples.back() += fmt::format(" slope_before={:.17g} normal_null_before={} face_geographic={}",
+                                               before.slope, before.normal_null, f->_is_geographic);
+                if (f->slope_cache_state().normal_null)
+                    examples.back() += " normal=null";
+                else
+                {
+                    const auto n = f->normal();
+                    examples.back() += fmt::format(" normal=({:.17g},{:.17g},{:.17g})", n.x(), n.y(), n.z());
+                }
+            }
+        }
         double xx = 0., xy = 0., yy = 0.;
         for (int j = 0; j < 3; ++j)
         {
