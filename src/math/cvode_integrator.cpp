@@ -197,7 +197,7 @@ CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options,
 
 CvodeIntegrator::~CvodeIntegrator() = default;
 
-CvodeIntegrator::Values CvodeIntegrator::step()
+CvodeIntegrator::Values CvodeIntegrator::step(Statistics* stats)
 {
     // In one-step mode tout sets only the initial direction and time scale.
     auto& s = *impl;
@@ -205,6 +205,21 @@ CvodeIntegrator::Values CvodeIntegrator::step()
     if (!(horizon > s.time))
         throw std::runtime_error("CVODE interval too small to advance time");
     const int result = CVode(s.memory, horizon, s.state, &s.time, CV_ONE_STEP);
+    // A terminal call can exhaust projection retries without accepting a
+    // single interval. Capture those counters while CVODE is still alive.
+    if (stats)
+    {
+        try
+        {
+            *stats = statistics();
+        }
+        catch (...)
+        {
+            // A diagnostic query must not mask the original failure.
+            if (!s.exception && (result == CV_SUCCESS || result == CV_TSTOP_RETURN))
+                throw;
+        }
+    }
     if (s.exception)
         std::rethrow_exception(s.exception);
     if (result != CV_TSTOP_RETURN)

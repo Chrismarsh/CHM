@@ -1144,11 +1144,12 @@ TEST(SnowSlideEvent, CvodeDriesAcrossAPartitionWithoutAddingSnow)
 
 TEST(SnowSlideEvent, CvodeRejectsInvalidControls)
 {
-    const ConfigChanges invalid{
-        {"cvode_abs_tol", "0"}, {"cvode_rel_tol", "-1"}, {"cvode_max_order", "0"}, {"cvode_max_order", "3"}};
+    const ConfigChanges invalid{{"cvode_abs_tol", "0"},   {"cvode_rel_tol", "-1"},    {"cvode_max_order", "0"},
+                                {"cvode_max_order", "3"}, {"cvode_abs_tol", "1e-4x"}, {"cvode_rel_tol", ""},
+                                {"cvode_rel_tol", "bad"}, {"cvode_max_order", "1.5"}};
     for (const auto& [key, value] : invalid)
     {
-        SCOPED_TRACE(key);
+        SCOPED_TRACE(std::string(key) + "=" + value);
         config_file cfg;
         cfg.put(key, value);
         EXPECT_THROW({ snowslide_pde slide(cfg); }, module_error);

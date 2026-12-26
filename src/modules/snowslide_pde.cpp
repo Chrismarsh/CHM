@@ -101,9 +101,21 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
     }
     else
         tail_max_step = std::max(4096., max_step);
-    cvode_abs_tol = cfg.get("cvode_abs_tol", 1e-4);
-    cvode_rel_tol = cfg.get("cvode_rel_tol", 1e-4);
-    cvode_max_order = cfg.get("cvode_max_order", 2);
+    // ptree::get(key, default) also substitutes the default on conversion
+    // failure. A malformed solver setting must not silently change a run.
+    const auto cvode_option = [&](const char* key, auto fallback)
+    {
+        const auto node = cfg.get_child_optional(key);
+        if (!node)
+            return fallback;
+        const auto value = node->get_value_optional<decltype(fallback)>();
+        if (!value)
+            CHM_THROW_EXCEPTION(module_error, fmt::format("Invalid snowslide_pde {} value '{}'", key, node->data()));
+        return *value;
+    };
+    cvode_abs_tol = cvode_option("cvode_abs_tol", 1e-4);
+    cvode_rel_tol = cvode_option("cvode_rel_tol", 1e-4);
+    cvode_max_order = cvode_option("cvode_max_order", 2);
     if (!std::isfinite(cvode_abs_tol) || cvode_abs_tol <= 0. || !std::isfinite(cvode_rel_tol) || cvode_rel_tol < 0. ||
         cvode_max_order < 1 || cvode_max_order > 2)
         CHM_THROW_EXCEPTION(module_error, "CVODE needs positive cvode_abs_tol, nonnegative "
@@ -1088,7 +1100,7 @@ void snowslide_pde::run(mesh& domain)
     // land face. The relative test can allow a larger local deposit.
     // Either test permits final settlement in place, hence the larger of the two thresholds.
     const double target_mass = std::max(released * tail_rel_tol, tail_abs_tol * min_land_area);
-    double remaining = released, step = max_step;
+    double remaining = released;
     double event_time = 0., step_limit = max_step, largest_step = 0.;
     double seconds_99_99 = 0., gmres_seconds_99_99 = 0.;
     size_t steps_at_cap = 0, step_99_99 = 0;
@@ -1098,6 +1110,7 @@ void snowslide_pde::run(mesh& domain)
     const auto failures = [&] { return stats.error_failures + stats.nonlinear_failures + stats.projection_failures; };
     const auto event_status = [&]
     {
+        const double step = stats.next_step > 0. ? std::min(step_limit, stats.next_step) : step_limit;
         auto status = fmt::format(
             "event_step={:.6g} cvode_abs_tol={:.6g} cvode_rel_tol={:.6g} "
             "cvode_order={} newton_iterations={} event_time={:.6g} next_step={:.6g} "
@@ -1182,8 +1195,7 @@ void snowslide_pde::run(mesh& domain)
             // including one opportunity for a sub-threshold release to move.
             do
             {
-                const auto y = integrator.step();
-                stats = integrator.statistics();
+                const auto y = integrator.step(&stats);
                 event_time = integrator.time();
                 largest_step = std::max(largest_step, stats.last_step);
                 steps_at_cap += stats.last_step >= step_limit * (1. - 1e-12);
@@ -1216,7 +1228,6 @@ void snowslide_pde::run(mesh& domain)
                     step_limit = limit;
                     integrator.set_max_step(limit);
                 }
-                step = std::min(step_limit, stats.next_step);
                 if (remaining > target_mass && stats.steps >= max_event_steps)
                     throw std::runtime_error("event did not settle");
                 if (timing && (stats.steps == 1000 || stats.steps == 10000))

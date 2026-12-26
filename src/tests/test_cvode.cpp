@@ -88,9 +88,37 @@ void test_projection(int rank)
             correction[1] = -y[1];
             return true;
         });
-    const auto y = integrator.step();
-    require(calls >= 2 && integrator.statistics().projection_failures == 1, "Projection retry was not collective");
+    Solver::Statistics stats;
+    const auto y = integrator.step(&stats);
+    require(calls >= 2 && stats.steps == 1 && stats.projection_failures == 1, "Projection retry was not collective");
     require(std::abs(y[0] - 1.) < 1e-14 && std::abs(y[1]) < 1e-14, "Incorrect projected state");
+}
+
+void test_terminal_projection(int rank)
+{
+    const std::array initial{1.};
+    int calls = 0;
+    Solver::Statistics stats;
+    try
+    {
+        Solver integrator(
+            MPI_COMM_WORLD, initial, {1e-6, 1e-6, .2}, [](double, auto, auto f) { f[0] = 1.; }, {},
+            [&](auto, auto correction)
+            {
+                ++calls;
+                correction[0] = 0.;
+                return rank != 0; // One rank exhausts the retries on the very first step.
+            });
+        integrator.step(&stats);
+    }
+    catch (const std::runtime_error&)
+    {
+        // Like SnowSlide's failure report, this runs after integrator destruction.
+        require(stats.steps == 0 && calls > 0 && stats.projection_failures == calls,
+                "Terminal projection failures missing from step statistics");
+        return;
+    }
+    throw std::runtime_error("Persistent projection failure did not reach all ranks");
 }
 
 void test_drying(int max_order)
@@ -165,7 +193,8 @@ void test_callback_failure(int rank, bool embedded)
         solve);
     try
     {
-        integrator.step();
+        Solver::Statistics stats;
+        integrator.step(&stats);
     }
     catch (const std::runtime_error& e)
     {
@@ -186,6 +215,7 @@ int main(int argc, char** argv)
         test_exchange(rank, false);
         test_exchange(rank, true);
         test_projection(rank);
+        test_terminal_projection(rank);
         test_drying(1);
         test_drying(2);
         test_empty_partition(rank);
