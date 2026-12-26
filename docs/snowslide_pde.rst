@@ -325,6 +325,25 @@ The remaining linear system uses one mobile unknown per face. The approximate
 Jacobian holds edge reconstructions fixed and includes the sensitivity of
 local exchange to the deposit height. The rates still use the live state.
 
+At a break in slope, two Newton iterates can alternate between an open
+and a closed exit while the total SWE on the face barely changes. The
+derivative on either side can underestimate the change in the exchange
+rate :math:`R`. For successive evaluations at the same trial time,
+SnowSlide estimates the slope at fixed :math:`S=m+D` from
+
+.. math::
+
+   k_{\mathrm{sec}}=\frac{\Delta R-R_D\,\Delta S}{\Delta m},
+   \qquad R_D=\frac{\partial R}{\partial D}.
+
+This estimate is used only when :math:`|\Delta m|>0.01(a+r|m|)`,
+:math:`|\Delta S|<0.1|\Delta m|` and the finite slope exceeds the
+current damping :math:`R_m-R_D`. Only the mobile derivative in the
+Newton matrix changes. Each new trial time starts with the original
+derivatives. SnowSlide allows up to six Newton iterations per solve so
+the corrected slope can take effect. CVODE still retries on divergence
+and applies the same error and projection tests.
+
 A predictor can put a drying donor below zero. Let :math:`P(y)` be the state
 used for the rates, with nonnegative total and mobile SWE bounded by that
 total. With :math:`d=P(y)-y`, the Newton solve uses
@@ -420,9 +439,15 @@ has excess, SnowSlide skips the two release halo exchanges. When all excess
 is sheltered, the event needs no transport solves.
 
 ``accepted`` counts completed CVODE intervals. ``rejected`` sums
-``error_test_failures``, ``nonlinear_failures`` and ``projection_failures``
-(inventory retries). ``cvode_order`` gives the order of the last accepted
-step. ``newton_iterations`` counts Newton iterations and ``residuals`` counts
+``error_test_failures``, ``step_solve_failures`` and ``projection_failures``.
+``step_solve_failures`` counts attempts where the nonlinear system could
+not be solved. CVODE also reports failures inside the nonlinear and
+linear solvers as ``nonlinear_failures`` and ``linear_failures``. A single
+retry can appear in all three counters. ``exchange_secants`` counts
+individual face derivative updates across all ranks, including retries.
+
+``cvode_order`` gives the order of the last accepted step.
+``newton_iterations`` counts Newton iterations and ``residuals`` counts
 rate evaluations. ``local_sweeps`` counts forward/backward Gauss–Seidel
 pairs for the shifted Newton system and ``linear_solves`` counts calls to
 Belos. ``drying_refinements`` counts sweep batches that passed the usual

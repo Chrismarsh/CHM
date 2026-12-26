@@ -121,7 +121,7 @@ CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options,
 {
     if (!rates || !(options.absolute_tolerance > 0.) || !std::isfinite(options.absolute_tolerance) ||
         !(options.relative_tolerance >= 0.) || !std::isfinite(options.relative_tolerance) || options.max_order < 1 ||
-        options.max_order > 5)
+        options.max_order > 5 || options.max_nonlinear_iterations < 0)
         throw std::invalid_argument("Invalid CVODE options or missing rate function");
 
     auto& s = *impl;
@@ -150,6 +150,8 @@ CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options,
     check(CVodeSetUserData(s.memory, &s), "CVodeSetUserData");
     check(CVodeSStolerances(s.memory, options.relative_tolerance, options.absolute_tolerance), "CVodeSStolerances");
     check(CVodeSetMaxOrd(s.memory, options.max_order), "CVodeSetMaxOrd");
+    if (options.max_nonlinear_iterations)
+        check(CVodeSetMaxNonlinIters(s.memory, options.max_nonlinear_iterations), "CVodeSetMaxNonlinIters");
     set_max_step(options.max_step);
     if (options.nonnegative)
     {
@@ -250,6 +252,8 @@ CvodeIntegrator::Statistics CvodeIntegrator::statistics() const
     check(CVodeGetNumErrTestFails(mem, &stats.error_failures), "CVodeGetNumErrTestFails");
     check(CVodeGetNonlinSolvStats(mem, &stats.nonlinear_iterations, &stats.nonlinear_failures),
           "CVodeGetNonlinSolvStats");
+    check(CVodeGetNumLinConvFails(mem, &stats.linear_failures), "CVodeGetNumLinConvFails");
+    check(CVodeGetNumStepSolveFails(mem, &stats.step_solve_failures), "CVodeGetNumStepSolveFails");
     if (impl->project)
         check(CVodeGetNumProjFails(mem, &stats.projection_failures), "CVodeGetNumProjFails");
     check(CVodeGetLastOrder(mem, &stats.last_order), "CVodeGetLastOrder");

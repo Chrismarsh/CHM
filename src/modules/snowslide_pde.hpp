@@ -94,11 +94,13 @@ class snowslide_pde : public module_base
         double exposure_slope{}, lift_slope{};
         bool deposit_only{};
         snowslide::ExchangeRate exchange{};
+        // Keep one sample for the next Newton iteration at the same trial time.
+        double mobile{}, total{};
         double shifted_diagonal{}, shifted_rhs{};
     };
     struct EventTiming
     {
-        size_t residuals{}, linear_solves{}, local_sweeps{}, drying_refinements{};
+        size_t residuals{}, linear_solves{}, local_sweeps{}, drying_refinements{}, exchange_secants{};
         size_t gmres_iterations{};
         int gmres_max_iterations{};
         double residual_seconds{}, halo_seconds{}, linear_halo_seconds{}, linear_seconds{}, ilut_seconds{},
@@ -116,7 +118,7 @@ class snowslide_pde : public module_base
     double cvode_abs_tol{}, cvode_rel_tol{};
     int cvode_max_order{};
     std::vector<CvodeRow> cvode_rows;
-    void cvode_rates(mesh& domain, std::span<const double> y, std::span<double> rates);
+    void cvode_rates(mesh& domain, std::span<const double> y, std::span<double> rates, bool same_trial);
     struct ProjectionStats;
     bool cvode_project(std::span<const double> y, std::span<double> correction, ProjectionStats& stats) const;
     bool cvode_solve(mesh& domain, double gamma, std::span<const double> y, std::span<const double> rhs,

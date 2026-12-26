@@ -235,6 +235,21 @@ TEST(SnowSlidePhysics, StorageAndReliefSetTheEquilibriumBeforeRelaxation)
     EXPECT_EQ(snowslide::exchange_rate(100., 80., unlimited, open, open).rate, 100.);
 }
 
+TEST(SnowSlidePhysics, ExchangeSecantOnlyStrengthensResolvedPartitionChanges)
+{
+    // Almost all of the change in m is a transfer from D. Remove the
+    // contribution of the small change in total before estimating R_m.
+    snowslide::ExchangeRate rate{.49, 1., -2.};
+    EXPECT_TRUE(snowslide::refine_exchange_slope(rate, 0., .1, .005, 1e-5));
+    EXPECT_NEAR(rate.d_mobile - rate.d_deposit, 5., 1e-12);
+    EXPECT_DOUBLE_EQ(rate.rate, .49);
+    EXPECT_DOUBLE_EQ(rate.d_deposit, -2.);
+    EXPECT_FALSE(snowslide::refine_exchange_slope(rate, .48, .1, 0., 1e-5));  // weaker damping
+    EXPECT_FALSE(snowslide::refine_exchange_slope(rate, 1., .1, 0., 1e-5));   // reversed slope
+    EXPECT_FALSE(snowslide::refine_exchange_slope(rate, 0., 1e-6, 0., 1e-5)); // below resolution
+    EXPECT_FALSE(snowslide::refine_exchange_slope(rate, 0., .01, .01, 1e-5)); // changing inventory
+}
+
 TEST(SnowSlidePhysics, FreshDepositCanResumeFlowWithoutReleasingShelteredSnow)
 {
     // The initial release leaves an overfull original column. Even when the
@@ -1140,6 +1155,34 @@ TEST(SnowSlideEvent, CvodeDriesAcrossAPartitionWithoutAddingSnow)
                            return f->center().x() < 1380. ? capacity : 0.;
                        },
                        false, .0001, {{"cvode_max_order", "1"}});
+}
+
+TEST(SnowSlideEvent, CvodeSettlesAtTheBreakOntoASaturatedFan)
+{
+    // Twelve 3,200 m² faces. The steep first column feeds a gently
+    // cross-sloping saturated fan. The old Jacobian missed changes in the
+    // exit between Newton iterates and the event hit the 100,000-step cap.
+    auto spec = graded_fan({0, 80, 160, 240}, 2, 80);
+    for (auto& vertex : spec.get_child("mesh.vertex"))
+    {
+        auto coordinate = vertex.second.begin();
+        const double x = (coordinate++)->second.get_value<double>();
+        const double y = (coordinate++)->second.get_value<double>();
+        coordinate->second.put_value(2200. - .8 * std::min(x, 80.) - .005 * (y - 80.));
+    }
+    config_file cfg;
+    cfg.put("release_profile", "chm_vionnet_2021");
+    cfg.put("lateral_mobility_length_m", 300.);
+    cfg.put("cvode_abs_tol", .001);
+    cfg.put("event_tail_abs_tol", .02); // 64 kg target for 2,720,000 kg released
+    // Exercise the exchange update with diagnostic counters disabled.
+    compare_event_runs(spec, cfg,
+                       [](mesh_elem f)
+                       {
+                           const double capacity = 300. * snowslide::chm_depth(f->slope(), 0., 3178.4, -1.998);
+                           return capacity + (f->cell_global_id == 1 ? 850. : 0.);
+                       },
+                       false, .1, {{"cvode_abs_tol", ".0005"}});
 }
 
 TEST(SnowSlideEvent, CvodeRejectsInvalidControls)

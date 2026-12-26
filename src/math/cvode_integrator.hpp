@@ -34,12 +34,15 @@ class CvodeIntegrator
         double max_step;
         int max_order = 2;
         bool nonnegative = false;
+        int max_nonlinear_iterations = 0; // zero keeps CVODE's default
     };
 
     struct Statistics
     {
         long steps{}, rhs_evaluations{}, error_failures{}, nonlinear_iterations{}, nonlinear_failures{};
-        long projection_failures{};
+        // A failed linear solve can cause a nonlinear failure and a step
+        // retry. These counters overlap. Count the rejected step only once.
+        long projection_failures{}, linear_failures{}, step_solve_failures{};
         int last_order{};
         double last_step{}, next_step{};
     };

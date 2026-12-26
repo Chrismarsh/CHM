@@ -258,4 +258,24 @@ inline ExchangeRate exchange_rate(double mobile, double deposited, double capaci
         return {mobile - exposure, 1., 0.};
     return {room, 0., -1.};
 }
+
+// Exchange changes the partition m:D of the same total S=m+D. When
+// adjacent Newton iterates straddle a closing exit, the local derivative
+// on either side can miss most of the rate change. Estimate the slope
+// along S=constant from the two rates, subtracting the contribution of
+// the small change in S. Leave the physical rate and R_D unchanged.
+inline bool refine_exchange_slope(ExchangeRate& r, double previous_rate, double dm, double ds, double resolution)
+{
+    // Reject noisy differences and changes dominated by transport. Require
+    // at least a tenfold separation between partition and inventory changes.
+    if (std::abs(dm) <= resolution || std::abs(ds) >= .1 * std::abs(dm))
+        return false;
+    const double slope = (r.rate - previous_rate - r.d_deposit * ds) / dm;
+    // R_m - R_D is the damping at fixed S. An opening exit or a moving
+    // neighbour must never weaken the existing implicit damping.
+    if (!std::isfinite(slope) || slope <= r.d_mobile - r.d_deposit)
+        return false;
+    r.d_mobile = r.d_deposit + slope;
+    return true;
+}
 } // namespace snowslide

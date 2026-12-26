@@ -14,8 +14,9 @@ namespace
 {
 using Clock = std::chrono::steady_clock;
 constexpr long max_event_steps = 100000;
-constexpr double mass_roundoff_mm = 1e-9;   // maximum roundoff correction for total SWE and export
-constexpr double milestone_fraction = 1e-4; // remaining fraction at 99.99% settled or exported
+constexpr double linear_tolerance_fraction = .01; // fraction of the local CVODE error scale
+constexpr double mass_roundoff_mm = 1e-9;         // maximum roundoff correction for total SWE and export
+constexpr double milestone_fraction = 1e-4;       // remaining fraction at 99.99% settled or exported
 
 // Volume diagnostics consumed by the snow column, including the pending increment on restart.
 constexpr std::array coupling = {"delta_avalanche_mass", "delta_avalanche_snowdepth", "delta_avalanche_mass_sum",
@@ -714,7 +715,7 @@ double snowslide_pde::initialize_release(mesh& domain, Field& state)
     return global_sum(domain, released);
 }
 
-void snowslide_pde::cvode_rates(mesh& domain, std::span<const double> y, std::span<double> rates)
+void snowslide_pde::cvode_rates(mesh& domain, std::span<const double> y, std::span<double> rates, bool same_trial)
 {
     const auto start = timing ? Clock::now() : Clock::time_point{};
     const size_t n = cells.size();
@@ -743,6 +744,7 @@ void snowslide_pde::cvode_rates(mesh& domain, std::span<const double> y, std::sp
     for (size_t i = 0; i < n; ++i)
     {
         auto& row = cvode_rows[i];
+        const double previous_m = row.mobile, previous_s = row.total, previous_rate = row.exchange.rate;
         row = {};
         const auto& c = cells[i];
         const double m = std::max(0., surfaces[i].mobile), d = std::max(0., y[n + i] - m);
@@ -765,6 +767,19 @@ void snowslide_pde::cvode_rates(mesh& domain, std::span<const double> y, std::sp
         rates[n + i] = -net / c.area - row.export_rate;
         rates[i] = rates[n + i] - exchange.rate;
         rates[2 * n + i] = row.export_rate;
+        row.mobile = m;
+        row.total = m + d;
+        if (same_trial)
+        {
+            // A frozen gradient misses changes in the accessible exit between
+            // Newton iterates. Only use differences that the linear solve can
+            // resolve. This changes the matrix, never the rates above.
+            const double resolution = linear_tolerance_fraction * (cvode_abs_tol + cvode_rel_tol * m);
+            const bool refined = snowslide::refine_exchange_slope(exchange, previous_rate, m - previous_m,
+                                                                  row.total - previous_s, resolution);
+            if (timing && refined)
+                ++timing->exchange_secants;
+        }
         row.exchange = exchange;
     }
     if (timing)
@@ -967,7 +982,7 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
             const double weight = cvode_abs_tol + cvode_rel_tol * std::max(0., surfaces[i].mobile);
             const double residual = row.shifted_rhs - row.shifted_diagonal * x - off;
             const double error = std::abs(residual) / (weight * std::min(cells[i].area, row.shifted_diagonal));
-            if (!std::isfinite(error) || error > .01)
+            if (!std::isfinite(error) || error > linear_tolerance_fraction)
                 status = refine_residual;
             recover(i, x, off);
 
@@ -1107,7 +1122,18 @@ void snowslide_pde::run(mesh& domain)
     size_t residuals_99_99 = 0, linear_solves_99_99 = 0, gmres_iterations_99_99 = 0;
     math::CvodeIntegrator::Statistics stats{};
     ProjectionStats projections;
-    const auto failures = [&] { return stats.error_failures + stats.nonlinear_failures + stats.projection_failures; };
+    const auto failures = [&] { return stats.error_failures + stats.step_solve_failures + stats.projection_failures; };
+    // Only sum face counts at report time. All ranks enter this reduction
+    // before the rank-zero-only formatting of event_status().
+    const auto secant_status = [&]() -> std::string
+    {
+        if (!timing)
+            return {};
+        if (released == 0.)
+            return " exchange_secants=0";
+        return fmt::format(" exchange_secants={}",
+                           boost::mpi::all_reduce(domain->_comm_world, timing->exchange_secants, std::plus<size_t>()));
+    };
     const auto event_status = [&]
     {
         const double step = stats.next_step > 0. ? std::min(step_limit, stats.next_step) : step_limit;
@@ -1115,13 +1141,15 @@ void snowslide_pde::run(mesh& domain)
             "event_step={:.6g} cvode_abs_tol={:.6g} cvode_rel_tol={:.6g} "
             "cvode_order={} newton_iterations={} event_time={:.6g} next_step={:.6g} "
             "step_limit={:.6g} largest_step={:.6g} cap_fraction={:.4f} step_99_99={} "
-            "error_test_failures={} nonlinear_failures={} projection_failures={} released_kg={:.9g} "
+            "error_test_failures={} nonlinear_failures={} projection_failures={} step_solve_failures={} "
+            "linear_failures={} released_kg={:.9g} "
             "remaining_kg={:.9g} target_kg={:.9g} mobility_length_m={:.6g} lateral_mobility_length_m={:.6g} "
             "eligible_kg={:.9g} sheltered_kg={:.9g}",
             max_step, cvode_abs_tol, cvode_rel_tol, stats.last_order, stats.nonlinear_iterations, event_time, step,
             step_limit, largest_step, stats.steps ? static_cast<double>(steps_at_cap) / stats.steps : 0., step_99_99,
-            stats.error_failures, stats.nonlinear_failures, stats.projection_failures, released, remaining, target_mass,
-            mobility, lateral_mobility, eligible, eligible - released);
+            stats.error_failures, stats.nonlinear_failures, stats.projection_failures, stats.step_solve_failures,
+            stats.linear_failures, released, remaining, target_mass, mobility, lateral_mobility, eligible,
+            eligible - released);
         if (timing)
             status += fmt::format(" drying_refinements={}", timing->drying_refinements);
         return status;
@@ -1148,7 +1176,8 @@ void snowslide_pde::run(mesh& domain)
         kg = global_max(domain, gid == owner_gid ? kg : 0.);
         gid = owner_gid;
 #endif
-        return fmt::format("peak_mobile_mm={:.9g} peak_mobile_gid={} peak_mobile_kg={:.9g}{}", peak, gid, kg,
+        const auto secants = secant_status();
+        return fmt::format("peak_mobile_mm={:.9g} peak_mobile_gid={} peak_mobile_kg={:.9g}{}{}", peak, gid, kg, secants,
                            projections.report(domain->_comm_world));
     };
     const auto record_milestone = [&]
@@ -1185,9 +1214,23 @@ void snowslide_pde::run(mesh& domain)
         cvode_rows.resize(n);
         try
         {
+            // Give an updated exchange slope time to converge. CVODE still
+            // cuts the interval on divergence and performs its error test.
+            const math::CvodeIntegrator::Options options{.absolute_tolerance = cvode_abs_tol,
+                                                         .relative_tolerance = cvode_rel_tol,
+                                                         .max_step = max_step,
+                                                         .max_order = cvode_max_order,
+                                                         .max_nonlinear_iterations = 6};
+            double previous_time = -1.;
             math::CvodeIntegrator integrator(
-                domain->_comm_world, initial, {cvode_abs_tol, cvode_rel_tol, max_step, cvode_max_order},
-                [&](double, auto y, auto rates) { cvode_rates(domain, y, rates); },
+                domain->_comm_world, initial, options,
+                [&](double t, auto y, auto rates)
+                {
+                    // A new interval or a retry at a shorter interval has a
+                    // different endpoint. Never carry a slope across them.
+                    cvode_rates(domain, y, rates, t == previous_time);
+                    previous_time = t;
+                },
                 [&](double gamma, auto y, auto b, auto x) { return cvode_solve(domain, gamma, y, b, x); },
                 [&](auto y, auto x) { return cvode_project(y, x, projections); });
             // Only the accepted state is visible outside CVODE. Check the
@@ -1282,7 +1325,9 @@ void snowslide_pde::run(mesh& domain)
     {
         const std::array local = {std::chrono::duration<double>(Clock::now() - start).count(), timing->halo_seconds,
                                   timing->ilut_seconds, seconds_99_99, peak_mobile};
-        const auto projection_status = stats.projection_failures ? projections.report(domain->_comm_world) : "";
+        auto solver_details = secant_status();
+        if (stats.projection_failures)
+            solver_details += projections.report(domain->_comm_world);
         auto maxima = local;
 #ifdef USE_MPI
         // Each maximum is taken separately. The largest halo time and largest ILUT time
@@ -1310,7 +1355,7 @@ void snowslide_pde::run(mesh& domain)
                     maxima[1], maxima[2], maxima[3], residuals_99_99, linear_solves_99_99, maxima[4], event_status(),
                     timing->gmres_iterations, timing->gmres_max_iterations, gmres_iterations_99_99, gmres_seconds_99_99,
                     local[0], residual_work, timing->halo_seconds, matrix_work, timing->ilut_seconds,
-                    timing->gmres_seconds, other_work, projection_status);
+                    timing->gmres_seconds, other_work, solver_details);
     }
 }
 

@@ -121,6 +121,30 @@ void test_terminal_projection(int rank)
     throw std::runtime_error("Persistent projection failure did not reach all ranks");
 }
 
+void test_linear_retry(int rank)
+{
+    const std::array initial{1.};
+    int calls = 0;
+    Solver integrator(
+        MPI_COMM_WORLD, initial, {1e-6, 1e-6, .2, 2, false, 6}, [](double, auto y, auto f) { f[0] = -y[0]; },
+        [&](double gamma, auto, auto b, auto x)
+        {
+            ++calls;
+            x[0] = b[0] / (1. + gamma);
+            return rank != 0 || calls > 1;
+        },
+        [](auto, auto correction)
+        {
+            correction[0] = 0.;
+            return true;
+        });
+    Solver::Statistics stats;
+    integrator.step(&stats);
+    require(stats.steps == 1 && stats.linear_failures == 1 && stats.step_solve_failures == 1 &&
+                stats.projection_failures == 0 && stats.error_failures == 0,
+            "One failed linear solve should produce one collective step retry");
+}
+
 void test_drying(int max_order)
 {
     // The fast donor becomes smaller than the WRMS linear-solve cutoff.
@@ -216,6 +240,7 @@ int main(int argc, char** argv)
         test_exchange(rank, true);
         test_projection(rank);
         test_terminal_projection(rank);
+        test_linear_retry(rank);
         test_drying(1);
         test_drying(2);
         test_empty_partition(rank);
