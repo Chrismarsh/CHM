@@ -28,6 +28,38 @@
 #include "readjson.hpp"
 #include <boost/property_tree/ptree.hpp>
 
+TEST(FaceSlope, InspectCacheBeforeAndAfterFirstUse)
+{
+    // Construct faces as in the partition reader. The JSON reader eagerly calls slope().
+    Delaunay patch;
+    const auto vertex = [&](double x, double y, double z)
+    {
+        auto v = patch.create_vertex();
+        v->set_point(Point_3(x, y, z));
+        return v;
+    };
+    // Match the reported projected face's cross product (5127, 6983, 14594).
+    const auto a = vertex(0., 0., 0.);
+    const auto b = vertex(100., 0., -5127. / 145.94);
+    const auto c = vertex(0., 145.94, -69.83);
+    const double expected = std::atan2(std::hypot(5127., 6983.), 14594.);
+    for (bool prime_normal : {false, true})
+    {
+        auto f = patch.create_face(a, b, c);
+        f->cell_global_id = 0;
+        if (prime_normal)
+            f->normal();
+        const auto before = f->slope_cache_state();
+        EXPECT_EQ(before.slope, -1.);
+        EXPECT_EQ(before.normal_null, !prime_normal);
+        EXPECT_NEAR(f->slope(), expected, 1e-14);
+        const auto after = f->slope_cache_state();
+        EXPECT_FALSE(after.normal_null);
+        EXPECT_NEAR(after.slope, expected, 1e-14);
+        EXPECT_EQ(f->slope(), after.slope);
+    }
+}
+
 struct test_module_data : face_info
 {
     double x;

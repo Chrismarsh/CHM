@@ -54,7 +54,9 @@ class CvodeIntegrator
 
     // Advance one accepted BDF step. The returned view is valid until the next
     // step or destruction. Use a global stopping test before calling step again.
-    Values step();
+    // If requested, snapshot cumulative statistics including rejected trials
+    // before returning or propagating a CVODE or callback failure.
+    Values step(Statistics* stats = nullptr);
     double time() const;
     void set_max_step(double limit);
     Statistics statistics() const;

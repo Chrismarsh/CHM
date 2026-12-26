@@ -56,7 +56,8 @@ TEST(SnowSlidePhysics, ReleaseAndSettlingUseTheSameExposedSwe)
             snowslide::limit_release(source, 4., grade, 150., 300.);
             EXPECT_NEAR(source.mass, expected, 1e-10);
             const double exposure = snowslide::exposure_limit(grade, 150., 300.);
-            const double settled = snowslide::deposit_change(excess.mass, 0., 0., exposure, 0., 1.);
+            // With tau = 1, the initial deposition rate equals the sheltered excess.
+            const double settled = snowslide::exchange_rate(excess.mass, 0., 0., exposure, 0.).rate;
             EXPECT_NEAR(source.mass + settled, excess.mass, 1e-10);
             EXPECT_NEAR(source.vertical_left, 4. * (1. - expected / 800.), 1e-12);
             EXPECT_NEAR(source.normal_removed, excess.normal_removed * expected / excess.mass, 1e-12);
@@ -182,74 +183,56 @@ TEST(SnowSlidePhysics, TensorCannotReopenBlockedEdgesOrCreateUphillExits)
     EXPECT_EQ(snowslide::outward_drop(1., 3., 3.), 1.);
 }
 
-TEST(SnowSlidePhysics, ARelaxedBalanceToleranceStillDetectsNegativeTransportedSwe)
+TEST(SnowSlidePhysics, ExchangeRateIsBoundedByMobileSnowAndFreshDebris)
 {
-    constexpr double balance_tol = 1e-5, positivity_tol = 1e-9;
-    const double weight = balance_tol / positivity_tol;
-    EXPECT_EQ(snowslide::transport_defect(15., 2e-6, weight), 2e-6);
-    EXPECT_EQ(snowslide::transport_defect(0., -2e-6, weight), 2e-6); // incoming flux on a dry face
-    // A positive iterate with a small balance defect would pass a plain residual norm.
-    // Its flux-derived mass is -1e-8 mm and must trigger another solver iteration.
-    EXPECT_GT(snowslide::transport_defect(1e-8, 2e-8, weight), balance_tol);
-    EXPECT_LT(snowslide::transport_defect(0., .5 * positivity_tol, weight), balance_tol);
-    EXPECT_EQ(snowslide::transport_defect(0., 2e-8, 1.), 2e-8);
-    EXPECT_TRUE(std::isinf(snowslide::transport_defect(0., std::numeric_limits<double>::quiet_NaN(), weight)));
+    // The local mobile target excludes the underlying column. Entrainment
+    // toward that target also needs an open exit through the deposit.
+    for (double m : {0., 10., 200.})
+        for (double d : {0., 100.})
+            for (double room : {0., 20., 500.})
+                for (double uncovered : {-.1, .002, .05})
+                {
+                    const double lift = snowslide::remobilization_rate(.04, uncovered, 100., 30000.);
+                    const auto rate = snowslide::exchange_rate(m, d, room, 150., lift);
+                    const double target = std::clamp(m + d - room, 0., 150.);
+                    EXPECT_DOUBLE_EQ(rate.rate, std::max(m - target, -lift));
+                    EXPECT_GE(rate.rate, -d);
+                    EXPECT_LE(rate.rate, m);
+                }
 }
 
-TEST(SnowSlidePhysics, TailBalanceAllowanceRespectsTheMassBudgetOnUnequalFaces)
+TEST(SnowSlidePhysics, ExchangeJacobianMatchesRatesWithFixedAperture)
 {
-    constexpr double strict = 1e-9, ceiling = 1e-5, fraction = 1e-6;
-    const std::array mobile{0., 1e-5, 3., 500.};    // mm SWE at the start of the trial
-    const std::array area{6000., 4000., 500., 50.}; // m² plan area
-    const std::array expected{strict, strict, 3e-6, ceiling};
-    double extra_kg = 0., mobile_kg = 0.;
-    for (size_t i = 0; i < mobile.size(); ++i)
-    {
-        const double tolerance = snowslide::tail_face_tolerance(mobile[i], fraction, strict, ceiling);
-        EXPECT_DOUBLE_EQ(tolerance, expected[i]);
-        extra_kg += area[i] * (tolerance - strict);
-        mobile_kg += area[i] * mobile[i];
-    }
-    EXPECT_LE(extra_kg, fraction * mobile_kg);
-}
-
-TEST(SnowSlidePhysics, TailDefectRespectsBothTheLocalBalanceAndPositivity)
-{
-    constexpr double ceiling = 1e-5, strict = 1e-9, local = 2e-7;
-    EXPECT_LE(snowslide::transport_defect(.5, .9 * local, ceiling / strict, ceiling / local), ceiling);
-    EXPECT_GT(snowslide::transport_defect(.5, 1.1 * local, ceiling / strict, ceiling / local), ceiling);
-    // Dry at the start of the substep, now receiving snow. Its balance remains strict.
-    EXPECT_GT(snowslide::transport_defect(.5, 2. * strict, ceiling / strict, ceiling / strict), ceiling);
-    // Even a wet face cannot accept a flux projection below -1e-9 mm.
-    EXPECT_GT(snowslide::transport_defect(1e-8, 2e-8, ceiling / strict, ceiling / local), ceiling);
-}
-
-TEST(SnowSlidePhysics, DetectsReversedLocalExchangeWithoutCountingTransport)
-{
-    constexpr double tol = 1e-5;
-    EXPECT_DOUBLE_EQ(snowslide::reversed_exchange(1.6, 0., 1.6, 1.6, 0., tol), 1.6);
-    EXPECT_DOUBLE_EQ(snowslide::reversed_exchange(1.5, .5, 1.5, 1., 0., tol), 1.);
-    // A resolved change in either inventory, an outflow in the full step,
-    // or disagreement below the transport tolerance does not qualify.
-    EXPECT_EQ(snowslide::reversed_exchange(1.6, 0., 1.5, 1.6, 0., tol), 0.);
-    EXPECT_EQ(snowslide::reversed_exchange(1.6, 0., 1.6, 1.6, .1, tol), 0.);
-    EXPECT_EQ(snowslide::reversed_exchange(1.6, 0., 1.6, 0., 0., tol), 0.);
-    EXPECT_EQ(snowslide::reversed_exchange(.5 * tol, 0., .5 * tol, .5 * tol, 0., tol), 0.);
+    // Stay away from transitions between full settling, storage control,
+    // exposure control and lift control when differencing the rates.
+    constexpr double h = 1e-4;
+    for (double room : {0., 12., 200.})
+        for (double exposure : {0., 30., 150.})
+            for (double lift : {2., 100.})
+            {
+                const auto exchange = [=](double m, double d)
+                { return snowslide::exchange_rate(m, d, room, exposure, lift); };
+                const auto rate = exchange(100., 5.);
+                EXPECT_NEAR(rate.d_mobile, (exchange(100. + h, 5.).rate - exchange(100. - h, 5.).rate) / (2. * h),
+                            1e-9);
+                EXPECT_NEAR(rate.d_deposit, (exchange(100., 5. + h).rate - exchange(100., 5. - h).rate) / (2. * h),
+                            1e-9);
+            }
 }
 
 TEST(SnowSlidePhysics, StorageAndReliefSetTheEquilibriumBeforeRelaxation)
 {
-    // At full exposure, 12 mm of storage takes up 6 mm during a half-life.
-    // Applying the fraction to the entire mobile layer first would fill it immediately.
+    // At full exposure, 12 mm of storage accepts 12 mm per event time
+    // initially. Deposition slows as that storage fills.
     const double open = snowslide::exposure_limit(.01, 100., 300.);
-    EXPECT_EQ(snowslide::deposit_change(100., 0., 0., open, 0., .5), 0.);
-    EXPECT_EQ(snowslide::deposit_change(100., 0., 12., open, 0., .5), 6.);
-    EXPECT_EQ(snowslide::deposit_change(100., 5., 12., open, 0., .5), 3.5);
-    EXPECT_EQ(snowslide::deposit_change(100., 0., 0., 0., 0., .5), 50.);
+    EXPECT_EQ(snowslide::exchange_rate(100., 0., 0., open, 0.).rate, 0.);
+    EXPECT_EQ(snowslide::exchange_rate(100., 0., 12., open, 0.).rate, 12.);
+    EXPECT_EQ(snowslide::exchange_rate(100., 5., 12., open, 0.).rate, 7.);
+    EXPECT_EQ(snowslide::exchange_rate(100., 0., 0., 0., 0.).rate, 100.);
 
     // The paper profile gives shallow slopes unlimited storage.
     const double unlimited = paper(25, 0., 0.).capacity_left;
-    EXPECT_EQ(snowslide::deposit_change(100., 80., unlimited, open, open, .5), 50.);
+    EXPECT_EQ(snowslide::exchange_rate(100., 80., unlimited, open, open).rate, 100.);
 }
 
 TEST(SnowSlidePhysics, FreshDepositCanResumeFlowWithoutReleasingShelteredSnow)
@@ -261,68 +244,51 @@ TEST(SnowSlidePhysics, FreshDepositCanResumeFlowWithoutReleasingShelteredSnow)
     ASSERT_EQ(source.mass, 0.);
     ASSERT_EQ(source.capacity_left, 0.);
     const double open = snowslide::exposure_limit(.01, 150., 300.);
-    EXPECT_EQ(snowslide::deposit_change(0., 0., source.capacity_left, open, open, 1.), 0.);
-    EXPECT_EQ(snowslide::deposit_change(0., 100., source.capacity_left, open, open, 1.), -100.);
+    EXPECT_EQ(snowslide::exchange_rate(0., 0., source.capacity_left, open, open).rate, 0.);
+    EXPECT_EQ(snowslide::exchange_rate(0., 100., source.capacity_left, open, open).rate, -100.);
 
-    // A partly empty track holds 20 mm. Half the 80 mm excess returns in
-    // one half-life, even when the face starts with no mobile snow.
-    double m = 0., d = 100.;
-    for (double expected : {40., 60., 70.})
-    {
-        const double change = snowslide::deposit_change(m, d, 20., open, open, .5);
-        m -= change;
-        d += change;
-        EXPECT_EQ(m, expected);
-        EXPECT_EQ(m + d, 100.);
-    }
-    EXPECT_EQ(snowslide::deposit_change(m, d, 20., open, open, 1.), -10.);
-    EXPECT_EQ(snowslide::deposit_change(80., 20., 20., open, open, .5), 0.);
-    EXPECT_EQ(snowslide::deposit_change(80., 20., 20., 0., 0., .5), 40.);
+    // A partly empty track holds 20 mm. The excess above that equilibrium
+    // can return to flow even when the face starts with no mobile snow.
+    for (double d : {100., 60., 40., 30., 20.})
+        EXPECT_EQ(snowslide::exchange_rate(100. - d, d, 20., open, open).rate, 20. - d);
+    EXPECT_EQ(snowslide::exchange_rate(80., 20., 20., 0., 0.).rate, 80.);
 }
 
 TEST(SnowSlidePhysics, MobileHeadAloneCannotExcavateAFreshDeposit)
 {
     // A head drop can sustain existing flow while the stationary deposit
     // still lies below the adjacent snow surface. Only exposed debris can move.
-    EXPECT_EQ(snowslide::deposit_change(10., 100., 20., 150., 0., 1.), 0.);
-    // 12 mm is exposed on this exit. Half can return in one half-life.
-    const double limit = snowslide::remobilization_limit(.04, .05, 100., .5 * 300. * 100., 400., 300.);
-    EXPECT_DOUBLE_EQ(limit, 6.);
-    EXPECT_EQ(snowslide::deposit_change(10., 100., 20., 150., limit, .5), -6.);
-    EXPECT_EQ(snowslide::deposit_change(10., 100., 20., 15., limit, .5), -2.5);
-    EXPECT_EQ(snowslide::deposit_change(10., 100., 20., 5., 0., .5), 2.5);
+    EXPECT_EQ(snowslide::exchange_rate(10., 100., 20., 150., 0.).rate, 0.);
+    const double lift = snowslide::remobilization_rate(.04, .05, 100., 300. * 100.);
+    EXPECT_DOUBLE_EQ(lift, 12.);
+    EXPECT_DOUBLE_EQ(snowslide::exchange_rate(10., 100., 20., 150., lift).rate, -12.);
+    EXPECT_EQ(snowslide::exchange_rate(10., 100., 20., 15., lift).rate, -5.);
+    EXPECT_EQ(snowslide::exchange_rate(10., 100., 20., 5., 0.).rate, 5.);
 }
 
-TEST(SnowSlidePhysics, LiftingFreshSnowCannotRemoveItsOwnDownhillExit)
+TEST(SnowSlidePhysics, RemobilizationStopsAsTheDownhillExitCloses)
 {
-    // With cos(theta) = 0.4, 1 mm of fresh SWE stands 6.25 mm tall but
-    // only 3.33 mm tall when mobile. Just 3 mm of deposit clears the sill.
-    const auto lift = [](double fraction, double density, double clearance)
-    {
-        const double limit =
-            snowslide::remobilization_limit(.005, clearance, 16., fraction * 300. * 150., density, 300.);
-        return -snowslide::deposit_change(0., 10., 0., 20., limit, fraction);
-    };
-    EXPECT_NEAR(lift(1., 160., .003), .48, 1e-12);
-    // A 10 m centre drop on a skew pair still gives just 5 mm of outward relief.
-    EXPECT_NEAR(lift(1., 160., 10.), .8, 1e-12);
-    // Apply the thickness limit after relaxation so short steps retain the rate law.
-    EXPECT_NEAR(lift(.01, 160., .003), .084375, 1e-12);
-    EXPECT_EQ(lift(1., 160., -.003), 0.);
-    // When lifting cannot lower the head, only the original grade and storage limits apply.
-    EXPECT_NEAR(lift(1., 300., .003), 8.4375, 1e-12);
+    // On a skew pair even a 10 m centre drop can leave only 5 mm of
+    // outward relief. A smaller opening through the deposit limits lift.
+    const auto lift = [](double relief, double clearance)
+    { return snowslide::remobilization_rate(relief, clearance, 16., 300. * 150.); };
+    EXPECT_NEAR(lift(.005, 10.), 14.0625, 1e-12);
+    EXPECT_NEAR(lift(.005, .003), 8.4375, 1e-12);
+    EXPECT_EQ(lift(.005, 0.), 0.);
+    EXPECT_EQ(lift(.005, -.003), 0.);
+    EXPECT_EQ(lift(-.005, .003), 0.);
 }
 
 TEST(SnowSlidePhysics, SettlingIsContinuousAsTheDownhillGradeCrossesZero)
 {
-    // A 0.2% grade over 100 m exposes 60 mm SWE. Half of the sheltered 40 mm can settle.
+    // A 0.2% grade over 100 m exposes 60 mm SWE, sheltering 40 mm.
     const auto settle = [](double room, double grade)
-    { return snowslide::deposit_change(100., 0., room, snowslide::exposure_limit(grade, 100., 300.), 0., .5); };
-    EXPECT_NEAR(settle(12., .002), 20., 1e-12);
-    EXPECT_NEAR(settle(35., .002), 20., 1e-12);
-    EXPECT_EQ(settle(100., .002), 50.);
-    EXPECT_NEAR(settle(0., 1e-11), 50. - 1.5e-7, 1e-12);
-    EXPECT_EQ(settle(0., -1e-11), 50.);
+    { return snowslide::exchange_rate(100., 0., room, snowslide::exposure_limit(grade, 100., 300.), 0.).rate; };
+    EXPECT_NEAR(settle(12., .002), 40., 1e-12);
+    EXPECT_NEAR(settle(35., .002), 40., 1e-12);
+    EXPECT_EQ(settle(100., .002), 100.);
+    EXPECT_NEAR(settle(0., 1e-11), 100. - 3e-7, 1e-12);
+    EXPECT_EQ(settle(0., -1e-11), 100.);
 }
 
 TEST(SnowSlidePhysics, ShelteringUsesPhysicalReliefAcrossDifferentEdgeSpacings)
@@ -334,10 +300,10 @@ TEST(SnowSlidePhysics, ShelteringUsesPhysicalReliefAcrossDifferentEdgeSpacings)
         {
             const double head_drop = .01 * spacing * projection;
             const double grade = snowslide::accessible_grade(.01, .01 * projection, head_drop / spacing);
-            EXPECT_NEAR(snowslide::deposit_change(300., 0., 0., snowslide::exposure_limit(grade, 50., 300.), 0., .5),
-                        75., 1e-12);
-            EXPECT_NEAR(snowslide::deposit_change(300., 0., 0., snowslide::exposure_limit(grade, 25., 300.), 0., .5),
-                        112.5, 1e-12);
+            EXPECT_NEAR(snowslide::exchange_rate(300., 0., 0., snowslide::exposure_limit(grade, 50., 300.), 0.).rate,
+                        150., 1e-12);
+            EXPECT_NEAR(snowslide::exchange_rate(300., 0., 0., snowslide::exposure_limit(grade, 25., 300.), 0.).rate,
+                        225., 1e-12);
         }
     EXPECT_EQ(snowslide::accessible_grade(.01, .008, 0.), 0.);  // all downhill exits blocked
     EXPECT_EQ(snowslide::accessible_grade(0., 0., .005), .005); // local summit drains
@@ -361,19 +327,15 @@ TEST(SnowSlidePhysics, WindErosionReducesMassAndBothDepthsBeforeRelease)
     EXPECT_DOUBLE_EQ(vertical, 0);
 }
 
-// Convergence and benchmark comparisons retain their original strict reference.
-// Make every accuracy setting explicit so a change in defaults cannot weaken them.
+// Limit the final mobile mass separately from the BDF truncation error.
 config_file strict_event()
 {
     config_file cfg;
-    cfg.put("event_step", .25);
-    cfg.put("event_abs_tol", .1);
-    cfg.put("event_rel_tol", .01);
+    cfg.put("cvode_abs_tol", 1e-6);
+    cfg.put("cvode_rel_tol", 1e-6);
     cfg.put("event_tail_abs_tol", .1);
     cfg.put("event_tail_rel_tol", 1e-8);
     cfg.put("event_tail_max_step", "auto");
-    cfg.put("event_transport_abs_tol", 1e-9);
-    cfg.put("event_tail_transport_abs_tol", 1e-9);
     return cfg;
 }
 
@@ -508,7 +470,10 @@ FanFootprint fan_footprint(int upstream_spacing, int downstream_spacing, config_
     const double total = boost::mpi::all_reduce(fan->_comm_world, released, std::plus<double>());
     EXPECT_NEAR(total, 100. * 40. * 80., 1e-6);
     EXPECT_NEAR(std::accumulate(mass.begin(), mass.end(), 0.), total, 1e-6);
-    EXPECT_NEAR(moments[0], total, 1e-4);
+    // The footprint samples only x > 160 m. A trace can settle above that
+    // section. Require all but one part per billion to reach the fan, in
+    // addition to the whole-domain conservation check above.
+    EXPECT_NEAR(moments[0], total, 1e-9 * total);
     double left = 0., right = xs.back();
     while (right - left > .001)
     {
@@ -543,7 +508,7 @@ TEST(SnowSlideEvent, ReversingAFourToOneMeshTransitionPreservesTheFanFootprint)
 
 TEST(SnowSlideEvent, LateralMobilityWidensTheFanAtFixedDownhillMobility)
 {
-    // E8 integration, identical 320,000 kg release and identical terrain.
+    // Identical 320,000 kg release and terrain with the default integration tolerances.
     const auto routed = [](double lateral)
     {
         config_file cfg;
@@ -577,7 +542,7 @@ TEST(SnowSlideEvent, RejectsNonpositiveShelterLength)
     EXPECT_NO_THROW({ snowslide_pde slide(cfg); });
 }
 
-TEST(SnowSlideEvent, TailStepCeilingCanMatchOrExceedTheInitialCeiling)
+TEST(SnowSlideEvent, TailStepCeilingCanMatchOrExceedTheActiveCeiling)
 {
     config_file cfg;
     cfg.put("event_step", 8.);
@@ -598,13 +563,12 @@ TEST(SnowSlideEvent, TailStepCeilingCanMatchOrExceedTheInitialCeiling)
 
 TEST(SnowSlideEvent, AccurateTailIntervalsCanOutgrowTheAutomaticCeiling)
 {
-    EXPECT_EQ(snowslide::tail_step_ceiling(8., 8., 2., {}), 1024.);
-    EXPECT_EQ(snowslide::tail_step_ceiling(1024., 800., 2., {}), 1024.);
-    EXPECT_EQ(snowslide::tail_step_ceiling(1024., 1024., 1., {}), 1024.);
-    EXPECT_EQ(snowslide::tail_step_ceiling(1024., 1024., 1.5, {}), 2048.);
-    EXPECT_EQ(snowslide::tail_step_ceiling(2048., 2048., 2., {}), 4096.);
-    EXPECT_EQ(snowslide::tail_step_ceiling(1024., 1024., 2., 1024.), 1024.);
-    EXPECT_EQ(snowslide::tail_step_ceiling(8., 8., 2., 8.), 8.);
+    EXPECT_EQ(snowslide::tail_step_ceiling(8., true, {}), 1024.);
+    EXPECT_EQ(snowslide::tail_step_ceiling(1024., false, {}), 1024.);
+    EXPECT_EQ(snowslide::tail_step_ceiling(1024., true, {}), 2048.);
+    EXPECT_EQ(snowslide::tail_step_ceiling(2048., true, {}), 4096.);
+    EXPECT_EQ(snowslide::tail_step_ceiling(1024., true, 1024.), 1024.);
+    EXPECT_EQ(snowslide::tail_step_ceiling(8., true, 8.), 8.);
 }
 
 TEST(SnowSlideEvent, TailStoppingTolerancesRequireAPositiveMassBound)
@@ -747,21 +711,16 @@ void check_saturated_contour(config_file cfg, double rise, double release_swe, d
 
 void check_saturated_contour(double rise, double sheltered_swe = 0.)
 {
-    auto cfg = strict_event();
-    cfg.put("event_step", 8.);
-    check_saturated_contour(cfg, rise, 1500., sheltered_swe);
+    check_saturated_contour(strict_event(), rise, 1500., sheltered_swe);
 }
 
 TEST(SnowSlideEvent, SaturatedFacesSettleAcrossALevelSharedEdge) { check_saturated_contour(110.); }
 
-TEST(SnowSlideEvent, SteepDepositDrainsInsteadOfAlternatingAcrossTwoHalfSteps)
+TEST(SnowSlideEvent, SteepDepositDrainsWithALargeStepCeiling)
 {
-    // Start directly at the E8 tail ceiling. The sheltered receiver stands
-    // 7 mm above the retained donor. The released layer stands 5.39 mm tall
-    // when mobile and 10.1 mm when deposited. Previously one half-step
-    // deposited it all and the next lifted it all, with zero edge flux.
-    // The 1.62 mm difference from a full step passed the 2 mm error check
-    // for 100,000 trials. Require transfer to the receiver and mass closure.
+    // The sheltered receiver stands 7 mm above the retained donor. The
+    // released layer stands 5.39 mm tall when mobile and 10.1 mm when
+    // deposited. Require transfer to the receiver and mass closure.
     config_file cfg;
     cfg.put("event_step", 4096.);
     cfg.put("event_tail_abs_tol", .1);
@@ -774,7 +733,7 @@ TEST(SnowSlideEvent, SteepDepositRespectsNormalReliefOnASkewTrack)
     // At a 12 m apex shift the centres differ by 18.33 m in elevation,
     // all along the edge. The corrected normal drop is +2.49 mm with
     // the layer deposited and -1.28 mm with it fully mobile. Using just
-    // the centre clearance let the two half-steps undo each other forever.
+    // the centre clearance would miss this reversal.
     config_file cfg;
     cfg.put("event_step", 4096.);
     cfg.put("event_tail_abs_tol", .1);
@@ -912,12 +871,10 @@ TEST(SnowSlideEvent, NearlyLevelRunoutBoundsTheRemainingDepositOnTheSmallerFace)
     }
     EXPECT_NEAR(boost::mpi::all_reduce(fan->_comm_world, net, std::plus<double>()), 0.0, 1e-12);
 
-    // Drain to the strict relative threshold starting at a 0.25 interval.
-    // Holding that cap throughout the tail would exhaust the 100,000-trial guard.
-    cfg.put("event_tail_abs_tol", 0.0);
-    // This 7.8e-8 kg target gives each face less than the strict SWE floor even with
-    // a relaxed tail ceiling. The smaller face must still receive its full deposit.
-    cfg.put("event_tail_transport_abs_tol", 1e-5);
+    // This 7.8e-8 kg target requires the integration error to resolve a
+    // 1e-8 mm layer on the donor. The smaller face receives twice that SWE.
+    cfg.put("event_tail_abs_tol", 0.);
+    cfg.put("cvode_abs_tol", 1e-10);
     snowslide_pde reference(cfg);
     reference.global_param = slide.global_param;
     reference.init(domain);
@@ -976,6 +933,62 @@ pt::ptree fan_spec()
     return spec;
 }
 
+TEST(SnowSlideEvent, InitIdentifiesInvalidFacesAndEdgesOnEveryRank)
+{
+    const boost::mpi::communicator comm;
+    if (comm.size() > 4)
+        GTEST_SKIP() << "The fixture has four faces";
+    // Face 3 belongs to the last rank. Its details must also reach rank zero,
+    // even if all of rank zero's own checks passed.
+    const auto owner = "rank=" + std::to_string(comm.size() - 1);
+    const auto check = [&](pt::ptree spec, std::initializer_list<std::string> expected)
+    {
+        auto fan = std::make_shared<FanMesh>();
+        fan->from_json(spec);
+        mesh domain = fan;
+        config_file cfg;
+        cfg.put("release_profile", "chm_vionnet_2021");
+        snowslide_pde slide(cfg);
+        slide.global_param = std::make_shared<global>();
+        std::set<std::string> variables;
+        for (const auto& v : *slide.provides())
+            variables.insert(v.name);
+        fan->init_timeseries(variables);
+        fan->distribute();
+        try
+        {
+            slide.init(domain);
+            FAIL() << "Accepted invalid mesh";
+        }
+        catch (const module_error& e)
+        {
+            const auto message = boost::diagnostic_information(e);
+            for (const auto& field : expected)
+                EXPECT_NE(message.find(field), std::string::npos) << field << " missing from " << message;
+        }
+    };
+
+    auto spec = fan_spec();
+    spec.put_child("parameters.CanopyHeight", spec.get_child("parameters.snowslide_outlet"));
+    spec.get_child("parameters.CanopyHeight").back().second.put_value(-1.25);
+    check(spec, {owner, "gid=3", "check=holding_depth", "vegetation=-1.25", "source=face.CanopyHeight"});
+
+    // Incorrectly pair two horizontal exterior edges. Their centres are
+    // separated along the edge but the normal distance is zero. Keep the
+    // neighbour table reciprocal so the MPI halo exchange still completes.
+    spec = graded_fan({0, 10, 20}, 1, 10);
+    auto& neighbours = spec.get_child("mesh.neigh");
+    std::next(neighbours.begin())->second.front().second.put_value(3);
+    neighbours.back().second.front().second.put_value(1);
+    check(spec, {"check=normal_distance", "gid=1 edge=0 neighbour_gid=3", "length=10",
+                 comm.size() > 1 ? "ghost=true" : "ghost=false"});
+
+    // The geometric area can be positive but in square degrees.
+    spec = fan_spec();
+    spec.put("mesh.is_geographic", 1);
+    check(spec, {"rank=0", "geographic=true", "check=missing_geographic_area", "has_area=false"});
+}
+
 using ConfigChanges = std::initializer_list<std::pair<const char*, const char*>>;
 template <typename SnowField>
 void compare_event_runs(pt::ptree spec, config_file cfg, SnowField snow_swe, bool outlet, double deposit_tolerance,
@@ -1018,8 +1031,15 @@ void compare_event_runs(pt::ptree spec, config_file cfg, SnowField snow_swe, boo
         snowslide_pde replay(cfg);
         replay.global_param = reference.global_param;
         replay.init(domain);
-        replay.run(domain);
-        double balance = 0., exported = 0., released = 0., max_deposit_difference = 0.;
+        try
+        {
+            replay.run(domain);
+        }
+        catch (const module_error& e)
+        {
+            FAIL() << boost::diagnostic_information(e);
+        }
+        double balance = 0., exported = 0., released = 0., max_deposit_difference = 0., change = 0.;
         for (size_t i = 0; i < fan->size_local_faces(); ++i)
         {
             auto f = fan->face(i);
@@ -1031,6 +1051,7 @@ void compare_event_runs(pt::ptree spec, config_file cfg, SnowField snow_swe, boo
             EXPECT_NEAR(deposit, expected[i][1], deposit_tolerance); // mm SWE
             EXPECT_NEAR(1000. * (out - expected[i][2]) / f->get_area(), 0., deposit_tolerance);
             max_deposit_difference = std::max(max_deposit_difference, std::abs(deposit - expected[i][1]));
+            change += f->get_area() * std::abs(deposit - expected[i][1]) + 1000. * std::abs(out - expected[i][2]);
             expected[i] = {release, deposit, out};
             released += f->get_area() * release;
             exported += out;
@@ -1040,17 +1061,200 @@ void compare_event_runs(pt::ptree spec, config_file cfg, SnowField snow_swe, boo
         const double mass = boost::mpi::all_reduce(comm, released, std::plus<double>());
         EXPECT_GT(mass, 0.);
         EXPECT_EQ(boost::mpi::all_reduce(comm, exported, std::plus<double>()) > 0., outlet);
-        EXPECT_NEAR(boost::mpi::all_reduce(comm, balance, std::plus<double>()), 0., 1e-11 * mass);
+        const double imbalance = boost::mpi::all_reduce(comm, balance, std::plus<double>());
+        // Use a tighter budget than the module's production guard even
+        // with the iterative coupled solve and BDF history corrections.
+        EXPECT_NEAR(imbalance, 0., 1e-9 * mass);
         if (cfg.get("log_timing", false))
         {
             const double maximum = boost::mpi::all_reduce(comm, max_deposit_difference, boost::mpi::maximum<double>());
+            // The releases match. Half the L1 change in destination masses
+            // measures the minimum fraction relocated by the solver change.
+            const double fraction = boost::mpi::all_reduce(comm, change, std::plus<double>()) / (2. * mass);
             if (comm.rank() == 0)
-                SPDLOG_INFO("[snowslide_pde benchmark] changed={} max_deposit_difference_mm={:.9g}", key, maximum);
+                SPDLOG_INFO("[snowslide_pde benchmark] changed={} max_deposit_difference_mm={:.9g} "
+                            "relocated_fraction={:.9g} imbalance_kg={:.9g}",
+                            key, maximum, fraction, imbalance);
         }
     }
 }
 
-TEST(SnowSlideEvent, DefaultEventMatchesExplicitE8)
+TEST(SnowSlideEvent, CvodeDriesAnIsolatedReleaseAmongQuietFaces)
+{
+    // A small release moves down a steep chute and settles on a level fan.
+    // The other faces dilute the global RMS norm. In the old solve a single
+    // drying donor forced repeated retries even at BDF order one.
+    auto spec = graded_fan({0, 20, 40, 60, 80, 100}, 12, 20);
+    for (auto& vertex : spec.get_child("mesh.vertex"))
+    {
+        const double x = vertex.second.front().second.get_value<double>();
+        vertex.second.back().second.put_value(1000. + 2. * std::max(0., 40. - x));
+    }
+    config_file cfg;
+    cfg.put("release_profile", "chm_vionnet_2021");
+    cfg.put("lateral_mobility_length_m", 300.);
+    cfg.put("cvode_abs_tol", .001);
+    cfg.put("cvode_rel_tol", .0001);
+    cfg.put("event_tail_abs_tol", .00005); // 0.01 kg target for a 2 kg release
+    cfg.put("log_timing", true);
+    compare_event_runs(spec, cfg,
+                       [](mesh_elem f)
+                       {
+                           const double capacity = 300. * snowslide::chm_depth(f->slope(), 0., 3178.4, -1.998);
+                           if (f->cell_global_id == 1)
+                               return capacity + .01;
+                           return f->center().x() < 40. ? capacity : 0.;
+                       },
+                       false, .001, {{"cvode_max_order", "1"}});
+}
+
+TEST(SnowSlideEvent, CvodeDriesAcrossAPartitionWithoutAddingSnow)
+{
+    // Global face 23 feeds 22, which drains to 25 across the two-rank
+    // partition. Once that halo arrives, the first sweep's outflow can
+    // exceed the receiver's inventory even at BDF order one. A very small
+    // release makes accepting the negative total as roundoff detectable
+    // in the kg budget. Continue well past the usual tail threshold.
+    std::vector<int> xs;
+    for (int i = 0; i <= 24; ++i)
+        xs.push_back(i * 60);
+    auto spec = graded_fan(xs, 1, 60);
+    for (auto& vertex : spec.get_child("mesh.vertex"))
+    {
+        const double x = vertex.second.front().second.get_value<double>();
+        vertex.second.back().second.put_value(2500. - 1.5 * std::min(x, 1380.));
+    }
+    config_file cfg;
+    cfg.put("release_profile", "chm_vionnet_2021");
+    cfg.put("lateral_mobility_length_m", 300.);
+    cfg.put("cvode_abs_tol", .001);
+    cfg.put("cvode_rel_tol", .0001);
+    cfg.put("event_tail_abs_tol", 1e-10);
+    cfg.put("log_timing", true);
+    compare_event_runs(spec, cfg,
+                       [](mesh_elem f)
+                       {
+                           const double capacity = 300. * snowslide::chm_depth(f->slope(), 0., 3178.4, -1.998);
+                           if (f->cell_global_id == 23)
+                               return capacity + .0001; // 0.18 kg on 1800 m²
+                           return f->center().x() < 1380. ? capacity : 0.;
+                       },
+                       false, .0001, {{"cvode_max_order", "1"}});
+}
+
+TEST(SnowSlideEvent, CvodeRejectsInvalidControls)
+{
+    const ConfigChanges invalid{{"cvode_abs_tol", "0"},   {"cvode_rel_tol", "-1"},    {"cvode_max_order", "0"},
+                                {"cvode_max_order", "3"}, {"cvode_abs_tol", "1e-4x"}, {"cvode_rel_tol", ""},
+                                {"cvode_rel_tol", "bad"}, {"cvode_max_order", "1.5"}};
+    for (const auto& [key, value] : invalid)
+    {
+        SCOPED_TRACE(std::string(key) + "=" + value);
+        config_file cfg;
+        cfg.put(key, value);
+        EXPECT_THROW({ snowslide_pde slide(cfg); }, module_error);
+    }
+}
+
+TEST(SnowSlideEvent, CvodeSettlesSkewReversalAndProtectsShelteredExcess)
+{
+    config_file cfg;
+    cfg.put("event_tail_abs_tol", .1);
+    cfg.put("lateral_mobility_length_m", 300.);
+    // The sign of the normal drop changes as mobile snow settles. The second
+    // case overfills the receiver, whose original 1,100 mm must stay put.
+    check_saturated_contour(cfg, 110., 1.61888267, .84, 12.);
+    check_saturated_contour(cfg, 30., 1500., 1100.);
+}
+
+TEST(SnowSlideEvent, CvodeClosesOpenAndClosedFanBudgets)
+{
+    // Compare both BDF orders at the same accuracy and mass target.
+    config_file cfg;
+    cfg.put("event_tail_abs_tol", .1);
+    for (bool outlet : {false, true})
+    {
+        SCOPED_TRACE(outlet);
+        auto spec = fan_spec();
+        spec.get_child("parameters.snowslide_outlet").back().second.put_value(outlet ? 1. : 0.);
+        compare_event_runs(spec, cfg,
+                           [](mesh_elem f) { return f->cell_global_id == 0 || f->cell_global_id == 2 ? 200. : 0.; },
+                           outlet, 2., {{"cvode_max_order", "1"}});
+    }
+}
+
+TEST(SnowSlideEvent, CvodeDrainsSteepInteriorFaceOnProjectedMesh)
+{
+    auto fan = std::make_shared<FanMesh>();
+    if (fan->_comm_world.size() > 4)
+        GTEST_SKIP() << "The fixture has four faces";
+    // Project the six UGRID vertices back into the input mesh's Albers CRS.
+    // Faces 0..3 correspond to 146484, 146481, 146597 and 148002. The three
+    // neighbours have closed outer edges. This isolates the interior face
+    // where the November 10 event stalled, with synthetic initial snow.
+    std::istringstream json(R"({"mesh":{"version":"1.0.0",
+        "proj4":"+proj=aea +lat_0=40 +lon_0=-96 +lat_1=20 +lat_2=60 +x_0=0 +y_0=0 +datum=NAD83 +units=m +no_defs",
+        "is_geographic":0,"nvertex":6,"nelem":4,"vertex":[
+            [-1285451.3855387077,1389124.6802854883,2664.639892578125],
+            [-1285525.1909049293,1389114.2706796834,2559.360107421875],
+            [-1285481.701742002,1389094.9147739606,2646.139892578125],
+            [-1285513.3216785071,1389051.5114624817,2616.68994140625],
+            [-1285539.0148906366,1389164.017589163,2581.010009765625],
+            [-1285441.1428299272,1389056.1006008051,2767.510009765625]],
+        "elem":[[0,1,2],[2,1,3],[4,1,0],[0,2,5]],"neigh":[[1,3,2],[-1,-1,0],[0,-1,-1],[-1,-1,0]]},
+        "parameters":{}})");
+    pt::ptree spec;
+    pt::read_json(json, spec);
+    fan->from_json(spec);
+    mesh domain = fan;
+    config_file cfg;
+    cfg.put("release_profile", "chm_vionnet_2021");
+    cfg.put("lateral_mobility_length_m", 300.);
+    cfg.put("log_timing", true);
+    cfg.put("event_tail_abs_tol", .01); // The entire release is smaller than the default tail allowance.
+    snowslide_pde slide(cfg);
+    slide.global_param = std::make_shared<global>();
+    std::set<std::string> variables{"swe", "snowdepthavg", "snowdepthavg_vert"};
+    for (const auto& v : *slide.provides())
+        variables.insert(v.name);
+    fan->init_timeseries(variables);
+    fan->distribute();
+    slide.init(domain);
+
+    // With a 0.513 m column on face 1, the corrected exit closes when the
+    // release is fully mobile and reopens as the denser debris settles.
+    constexpr double excess = 1.61888267;
+    constexpr std::array vertical{0., .513, .6, .5};
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        const auto id = f->cell_global_id;
+        const double normal = id == 0 ? snowslide::chm_depth(f->slope(), 0., 3178.4, -1.998) + excess / 300.
+                                      : vertical[id] * std::cos(f->slope());
+        (*f)["swe"_s] = normal * 300.;
+        (*f)["snowdepthavg"_s] = normal;
+        (*f)["snowdepthavg_vert"_s] = normal / std::cos(f->slope());
+    }
+    slide.run(domain);
+    double net = 0.;
+    for (size_t i = 0; i < fan->size_local_faces(); ++i)
+    {
+        auto f = fan->face(i);
+        const auto id = f->cell_global_id;
+        EXPECT_NEAR((*f)["avalanche_release_swe"_s], id == 0 ? excess : 0., 1e-9);
+        const double deposit = (*f)["avalanche_deposit_swe"_s];
+        EXPECT_GE(deposit, 0.);
+        if (id == 1)
+            EXPECT_GT(deposit, 0.);
+        if (id >= 2)
+            EXPECT_NEAR(deposit, 0., 1e-8);
+        EXPECT_DOUBLE_EQ((*f)["avalanche_export_volume"_s], 0.);
+        net += (*f)["delta_avalanche_mass"_s];
+    }
+    EXPECT_NEAR(boost::mpi::all_reduce(fan->_comm_world, net, std::plus<double>()), 0., 1e-8);
+}
+
+TEST(SnowSlideEvent, DefaultEventMatchesExplicitCvodeSettings)
 {
     // Every override should leave the exact same release, face deposits and outlet export.
     auto spec = fan_spec();
@@ -1058,13 +1262,12 @@ TEST(SnowSlideEvent, DefaultEventMatchesExplicitE8)
     compare_event_runs(spec, {}, [](mesh_elem f)
                        { return f->cell_global_id == 0 || f->cell_global_id == 2 ? 500. : 0.; }, true, 0.,
                        {{"event_step", "8"},
-                        {"event_abs_tol", "2"},
-                        {"event_rel_tol", "0.001"},
+                        {"cvode_abs_tol", "1e-4"},
+                        {"cvode_rel_tol", "1e-4"},
+                        {"cvode_max_order", "2"},
                         {"event_tail_abs_tol", "5"},
                         {"event_tail_rel_tol", "0"},
-                        {"event_tail_max_step", "4096"},
-                        {"event_transport_abs_tol", "1e-5"},
-                        {"event_tail_transport_abs_tol", "1e-5"}});
+                        {"event_tail_max_step", "4096"}});
 }
 
 TEST(SnowSlideEvent, LateralMobilityInheritsTheConfiguredDownhillLength)
@@ -1078,29 +1281,18 @@ TEST(SnowSlideEvent, LateralMobilityInheritsTheConfiguredDownhillLength)
                        0., {{"lateral_mobility_length_m", "90"}});
 }
 
-TEST(SnowSlideEvent, TransportTolerancePreservesTheFanDepositAndOutletBudget)
+TEST(SnowSlideEvent, CvodeTolerancesPreserveTheFanDepositAndOutletBudget)
 {
     auto spec = fan_spec();
     spec.get_child("parameters.snowslide_outlet").back().second.put_value(1.);
-    auto cfg = strict_event();
-    cfg.put("event_step", 8.);
-    cfg.put("event_transport_abs_tol", 0.);
-    EXPECT_THROW({ snowslide_pde invalid(cfg); }, module_error);
-    cfg.put("event_transport_abs_tol", 1e-9);
-    cfg.put("event_tail_transport_abs_tol", "invalid");
-    EXPECT_THROW({ snowslide_pde invalid(cfg); }, module_error);
-    cfg.put("event_tail_transport_abs_tol", 1e-9);
-    cfg.put("event_tail_batched_sweeps", false);
-    compare_event_runs(spec, cfg, [](mesh_elem f)
-                       { return f->cell_global_id == 0 || f->cell_global_id == 2 ? 500. : 0.; }, true, .01,
-                       {{"event_transport_abs_tol", "1e-5"},
-                        {"event_tail_transport_abs_tol", "1e-5"},
-                        {"event_tail_batched_sweeps", "true"}});
+    compare_event_runs(spec, strict_event(),
+                       [](mesh_elem f) { return f->cell_global_id == 0 || f->cell_global_id == 2 ? 500. : 0.; }, true,
+                       .5, {{"cvode_abs_tol", "1e-4"}, {"cvode_rel_tol", "1e-4"}});
 }
 
 // Opt-in timing case. A connected 672-face valley with a finite hillslope release and a
 // transition from 40 m to 22 m columns exercises the many short steps seen in large bursts.
-void replay_connected_valley(double scale, config_file cfg, double deposit_tolerance, ConfigChanges changes)
+TEST(SnowSlideEvent, DISABLED_CvodeConnectedValley)
 {
     constexpr int nx = 28, ny = 12;
     std::vector<int> xs{0};
@@ -1113,47 +1305,23 @@ void replay_connected_valley(double scale, config_file cfg, double deposit_toler
         const double x = (coordinate++)->second.get_value<double>();
         const double y = (coordinate++)->second.get_value<double>() - 220.;
         coordinate->second.put_value(1700. - .78 * std::min(x, 440.) - .14 * std::max(x - 440., 0.) + .001 * (y * y));
-        if (scale != 1.)
-            for (auto& v : vertex.second)
-                v.second.put_value(scale * v.second.get_value<double>());
     }
-    cfg.put("event_step", 8.);
+    // Change only the absolute BDF tolerance. Keep the same 2:1 anisotropy
+    // and final mass budget for every replay.
+    config_file cfg;
+    cfg.put("lateral_mobility_length_m", 300.);
     cfg.put("release_profile", "chm_vionnet_2021");
     cfg.put("log_timing", true);
-    compare_event_runs(
-        spec, cfg,
-        [](mesh_elem f)
-        {
-            const int ix = f->cell_global_id / (2 * ny), iy = (f->cell_global_id / 2) % ny;
-            const double capacity = 300. * snowslide::chm_depth(f->slope(), 0., 3178.4, -1.998);
-            if (ix >= 2 && ix < 13 && iy >= 2 && iy < 10)
-                return capacity + (1250. + 180. * std::sin(ix + .2 * iy));
-            return .75 * capacity;
-        },
-        false, deposit_tolerance, changes);
-}
-
-TEST(SnowSlideEvent, DISABLED_ConnectedValleyBurst)
-{
-    replay_connected_valley(1., strict_event(), .1,
-                            {{"event_transport_abs_tol", "1e-5"}, {"event_tail_transport_abs_tol", "1e-5"}});
-}
-
-TEST(SnowSlideEvent, DISABLED_ConnectedValleyTail)
-{
-    // Scale all three coordinates together to retain the release slopes while raising
-    // the event mass to about 4.61 billion kg. The smallest triangle was 440 m².
-    constexpr double scale = 5.16064367;
-    auto cfg = strict_event();
-    cfg.put("event_transport_abs_tol", 1e-5);
-    cfg.put("event_tail_transport_abs_tol", 1e-5);
-    cfg.put("event_tail_batched_sweeps", false);
-    cfg.put("event_tail_rel_tol", 0.);
-    for (double target_kg : {57.5541275, 46084.3332})
-    {
-        cfg.put("event_tail_abs_tol", target_kg / (440. * scale * scale));
-        replay_connected_valley(scale, cfg, 1., {{"event_tail_batched_sweeps", "true"}});
-    }
+    compare_event_runs(spec, cfg,
+                       [](mesh_elem f)
+                       {
+                           const int ix = f->cell_global_id / (2 * ny), iy = (f->cell_global_id / 2) % ny;
+                           const double capacity = 300. * snowslide::chm_depth(f->slope(), 0., 3178.4, -1.998);
+                           if (ix >= 2 && ix < 13 && iy >= 2 && iy < 10)
+                               return capacity + (1250. + 180. * std::sin(ix + .2 * iy));
+                           return .75 * capacity;
+                       },
+                       false, 10., {{"cvode_abs_tol", ".001"}, {"cvode_abs_tol", ".01"}});
 }
 
 TEST(SnowSlideEvent, DepositDensityUsesTheReceivingColumnAndSurvivesTheHandoff)
@@ -1403,7 +1571,7 @@ TEST_P(SnowSlideFan, TwoSourcesFeedTwoFanFacesAndCloseTheWaterBudget)
     slide.global_param->first_time_step = false;
     slide.run(domain);
     // A closed and an exporting event must give the same fan split on all partitions.
-    std::vector<double> adaptive_deposit(fan->size_local_faces());
+    std::vector<double> initial_deposit(fan->size_local_faces());
     double net = 0, exported = 0;
     for (size_t i = 0; i < fan->size_local_faces(); ++i)
     {
@@ -1423,7 +1591,7 @@ TEST_P(SnowSlideFan, TwoSourcesFeedTwoFanFacesAndCloseTheWaterBudget)
         exported += (*f)["avalanche_export_volume"_s];
         RecordProperty("face_" + std::to_string(f->cell_global_id) + "_deposit_mm",
                        std::to_string((*f)["avalanche_deposit_swe"_s]));
-        adaptive_deposit[i] = (*f)["avalanche_deposit_swe"_s];
+        initial_deposit[i] = (*f)["avalanche_deposit_swe"_s];
     }
     net = boost::mpi::all_reduce(fan->_comm_world, net, std::plus<double>());
     exported = boost::mpi::all_reduce(fan->_comm_world, exported, std::plus<double>());
@@ -1461,11 +1629,12 @@ TEST_P(SnowSlideFan, TwoSourcesFeedTwoFanFacesAndCloseTheWaterBudget)
         for (size_t k = 0; k < keys.size(); ++k)
             EXPECT_DOUBLE_EQ((*fan->face(i))[keys[k]], saved[i][k]);
 
-    // Repeat the same snapshot at a much finer fixed event step.
-    config_file fixed = config;
-    fixed.put("adaptive", false);
-    fixed.put("event_step", 0.005);
-    snowslide_pde reference(fixed);
+    // Repeat the same snapshot with tighter integration tolerances,
+    // leaving the event's stopping mass unchanged.
+    config_file refined = config;
+    refined.put("cvode_abs_tol", 1e-7);
+    refined.put("cvode_rel_tol", 1e-7);
+    snowslide_pde reference(refined);
     if (trace)
         reference.set_optional_found("crocus_pending_snow");
     reference.global_param = slide.global_param;
@@ -1474,7 +1643,7 @@ TEST_P(SnowSlideFan, TwoSourcesFeedTwoFanFacesAndCloseTheWaterBudget)
     for (size_t i = 0; i < saved.size(); ++i)
     {
         auto f = fan->face(i);
-        EXPECT_NEAR((*f)["avalanche_deposit_swe"_s], adaptive_deposit[i], 2.0);
+        EXPECT_NEAR((*f)["avalanche_deposit_swe"_s], initial_deposit[i], 2.0);
         (*f)["swe"_s] = 0;
     }
     slide.run(domain);

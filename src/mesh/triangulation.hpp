@@ -62,6 +62,7 @@ inline int omp_get_max_threads() { return 1;}
 #include <memory>
 #include <random> // for send/recv tag generation
 #include <set>
+#include <source_location>
 #include <stack>
 #include <unordered_set>
 #include <utility>
@@ -155,7 +156,11 @@ typedef CGAL::Projection_traits_xy_3<K> Gt; //allows for using 2D algorithms on 
 
 typedef ex_vertex<Gt> Vb; //custom vertex class
 
-
+namespace mesh_diagnostics
+{
+void report_invalid_slope(size_t gid, bool geographic, bool normal_null_before, const arma::vec& normal,
+                          const arma::vec& vertical, double cosine, const std::source_location& caller);
+}
 
 /**
 * \class face
@@ -211,7 +216,15 @@ public:
     * Slope of the face. Calculated on first use, subsequent usages will not recalculate
     * \return slope [rad]
     */
-    double slope();
+    double slope(const std::source_location& caller = std::source_location::current());
+
+    // Inspect lazy state without calling either getter or exposing mutable cache storage.
+    struct SlopeCacheState
+    {
+        double slope;
+        bool normal_null;
+    };
+    [[nodiscard]] SlopeCacheState slope_cache_state() const noexcept { return {_slope, !_normal}; }
 
     /**
     * Normalized face normal. Calculated on first use, subsequent usages will not recalculate
@@ -1500,11 +1513,12 @@ double face<Gt, Fb>::edge_length(int i)
 };
 
 template < class Gt, class Fb>
-double face<Gt, Fb>::slope()
+double face<Gt, Fb>::slope(const std::source_location& caller)
 {
     if (_slope == -1)
     {
-        if(!_normal)
+        const bool normal_null_before = !_normal;
+        if (normal_null_before)
             this->normal();
 
         //z surface normal
@@ -1518,7 +1532,13 @@ double face<Gt, Fb>::slope()
         normal(1) = (*_normal)[1];
         normal(2) = (*_normal)[2];
 
-        _slope = acos(arma::norm_dot(normal, n));
+        // Preserve the actual argument to acos. Another module may have cached
+        // a NaN long before a consumer validates the terrain.
+        const double cosine = arma::norm_dot(normal, n);
+        _slope = std::acos(cosine);
+        if (!std::isfinite(_slope))
+            mesh_diagnostics::report_invalid_slope(cell_global_id, _is_geographic, normal_null_before, normal, n,
+                                                   cosine, caller);
     }
 
     return _slope;
