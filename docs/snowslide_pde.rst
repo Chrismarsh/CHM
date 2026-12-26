@@ -308,10 +308,14 @@ diluted by many inactive faces. Check sensitivity on the affected tracks.
 Euler with the same coupled equations.
 
 Before accepting each interval, a projection corrects the mobile fraction
-at fixed total. If the correction exceeds :math:`a+r|m_i|`, or if total
-snow or export would be negative by more than :math:`10^{-9}` mm, CVODE
-retries the interval on every rank. The final domain budget check still
-applies, including any roundoff corrections at drying fronts.
+at fixed total. If the correction exceeds :math:`a+r|m_i|`, CVODE retries
+the interval on every rank. A negative total or export also forces a retry
+unless setting it to zero would add at most :math:`10^{-9}` mm SWE and at
+most one interval's share of the mass budget. This second limit divides
+the allowed imbalance in kg by the 100,000-interval safety cap. It matters
+for small releases on large triangles, where even a tiny depth correction
+can add appreciable mass. Both limits apply to each component on each face.
+The final domain audit checks the sum over all faces and intervals.
 
 At every rate evaluation, SnowSlide recomputes the donor reconstruction,
 stationary surface, head gradients and accessible exits using the current
@@ -346,9 +350,24 @@ to five batches of two forward and backward Gauss–Seidel sweep pairs.
 After each batch it exchanges the corrections at partition boundaries and
 checks the full linear residual on all ranks. The defect, scaled by the
 smaller of the plan area and the shifted diagonal, must be at most 1% of
-:math:`a+r|m_i|` on every face. Otherwise CHM solves the same system on its Trilinos
-graph with Belos GMRES and Ifpack2 ILUT. CVODE still checks Newton
-convergence and the BDF error after a successful sweep.
+:math:`a+r|m_i|` on every face.
+
+The sweep recovers total SWE from the fluxes so the two sides of an
+interior edge cancel. Immediately after a halo exchange this total can
+differ from the sum of the local mobile and deposit estimates by the row
+residual divided by face area. At a drying front that difference can
+exceed the snow left on the face. If the total would violate the projection
+limit and the discrepancy exceeds that limit, the solver continues
+the same linear solve. This lets the next sweep use the updated neighbour
+values before CVODE decides whether to shorten the interval.
+
+If either check still fails after five batches, CHM solves the same system
+on its Trilinos graph with Belos GMRES and Ifpack2 ILUT. After GMRES
+converges, one halo exchange shares the mobile increments. The solver then
+recovers total SWE from the paired fluxes just as it does for the sweeps.
+This prevents the residual of an approximate GMRES solution from appearing
+as added or lost mass. CVODE still checks Newton convergence, the inventory
+constraints and the BDF error.
 
 Event timing and completion
 ---------------------------
@@ -406,7 +425,10 @@ is sheltered, the event needs no transport solves.
 step. ``newton_iterations`` counts Newton iterations and ``residuals`` counts
 rate evaluations. ``local_sweeps`` counts forward/backward Gauss–Seidel
 pairs for the shifted Newton system and ``linear_solves`` counts calls to
-Belos.
+Belos. ``drying_refinements`` counts sweep batches that passed the usual
+residual check on all ranks but needed more work because a drying face
+had an unresolved negative total. These refinements stay within the
+current Newton solve and do not count as rejected CVODE intervals.
 
 When projections fail, ``negative_total_hits``, ``negative_export_hits``,
 ``negative_mobile_hits``, ``excess_mobile_hits`` and ``nonfinite_hits`` count

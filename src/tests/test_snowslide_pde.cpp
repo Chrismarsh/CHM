@@ -1108,6 +1108,40 @@ TEST(SnowSlideEvent, CvodeDriesAnIsolatedReleaseAmongQuietFaces)
                        false, .001, {{"cvode_max_order", "1"}});
 }
 
+TEST(SnowSlideEvent, CvodeDriesAcrossAPartitionWithoutAddingSnow)
+{
+    // Global face 23 feeds 22, which drains to 25 across the two-rank
+    // partition. Once that halo arrives, the first sweep's outflow can
+    // exceed the receiver's inventory even at BDF order one. A very small
+    // release makes accepting the negative total as roundoff detectable
+    // in the kg budget. Continue well past the usual tail threshold.
+    std::vector<int> xs;
+    for (int i = 0; i <= 24; ++i)
+        xs.push_back(i * 60);
+    auto spec = graded_fan(xs, 1, 60);
+    for (auto& vertex : spec.get_child("mesh.vertex"))
+    {
+        const double x = vertex.second.front().second.get_value<double>();
+        vertex.second.back().second.put_value(2500. - 1.5 * std::min(x, 1380.));
+    }
+    config_file cfg;
+    cfg.put("release_profile", "chm_vionnet_2021");
+    cfg.put("lateral_mobility_length_m", 300.);
+    cfg.put("cvode_abs_tol", .001);
+    cfg.put("cvode_rel_tol", .0001);
+    cfg.put("event_tail_abs_tol", 1e-10);
+    cfg.put("log_timing", true);
+    compare_event_runs(spec, cfg,
+                       [](mesh_elem f)
+                       {
+                           const double capacity = 300. * snowslide::chm_depth(f->slope(), 0., 3178.4, -1.998);
+                           if (f->cell_global_id == 23)
+                               return capacity + .0001; // 0.18 kg on 1800 m²
+                           return f->center().x() < 1380. ? capacity : 0.;
+                       },
+                       false, .0001, {{"cvode_max_order", "1"}});
+}
+
 TEST(SnowSlideEvent, CvodeRejectsInvalidControls)
 {
     const ConfigChanges invalid{

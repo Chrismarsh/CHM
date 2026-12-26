@@ -66,6 +66,7 @@ class snowslide_pde : public module_base
     {
         std::array<Edge, 3> edges;
         double bed{}, area{}, slope{}, cosine{}, vegetation{}, deposit_density{};
+        double roundoff_mm{}; // per-component projection limit for this event
         bool outlet{}, water{};
         snowslide::Release source{};
     };
@@ -97,7 +98,7 @@ class snowslide_pde : public module_base
     };
     struct EventTiming
     {
-        size_t residuals{}, linear_solves{}, local_sweeps{};
+        size_t residuals{}, linear_solves{}, local_sweeps{}, drying_refinements{};
         size_t gmres_iterations{};
         int gmres_max_iterations{};
         double residual_seconds{}, halo_seconds{}, linear_halo_seconds{}, linear_seconds{}, ilut_seconds{},

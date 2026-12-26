@@ -13,6 +13,7 @@ REGISTER_MODULE_CPP(snowslide_pde);
 namespace
 {
 using Clock = std::chrono::steady_clock;
+constexpr long max_event_steps = 100000;
 constexpr double mass_roundoff_mm = 1e-9;   // maximum roundoff correction for total SWE and export
 constexpr double milestone_fraction = 1e-4; // remaining fraction at 99.99% settled or exported
 
@@ -835,9 +836,9 @@ bool snowslide_pde::cvode_project(std::span<const double> y, std::span<double> c
         ProjectionStats::Reason reason;
         if (!std::isfinite(total + out + y[i]))
             reason = ProjectionStats::nonfinite;
-        else if (total < -mass_roundoff_mm)
+        else if (total < -cells[i].roundoff_mm)
             reason = ProjectionStats::inventory;
-        else if (out < -mass_roundoff_mm)
+        else if (out < -cells[i].roundoff_mm)
             reason = ProjectionStats::exported;
         else if (std::abs(m - y[i]) > cvode_abs_tol + cvode_rel_tol * m)
             reason = y[i] < 0. ? ProjectionStats::below_zero : ProjectionStats::above_total;
@@ -908,6 +909,17 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
         const auto& row = cvode_rows[i];
         surfaces[i].gx = (row.shifted_rhs - neighbours(i)) / row.shifted_diagonal;
     };
+    // Recover total SWE from the same paired flux on both sides of every
+    // edge, even when the linear solution is approximate. Recovering S
+    // from the local deposit equation instead would put each unresolved
+    // row residual into the mass budget. The total shift cancels here.
+    const auto recover = [&](size_t i, double x, double off)
+    {
+        const auto& row = cvode_rows[i];
+        correction[i] = mobile_shift(i) + x;
+        correction[n + i] = rhs[n + i] - (gamma * row.diagonal * x + off) / cells[i].area;
+        correction[2 * n + i] = rhs[2 * n + i] + gamma * row.export_speed * x;
+    };
     const double halo_before = timing ? timing->halo_seconds : 0.;
     for (int batch = 0; batch < 5; ++batch)
     {
@@ -923,9 +935,16 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
             timing->local_sweeps += 2;
 
         // Check the full shifted system, including off-rank neighbours.
-        // Recover x_S from the flux divergence so internal edge corrections
-        // cancel even before a sweep has converged to machine precision.
-        double defect = 0.;
+        // One reduction still decides whether all ranks can stop. Give
+        // ordinary residual failures priority so the timing counter measures
+        // only batches that would otherwise have ended the linear solve.
+        enum SweepStatus
+        {
+            converged,
+            refine_drying,
+            refine_residual
+        };
+        auto status = converged;
         for (size_t i = 0; i < n; ++i)
         {
             const auto& row = cvode_rows[i];
@@ -934,16 +953,28 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
             // linear solve. Scale by the smaller diagonal so this test
             // covers both the mobile increment and total SWE balance.
             const double weight = cvode_abs_tol + cvode_rel_tol * std::max(0., surfaces[i].mobile);
-            const double error = std::abs(row.shifted_rhs - row.shifted_diagonal * x - off) /
-                                 (weight * std::min(cells[i].area, row.shifted_diagonal));
-            defect = std::isfinite(error) ? std::max(defect, error) : std::numeric_limits<double>::infinity();
-            correction[i] = mobile_shift(i) + x;
-            // The total shift cancels in this flux form. Neighbours and
-            // outlets see only x, the increment relative to P(y).
-            correction[n + i] = rhs[n + i] - (gamma * row.diagonal * x + off) / cells[i].area;
-            correction[2 * n + i] = rhs[2 * n + i] + gamma * row.export_speed * x;
+            const double residual = row.shifted_rhs - row.shifted_diagonal * x - off;
+            const double error = std::abs(residual) / (weight * std::min(cells[i].area, row.shifted_diagonal));
+            if (!std::isfinite(error) || error > .01)
+                status = refine_residual;
+            recover(i, x, off);
+
+            // The conservative total above differs from the local m+D
+            // recovery by residual / area. In particular, the halo just
+            // refreshed an off-rank x that this sweep had not yet seen.
+            // A residual acceptable at 1% of atol can still overdraw a
+            // nearly dry face. Resolve that discrepancy here, before the
+            // projection asks CVODE to retry the entire interval. A negative
+            // trial with a resolved row still goes to the projection check.
+            const double limit = cells[i].roundoff_mm;
+            if (status == converged && y[n + i] + correction[n + i] < -limit &&
+                std::abs(residual) > limit * cells[i].area)
+                status = refine_drying;
         }
-        if (global_max(domain, defect) <= .01)
+        const auto worst = global_max(domain, status);
+        if (timing && worst == refine_drying)
+            ++timing->drying_refinements;
+        if (worst == converged)
         {
             if (timing)
             {
@@ -968,6 +999,17 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
 
     const auto result =
         problem->Solve(false, timing ? &timing->ilut_seconds : nullptr, timing ? &timing->gmres_seconds : nullptr);
+    if (result.converged)
+    {
+        // Belos returns owned increments. Refresh their ghosts once so the
+        // conservative recovery also holds across partition boundaries.
+        const auto x = problem->getSolutionView();
+        for (size_t i = 0; i < n; ++i)
+            surfaces[i].gx = x[i];
+        exchange_halo(domain, {gx_key});
+        for (size_t i = 0; i < n; ++i)
+            recover(i, x[i], neighbours(i));
+    }
     if (timing)
     {
         ++timing->linear_solves;
@@ -976,19 +1018,7 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
         timing->linear_seconds += std::chrono::duration<double>(Clock::now() - start).count();
         timing->linear_halo_seconds += timing->halo_seconds - halo_before;
     }
-    if (!result.converged)
-        return false;
-    const auto x = problem->getSolutionView();
-    for (size_t i = 0; i < n; ++i)
-    {
-        const auto& r = cvode_rows[i].exchange;
-        const double speed = cvode_rows[i].export_speed;
-        correction[i] = mobile_shift(i) + x[i];
-        correction[n + i] =
-            total_shift(i) + x[i] + (deposit_rhs(i) + gamma * r.d_mobile * x[i]) / (1. - gamma * r.d_deposit);
-        correction[2 * n + i] = rhs[2 * n + i] + gamma * speed * x[i];
-    }
-    return true;
+    return result.converged;
 }
 
 void snowslide_pde::run(mesh& domain)
@@ -1051,6 +1081,7 @@ void snowslide_pde::run(mesh& domain)
     // to the mass budget, the stopping criterion and the gross snow-column transfer.
     eligible = global_sum(domain, eligible);
     const double released = eligible > 0. ? initialize_release(domain, state) : 0.;
+    const double budget_kg = 1e-7 * std::max(1.0, released);
     const double release_halo_seconds = timing ? timing->halo_seconds : 0.;
     // Both stopping tests are expressed in kg and apply to currently mobile snow.
     // The absolute test bounds the final in-place addition even on the smallest
@@ -1067,7 +1098,7 @@ void snowslide_pde::run(mesh& domain)
     const auto failures = [&] { return stats.error_failures + stats.nonlinear_failures + stats.projection_failures; };
     const auto event_status = [&]
     {
-        return fmt::format(
+        auto status = fmt::format(
             "event_step={:.6g} cvode_abs_tol={:.6g} cvode_rel_tol={:.6g} "
             "cvode_order={} newton_iterations={} event_time={:.6g} next_step={:.6g} "
             "step_limit={:.6g} largest_step={:.6g} cap_fraction={:.4f} step_99_99={} "
@@ -1078,6 +1109,9 @@ void snowslide_pde::run(mesh& domain)
             step_limit, largest_step, stats.steps ? static_cast<double>(steps_at_cap) / stats.steps : 0., step_99_99,
             stats.error_failures, stats.nonlinear_failures, stats.projection_failures, released, remaining, target_mass,
             mobility, lateral_mobility, eligible, eligible - released);
+        if (timing)
+            status += fmt::format(" drying_refinements={}", timing->drying_refinements);
+        return status;
     };
     // A few mm on a large face can account for the entire remaining mass.
     // Locate that face only at progress reports or failure, outside the hot
@@ -1125,8 +1159,16 @@ void snowslide_pde::run(mesh& domain)
     {
         const size_t n = cells.size();
         std::vector<double> initial(3 * n);
+        // On small releases, even 1e-9 mm over a large triangle can
+        // consume the entire mass budget. Limit a single component's
+        // correction to one interval's share. The final audit checks
+        // the combined effect of all faces and both inventories.
+        const double correction_kg = budget_kg / max_event_steps;
         for (size_t i = 0; i < n; ++i)
+        {
             initial[i] = initial[n + i] = state[i].mobile;
+            cells[i].roundoff_mm = std::min(mass_roundoff_mm, correction_kg / cells[i].area);
+        }
         cvode_rows.resize(n);
         try
         {
@@ -1175,7 +1217,7 @@ void snowslide_pde::run(mesh& domain)
                     integrator.set_max_step(limit);
                 }
                 step = std::min(step_limit, stats.next_step);
-                if (remaining > target_mass && stats.steps >= 100000)
+                if (remaining > target_mass && stats.steps >= max_event_steps)
                     throw std::runtime_error("event did not settle");
                 if (timing && (stats.steps == 1000 || stats.steps == 10000))
                 {
@@ -1204,7 +1246,7 @@ void snowslide_pde::run(mesh& domain)
         accounted += cells[i].area * (state[i].deposited + state[i].exported);
     }
     const double imbalance = global_sum(domain, accounted) - released;
-    if (!std::isfinite(imbalance) || std::abs(imbalance) > 1e-7 * std::max(1.0, released))
+    if (!std::isfinite(imbalance) || std::abs(imbalance) > budget_kg)
         CHM_THROW_EXCEPTION(module_error, "snowslide_pde mass balance failed (kg): " + std::to_string(imbalance));
     for (size_t i = 0; i < state.size(); ++i)
     {
