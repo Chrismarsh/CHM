@@ -124,8 +124,8 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
         CHM_THROW_EXCEPTION(module_error, "CVODE needs positive cvode_abs_tol, nonnegative "
                                           "cvode_rel_tol and cvode_max_order 1 or 2");
     // The event's stopping mass is independent of CVODE's local error tolerances.
-    tail_abs_tol = numeric_option("event_tail_abs_tol", 5.);
-    tail_rel_tol = numeric_option("event_tail_rel_tol", 0.);
+    tail_abs_tol = numeric_option("event_tail_abs_tol", 1.);
+    tail_rel_tol = numeric_option("event_tail_rel_tol", .01);
     if (cfg.get("log_timing", false))
         timing.emplace();
     for (double v :
@@ -140,10 +140,11 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
         CHM_THROW_EXCEPTION(module_error, "snowslide_pde event_tail_max_step must be finite and at least event_step");
     if (!std::isfinite(tail_abs_tol) || tail_abs_tol < 0)
         CHM_THROW_EXCEPTION(module_error, "snowslide_pde event_tail_abs_tol must be finite and nonnegative");
-    if (!std::isfinite(tail_rel_tol) || tail_rel_tol < 0 || tail_rel_tol >= 1 ||
-        (tail_rel_tol == 0 && tail_abs_tol == 0))
+    if (!std::isfinite(tail_rel_tol) || tail_rel_tol < 0 || tail_rel_tol >= 1)
+        CHM_THROW_EXCEPTION(module_error, "snowslide_pde requires event_tail_rel_tol in [0, 1)");
+    if (tail_abs_tol == 0. && (tail_rel_tol == 0. || !cfg.get_child_optional("event_tail_rel_tol")))
         CHM_THROW_EXCEPTION(module_error,
-                            "snowslide_pde requires event_tail_rel_tol in [0, 1) and a positive tail tolerance");
+                            "Disabling the local SnowSlide limit requires an explicit positive event_tail_rel_tol");
 
     conflicts("snow_slide");
     for (auto key : {"swe", "snowdepthavg", "snowdepthavg_vert"})
@@ -1305,6 +1306,7 @@ void snowslide_pde::run(mesh& domain)
     // release to have settled or exited even if it was thin everywhere.
     // Neither duplicating a valley nor adding a tiny quiet face should
     // tighten the event's mass allowance per avalanche.
+    // An explicit zero retains the historical 99.99% safeguard.
     const double target_mass = released * (tail_rel_tol > 0. ? tail_rel_tol : milestone_fraction);
     size_t above_limit = 0;
     double remaining = released;

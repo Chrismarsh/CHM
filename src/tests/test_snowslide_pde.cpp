@@ -590,6 +590,7 @@ TEST(SnowSlideEvent, TailStoppingTolerancesRequireAPositiveMassBound)
 {
     config_file cfg;
     cfg.put("event_tail_abs_tol", 0.);
+    EXPECT_THROW({ snowslide_pde slide(cfg); }, module_error);
     for (double fraction : {-0.1, 0., 1.})
     {
         cfg.put("event_tail_rel_tol", fraction);
@@ -928,10 +929,8 @@ TEST(SnowSlideEvent, NearlyLevelRunoutBoundsTheRemainingDepositOnTheSmallerFace)
     // Local and global safeguards must each be able to keep the event
     // running. The donor is twice as large as the smallest face. A local
     // threshold of 0.01 mm should therefore stop near 0.01, not 0.005 mm.
-    const auto check_tail = [&](double limit, double fraction, double expected)
+    const auto check_tail = [&](double expected)
     {
-        cfg.put("event_tail_abs_tol", limit);
-        cfg.put("event_tail_rel_tol", fraction);
         snowslide_pde bounded(cfg);
         bounded.global_param = slide.global_param;
         bounded.init(domain);
@@ -944,8 +943,17 @@ TEST(SnowSlideEvent, NearlyLevelRunoutBoundsTheRemainingDepositOnTheSmallerFace)
                 EXPECT_GT(donor, .5 * expected);
             }
     };
-    check_tail(.01, .5, .01);
-    check_tail(5., 0., 1e-4);
+    cfg.put("event_tail_abs_tol", .01);
+    cfg.put("event_tail_rel_tol", .5);
+    check_tail(.01);
+    cfg.put("event_tail_abs_tol", 5.);
+    cfg.put("event_tail_rel_tol", 0.);
+    check_tail(1e-4);
+    // A 1 mm release meets the default local limit immediately. The
+    // default global limit still requires 99% of it to settle or exit.
+    cfg.erase("event_tail_abs_tol");
+    cfg.erase("event_tail_rel_tol");
+    check_tail(.01);
 }
 
 enum class Boundary
@@ -1211,7 +1219,8 @@ TEST(SnowSlideEvent, CvodeDriesAnIsolatedReleaseAmongQuietFaces)
     cfg.put("lateral_mobility_length_m", 300.);
     cfg.put("cvode_abs_tol", .001);
     cfg.put("cvode_rel_tol", .0001);
-    cfg.put("event_tail_abs_tol", .00005); // 2 kg release, default mass safeguard of 0.0002 kg
+    cfg.put("event_tail_abs_tol", .00005);
+    cfg.put("event_tail_rel_tol", 1e-4); // Keep the 0.0002 kg target for this 2 kg drying test.
     cfg.put("log_timing", true);
     compare_event_runs(spec, cfg,
                        [](mesh_elem f)
@@ -1321,6 +1330,7 @@ TEST(SnowSlideEvent, CvodeResolvesOscillatingExchangeOnASaturatedContour)
     cfg.put("event_step", 4096.);
     cfg.put("event_tail_abs_tol", .1);
     cfg.put("lateral_mobility_length_m", 300.);
+    cfg.put("event_tail_rel_tol", 1e-4);
     cfg.put("cvode_abs_tol", .427312);
     cfg.put("cvode_rel_tol", .0427312);
     check_saturated_contour(cfg, 66.809308282882, 9.55247776489705, .891567791231623);
@@ -1370,7 +1380,8 @@ TEST(SnowSlideEvent, CvodeDrainsSteepInteriorFaceOnProjectedMesh)
     cfg.put("release_profile", "chm_vionnet_2021");
     cfg.put("lateral_mobility_length_m", 300.);
     cfg.put("log_timing", true);
-    cfg.put("event_tail_abs_tol", .01); // The entire release is smaller than the default tail allowance.
+    cfg.put("event_tail_abs_tol", .01);
+    cfg.put("event_tail_rel_tol", 1e-4);
     snowslide_pde slide(cfg);
     slide.global_param = std::make_shared<global>();
     std::set<std::string> variables{"swe", "snowdepthavg", "snowdepthavg_vert"};
@@ -1424,8 +1435,8 @@ TEST(SnowSlideEvent, DefaultEventMatchesExplicitCvodeSettings)
                         {"cvode_abs_tol", "1e-4"},
                         {"cvode_rel_tol", "1e-4"},
                         {"cvode_max_order", "2"},
-                        {"event_tail_abs_tol", "5"},
-                        {"event_tail_rel_tol", "0"},
+                        {"event_tail_abs_tol", "1"},
+                        {"event_tail_rel_tol", "0.01"},
                         {"event_tail_max_step", "4096"}});
 }
 

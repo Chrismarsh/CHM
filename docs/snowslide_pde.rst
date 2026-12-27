@@ -446,20 +446,19 @@ Each positive release takes at least one accepted interval. SnowSlide then
 checks both limits together after every accepted interval, across all ranks.
 
 * Every face must have at most ``event_tail_abs_tol`` mobile SWE (default
-  5 mm). This bounds the final in-place deposit directly, independent of
-  the smallest triangle in the domain.
-* The remaining mobile mass must be at most ``event_tail_rel_tol`` times the
-  released mass. Zero (the default) selects the 99.99% settlement milestone,
-  i.e. a remaining fraction of :math:`10^{-4}`. This protects a widespread
-  thin release that might already pass the local test at the first step.
+  1 mm). This bounds the final in-place deposit on each face, independent
+  of the smallest triangle in the domain.
+* At most ``event_tail_rel_tol`` of the released mass may remain mobile
+  across the domain (default 0.01). At least 99% must therefore have
+  settled or left the mesh, even for a thin, widespread release.
 
-For example, a release of one million kg must have at most 100 kg mobile
-and at most 5 mm on every face under the defaults. Earlier versions
-allowed either test to end the event and scaled the absolute limit by
-the smallest land area. Set a positive relative fraction below one to
-override the mass safeguard. With an explicit fraction, setting the
-absolute limit to zero disables only the local test. Both limits cannot
-be zero.
+For example, under the defaults a release of one million kg must have
+at most 10,000 kg still mobile and at most 1 mm SWE on every face.
+
+An explicit ``event_tail_rel_tol`` of zero retains the historical 99.99%
+settlement requirement (remaining fraction :math:`10^{-4}`). To disable
+only the local test, set ``event_tail_abs_tol`` to zero and supply an
+explicit ``event_tail_rel_tol`` greater than zero and less than one.
 
 Once the tests pass, SnowSlide deposits the remainder in place. Fresh
 deposits could become exposed if the event continued, so these limits
@@ -517,7 +516,8 @@ the current ceiling (``step_limit``), the largest accepted interval
 (``largest_step``), the fraction of accepted steps taken at their active
 ceiling (``cap_fraction``), and the first accepted step
 at which 99.99% of the release had settled or left the mesh (``step_99_99``
-is zero if that milestone was never reached). ``seconds_99_99`` reports wall
+is zero if that milestone was never reached). With the default 99% global
+limit, an event may finish before this milestone. ``seconds_99_99`` reports wall
 time to that milestone. ``residuals_99_99`` and ``linear_solves_99_99`` count
 the evaluations and global solves through that same accepted interval, including
 work on rejected trials. Subtract each from its event total to measure the tail.
