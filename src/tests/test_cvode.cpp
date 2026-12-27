@@ -114,7 +114,8 @@ void test_terminal_projection(int rank)
     catch (const std::runtime_error&)
     {
         // Like SnowSlide's failure report, this runs after integrator destruction.
-        require(stats.steps == 0 && calls > 0 && stats.projection_failures == calls,
+        require(stats.steps == 0 && calls > 0 && stats.projection_failures == calls &&
+                    stats.first_order_projection_failures == calls,
                 "Terminal projection failures missing from step statistics");
         return;
     }
@@ -181,6 +182,51 @@ void test_drying(int max_order)
     require(integrator.statistics().projection_failures == 0, "Projection retries during implicit drying");
 }
 
+void test_drying_correction(int rank, bool exhaust)
+{
+    // Force an inexact but conservative update on one rank. Either the
+    // second correction resolves the defect, or projection must retry.
+    const std::array initial{1e-5, 0.};
+    constexpr double k = 2.;
+    int solves = 0, evaluations = 0;
+    Solver integrator(
+        MPI_COMM_WORLD, initial, {.001, .0001, .2, 1},
+        [&](double, auto y, auto f)
+        {
+            ++evaluations;
+            f[0] = -k * y[0];
+            f[1] = -f[0];
+        },
+        [&](double gamma, auto y, auto b, auto x)
+        {
+            ++solves;
+            if (rank == 0 && solves <= (exhaust ? 3 : 2))
+            {
+                x[0] = -y[0] - 5e-9;
+                x[1] = -x[0];
+                return true;
+            }
+            x[0] = b[0] / (1. + gamma * k);
+            x[1] = b[1] + gamma * k * x[0];
+            return true;
+        },
+        [](auto y, auto c)
+        {
+            c[0] = c[1] = 0.;
+            return y[0] >= -1e-9;
+        },
+        [](auto y, auto dx) { return y[0] + dx[0] < -1e-9; });
+    Solver::Statistics stats;
+    const auto y = integrator.step(&stats);
+    require(stats.steps == 1 && stats.defect_corrections == 2 && solves >= 3 && stats.rhs_evaluations == evaluations,
+            "Missing collective drying corrections");
+    require(stats.projection_failures == int(exhaust) && stats.first_order_projection_failures == int(exhaust),
+            "Incorrect retry after drying corrections");
+    const double expected = initial[0] / (1. + k * integrator.time());
+    require(std::abs(y[0] - expected) < 1e-14 && std::abs(y[0] + y[1] - initial[0]) < 1e-14,
+            "Drying correction changed the backward Euler solution or total mass");
+}
+
 void test_empty_partition(int rank)
 {
     const std::vector<double> initial(rank == 0 ? 1 : 0, 2.);
@@ -243,6 +289,8 @@ int main(int argc, char** argv)
         test_linear_retry(rank);
         test_drying(1);
         test_drying(2);
+        test_drying_correction(rank, false);
+        test_drying_correction(rank, true);
         test_empty_partition(rank);
         test_callback_failure(rank, false);
         test_callback_failure(rank, true);

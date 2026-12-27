@@ -15,6 +15,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace math
 {
@@ -41,6 +42,9 @@ struct CvodeIntegrator::Impl
     Rates rates;
     LinearSolve solve;
     Projection project;
+    Refine refine;
+    std::vector<double> trial, defect, update;
+    long first_order_projection_failures{}, defect_corrections{};
     double time{}, max_step{};
     std::exception_ptr exception;
 
@@ -56,24 +60,39 @@ struct CvodeIntegrator::Impl
             SUNContext_Free(&context);
     }
 
+    // Larger values take priority when ranks request different actions.
+    enum Action : int
+    {
+        done,
+        refine_step,
+        retry,
+        failed
+    };
+
     // No exception may cross the C API. Agree on retry/failure even if just
     // one rank rejects the solve. Collective callbacks must finish their own
     // communication before reporting a rank-local error.
-    template <typename Function> int invoke(Function&& callback)
+    template <typename Function> int invoke(Function&& callback, bool* refine_requested = nullptr)
     {
-        int status = 0;
+        int status = done;
         try
         {
             if (!callback())
-                status = 1;
+                status = retry;
+            else if (refine_requested && *refine_requested)
+                status = refine_step;
         }
         catch (...)
         {
             exception = std::current_exception();
-            status = 2;
+            status = failed;
         }
         MPI_Allreduce(MPI_IN_PLACE, &status, 1, MPI_INT, MPI_MAX, comm);
-        return status == 2 ? -1 : status;
+        // Agree on refinement in the same reduction as solve success.
+        // A failed solve or an exception on any rank takes precedence.
+        if (refine_requested)
+            *refine_requested = status == refine_step;
+        return status == failed ? -1 : int(status == retry);
     }
 
     static int rhs(sunrealtype t, N_Vector y, N_Vector dy, void* data)
@@ -90,24 +109,79 @@ struct CvodeIntegrator::Impl
     static int project_state(sunrealtype, N_Vector y, N_Vector correction, sunrealtype, N_Vector, void* data)
     {
         auto& self = *static_cast<Impl*>(data);
-        return self.invoke([&] { return self.project(local(y), local(correction)); });
+        const int status = self.invoke([&] { return self.project(local(y), local(correction)); });
+        if (status > 0)
+        {
+            // GetLastOrder describes the preceding accepted interval. For
+            // the current BDF trial 1/l_1 is exactly one only at order one.
+            sunrealtype t, gamma, rl1;
+            N_Vector predictor, state, fy, zn1;
+            void* user;
+            if (CVodeGetNonlinearSystemData(self.memory, &t, &predictor, &state, &fy, &gamma, &rl1, &zn1, &user) ==
+                    CV_SUCCESS &&
+                rl1 == 1.)
+                ++self.first_order_projection_failures;
+        }
+        return status;
     }
 
     static int linear_solve(SUNLinearSolver solver, SUNMatrix, N_Vector x, N_Vector b, sunrealtype)
     {
         auto& self = *static_cast<Impl*>(solver->content);
-        const int status = self.invoke(
+        sunrealtype t, gamma, rl1;
+        N_Vector predictor, y, fy, zn1;
+        void* user;
+        bool again = false;
+        int status = self.invoke(
             [&]
             {
                 // gamma changes with both the interval and BDF order. Using h here
                 // would give the wrong Newton matrix as soon as CVODE changes order.
-                sunrealtype t, gamma, rl1;
-                N_Vector predictor, y, fy, zn1;
-                void* user;
                 check(CVodeGetNonlinearSystemData(self.memory, &t, &predictor, &y, &fy, &gamma, &rl1, &zn1, &user),
                       "CVodeGetNonlinearSystemData");
-                return self.solve(gamma, local(y), local(b), local(x));
-            });
+                if (!self.solve(gamma, local(y), local(b), local(x)))
+                    return false;
+                again = self.refine && rl1 == 1. && self.refine(local(y), local(x));
+                return true;
+            },
+            &again);
+        // A first-order drying front can need a second update when
+        // recomputing the neighbouring heads changes the active edges.
+        // Keep the work bounded and leave any remaining violation to
+        // CVODE's normal projection/retry path.
+        constexpr int max_refinements = 2;
+        for (int pass = 0; again && pass < max_refinements; ++pass)
+        {
+            // Re-evaluate the nonlinear defect at y+x. The BDF history
+            // cancels in b(y+x) = b(y) - x + gamma [f(y+x) - f(y)].
+            // Return the combined update to CVODE so that both its error
+            // test and its projection see the entire correction.
+            ++self.defect_corrections;
+            const auto state = local(y), dx = local(x), rhs = local(b), rates = local(fy);
+            for (size_t i = 0; i < dx.size(); ++i)
+                self.trial[i] = state[i] + dx[i];
+            status = self.invoke(
+                [&]
+                {
+                    self.rates(t, self.trial, self.defect);
+                    return true;
+                });
+            if (status)
+                break;
+            for (size_t i = 0; i < dx.size(); ++i)
+                self.defect[i] = rhs[i] - dx[i] + gamma * (self.defect[i] - rates[i]);
+            status = self.invoke(
+                [&]
+                {
+                    if (!self.solve(gamma, self.trial, self.defect, self.update))
+                        return false;
+                    for (size_t i = 0; i < dx.size(); ++i)
+                        dx[i] += self.update[i];
+                    again = pass + 1 < max_refinements && self.refine(state, dx);
+                    return true;
+                },
+                &again);
+        }
         // CVODE recognises a specific set of linear solver failure codes.
         if (status < 0)
             return SUN_ERR_EXT_FAIL;
@@ -116,7 +190,7 @@ struct CvodeIntegrator::Impl
 };
 
 CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options, Rates rates, LinearSolve solve,
-                                 Projection project)
+                                 Projection project, Refine refine)
     : impl(std::make_unique<Impl>())
 {
     if (!rates || !(options.absolute_tolerance > 0.) || !std::isfinite(options.absolute_tolerance) ||
@@ -129,6 +203,15 @@ CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options,
     s.rates = std::move(rates);
     s.solve = std::move(solve);
     s.project = std::move(project);
+    s.refine = std::move(refine);
+    if (s.refine)
+    {
+        if (!s.solve)
+            throw std::invalid_argument("CVODE defect correction requires an application linear solve");
+        s.trial.resize(initial.size());
+        s.defect.resize(initial.size());
+        s.update.resize(initial.size());
+    }
     if (s.project && options.nonnegative)
         throw std::invalid_argument("Choose either CVODE constraints or a custom projection");
     const auto count = static_cast<unsigned long long>(initial.size());
@@ -259,6 +342,10 @@ CvodeIntegrator::Statistics CvodeIntegrator::statistics() const
     check(CVodeGetLastOrder(mem, &stats.last_order), "CVodeGetLastOrder");
     check(CVodeGetLastStep(mem, &stats.last_step), "CVodeGetLastStep");
     check(CVodeGetCurrentStep(mem, &stats.next_step), "CVodeGetCurrentStep");
+    stats.first_order_projection_failures = impl->first_order_projection_failures;
+    stats.defect_corrections = impl->defect_corrections;
+    // These rate evaluations happen inside the application linear solver.
+    stats.rhs_evaluations += stats.defect_corrections;
     return stats;
 }
 } // namespace math

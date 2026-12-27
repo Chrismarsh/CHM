@@ -1142,14 +1142,16 @@ void snowslide_pde::run(mesh& domain)
             "cvode_order={} newton_iterations={} event_time={:.6g} next_step={:.6g} "
             "step_limit={:.6g} largest_step={:.6g} cap_fraction={:.4f} step_99_99={} "
             "error_test_failures={} nonlinear_failures={} projection_failures={} step_solve_failures={} "
-            "linear_failures={} released_kg={:.9g} "
+            "linear_failures={} projection_bdf1={} projection_bdf2={} defect_corrections={} "
+            "released_kg={:.9g} "
             "remaining_kg={:.9g} target_kg={:.9g} mobility_length_m={:.6g} lateral_mobility_length_m={:.6g} "
             "eligible_kg={:.9g} sheltered_kg={:.9g}",
             max_step, cvode_abs_tol, cvode_rel_tol, stats.last_order, stats.nonlinear_iterations, event_time, step,
             step_limit, largest_step, stats.steps ? static_cast<double>(steps_at_cap) / stats.steps : 0., step_99_99,
             stats.error_failures, stats.nonlinear_failures, stats.projection_failures, stats.step_solve_failures,
-            stats.linear_failures, released, remaining, target_mass, mobility, lateral_mobility, eligible,
-            eligible - released);
+            stats.linear_failures, stats.first_order_projection_failures,
+            stats.projection_failures - stats.first_order_projection_failures, stats.defect_corrections, released,
+            remaining, target_mass, mobility, lateral_mobility, eligible, eligible - released);
         if (timing)
             status += fmt::format(" drying_refinements={}", timing->drying_refinements);
         return status;
@@ -1232,7 +1234,16 @@ void snowslide_pde::run(mesh& domain)
                     previous_time = t;
                 },
                 [&](double gamma, auto y, auto b, auto x) { return cvode_solve(domain, gamma, y, b, x); },
-                [&](auto y, auto x) { return cvode_project(y, x, projections); });
+                [&](auto y, auto x) { return cvode_project(y, x, projections); },
+                [&](auto y, auto dx)
+                {
+                    // At order one a dry donor has no outgoing flux, so an
+                    // overdrawn total cannot be a converged implicit step.
+                    for (size_t i = 0; i < n; ++i)
+                        if (y[n + i] + dx[n + i] < -cells[i].roundoff_mm)
+                            return true;
+                    return false;
+                });
             // Only the accepted state is visible outside CVODE. Check the
             // global mass threshold after every accepted step,
             // including one opportunity for a sub-threshold release to move.

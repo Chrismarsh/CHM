@@ -22,6 +22,10 @@ class CvodeIntegrator
     // sparse matrix and solver (e.g. Tpetra/Belos) and local ordering. Return
     // false for a recoverable failure. Without a callback CVODE uses SPGMR.
     using LinearSolve = std::function<bool(double gamma, Values state, Values rhs, Output correction)>;
+    // A local constraint can be unresolved even when the global Newton norm
+    // is small. At BDF order one, return true to refine the candidate
+    // y + dx. Up to two extra corrections precede CVODE's usual tests.
+    using Refine = std::function<bool(Values y, Values dx)>;
 
     // Supply an additive correction before CVODE accepts a step. Returning
     // false on any rank requests a shorter interval on all ranks.
@@ -43,6 +47,7 @@ class CvodeIntegrator
         // A failed linear solve can cause a nonlinear failure and a step
         // retry. These counters overlap. Count the rejected step only once.
         long projection_failures{}, linear_failures{}, step_solve_failures{};
+        long first_order_projection_failures{}, defect_corrections{};
         int last_order{};
         double last_step{}, next_step{};
     };
@@ -50,7 +55,7 @@ class CvodeIntegrator
     // All ranks must supply the same options and call the same collective
     // operations. Initial conditions are copied. Time starts at zero.
     CvodeIntegrator(MPI_Comm comm, Values initial, Options options, Rates rates, LinearSolve solve = {},
-                    Projection project = {});
+                    Projection project = {}, Refine refine = {});
     ~CvodeIntegrator();
     CvodeIntegrator(const CvodeIntegrator&) = delete;
     CvodeIntegrator& operator=(const CvodeIntegrator&) = delete;

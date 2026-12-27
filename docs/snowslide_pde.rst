@@ -388,6 +388,23 @@ This prevents the residual of an approximate GMRES solution from appearing
 as added or lost mass. CVODE still checks Newton convergence, the inventory
 constraints and the BDF error.
 
+Even a well-resolved linear system can give a negative total if the
+update changes which edges carry snow. For backward Euler, a donor with
+zero inventory cannot send snow out, so a negative total cannot solve
+the implicit balance. If any face falls below its roundoff limit at
+order one, all ranks recompute the rates at the candidate state
+:math:`y+x` and form a new Newton right-hand side
+
+.. math::
+
+   b(y+x) = b(y) - x + \gamma \left[f(y+x)-f(y)\right].
+
+Here :math:`x` is the cumulative update at the same trial time. CHM allows
+at most two extra solves per Newton iteration and returns the combined
+update to CVODE for its usual convergence, projection and error tests.
+At order two, the history term itself can cause an undershoot. Those
+trials follow CVODE's normal retry path.
+
 Event timing and completion
 ---------------------------
 
@@ -447,6 +464,9 @@ retry can appear in all three counters. ``exchange_secants`` counts
 individual face derivative updates across all ranks, including retries.
 
 ``cvode_order`` gives the order of the last accepted step.
+``projection_bdf1`` and ``projection_bdf2`` split projection failures by
+the order of the rejected trial. ``defect_corrections`` counts extra
+first-order corrections, including work on trials that CVODE later retries.
 ``newton_iterations`` counts Newton iterations and ``residuals`` counts
 rate evaluations. ``local_sweeps`` counts forward/backward Gauss–Seidel
 pairs for the shifted Newton system and ``linear_solves`` counts calls to
