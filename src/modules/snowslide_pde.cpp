@@ -1117,7 +1117,6 @@ void snowslide_pde::run(mesh& domain)
     const double target_mass = std::max(released * tail_rel_tol, tail_abs_tol * min_land_area);
     double remaining = released;
     double previous_mass = released, penultimate_mass = released;
-    size_t newton_tightenings = 0;
     double event_time = 0., step_limit = max_step, largest_step = 0.;
     double seconds_99_99 = 0., gmres_seconds_99_99 = 0.;
     size_t steps_at_cap = 0, step_99_99 = 0;
@@ -1147,13 +1146,13 @@ void snowslide_pde::run(mesh& domain)
             "linear_failures={} projection_bdf1={} projection_bdf2={} defect_corrections={} "
             "released_kg={:.9g} "
             "remaining_kg={:.9g} target_kg={:.9g} mobility_length_m={:.6g} lateral_mobility_length_m={:.6g} "
-            "eligible_kg={:.9g} sheltered_kg={:.9g} newton_tightenings={}",
+            "eligible_kg={:.9g} sheltered_kg={:.9g}",
             max_step, cvode_abs_tol, cvode_rel_tol, stats.last_order, stats.nonlinear_iterations, event_time, step,
             step_limit, largest_step, stats.steps ? static_cast<double>(steps_at_cap) / stats.steps : 0., step_99_99,
             stats.error_failures, stats.nonlinear_failures, stats.projection_failures, stats.step_solve_failures,
             stats.linear_failures, stats.first_order_projection_failures,
             stats.projection_failures - stats.first_order_projection_failures, stats.defect_corrections, released,
-            remaining, target_mass, mobility, lateral_mobility, eligible, eligible - released, newton_tightenings);
+            remaining, target_mass, mobility, lateral_mobility, eligible, eligible - released);
         if (timing)
             status += fmt::format(" drying_refinements={}", timing->drying_refinements);
         return status;
@@ -1241,11 +1240,14 @@ void snowslide_pde::run(mesh& domain)
         {
             // Give an updated exchange slope time to converge. CVODE still
             // cuts the interval on divergence and performs its error test.
+            // A single draining triangle must have the same error budget
+            // whether the rest of the catchment has two or two million faces.
             const math::CvodeIntegrator::Options options{.absolute_tolerance = cvode_abs_tol,
                                                          .relative_tolerance = cvode_rel_tol,
                                                          .max_step = max_step,
                                                          .max_order = cvode_max_order,
-                                                         .max_nonlinear_iterations = 6};
+                                                         .max_nonlinear_iterations = 6,
+                                                         .componentwise_control = true};
             double previous_time = -1.;
             math::CvodeIntegrator integrator(
                 domain->_comm_world, initial, options,
@@ -1267,9 +1269,6 @@ void snowslide_pde::run(mesh& domain)
                             return true;
                     return false;
                 });
-            double progress_mark = released;
-            double progress_time = 0.;
-            long window_start = 0, solve_failures = 0;
             // Only the accepted state is visible outside CVODE. Check the
             // global mass threshold after every accepted step,
             // including one opportunity for a sub-threshold release to move.
@@ -1312,39 +1311,7 @@ void snowslide_pde::run(mesh& domain)
                 }
                 if (remaining > target_mass && stats.steps >= max_event_steps)
                     throw std::runtime_error("event did not settle");
-                // A few oscillating faces can satisfy the global weighted RMS
-                // Newton test on a large mesh. Track progress against a falling
-                // mass threshold so a rebound cannot restart the clock. All
-                // ranks see the same accepted mass, even on empty partitions.
-                constexpr std::array coefficients{.01, .001, .0001};
-                bool tightened = false;
-                const bool drained = remaining <= .99 * progress_mark;
-                if (drained)
-                    progress_mark = remaining;
-                // A failed implicit solve already makes CVODE shorten the
-                // interval. Tightening while Newton struggles can make a
-                // slowly draining fan retry indefinitely. Start a fresh
-                // observation window after each such failure.
-                if (drained || stats.step_solve_failures != solve_failures)
-                {
-                    solve_failures = stats.step_solve_failures;
-                    window_start = stats.steps;
-                    progress_time = event_time;
-                }
-                // A well resolved front can take hundreds of small steps in
-                // one exchange timescale. Give that relaxation time to act.
-                else if (remaining > target_mass && stats.steps - window_start >= 128 &&
-                         event_time - progress_time >= 1. && newton_tightenings < coefficients.size())
-                {
-                    // CVODE starts at 0.1. Keep the new coefficient for this
-                    // event only. No mass is moved or accepted by this test.
-                    integrator.set_nonlinear_coefficient(coefficients[newton_tightenings]);
-                    ++newton_tightenings;
-                    window_start = stats.steps;
-                    progress_time = event_time;
-                    tightened = true;
-                }
-                if (timing && (tightened || stats.steps == 1000 || stats.steps == 10000))
+                if (timing && (stats.steps == 1000 || stats.steps == 10000))
                 {
                     // CVODE copied the initial state. Reuse its buffer for a
                     // diagnostic evaluation outside the nonlinear iteration.

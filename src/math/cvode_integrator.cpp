@@ -30,6 +30,27 @@ void check(int code, const char* operation)
 }
 
 std::span<double> local(N_Vector v) { return {NV_DATA_P(v), static_cast<size_t>(NV_LOCLENGTH_P(v))}; }
+
+// CVODE supplies the same weights as for its usual RMS norm. Keep the
+// reduction on the vector communicator, including ranks with no unknowns.
+double weighted_max(N_Vector x, N_Vector weight)
+{
+    const auto values = local(x), weights = local(weight);
+    double peak = 0.;
+    for (size_t i = 0; i < values.size(); ++i)
+    {
+        const double error = std::abs(values[i] * weights[i]);
+        // Neither std::max nor MPI_MAX reliably propagates NaNs.
+        if (!std::isfinite(error))
+        {
+            peak = std::numeric_limits<double>::infinity();
+            break;
+        }
+        peak = std::max(peak, error);
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &peak, 1, MPI_DOUBLE, MPI_MAX, NV_COMM_P(x));
+    return peak;
+}
 } // namespace
 
 struct CvodeIntegrator::Impl
@@ -225,6 +246,10 @@ CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options,
         N_VNew_Parallel(comm, static_cast<sunindextype>(count), static_cast<sunindextype>(global_count), s.context);
     if (!s.state)
         throw std::bad_alloc();
+    // Set this per vector before CVodeInit clones it for the initial step
+    // estimate, Newton corrections, error tests and BDF order selection.
+    if (options.componentwise_control)
+        s.state->ops->nvwrmsnorm = weighted_max;
     std::copy(initial.begin(), initial.end(), local(s.state).begin());
     s.memory = CVodeCreate(CV_BDF, s.context);
     if (!s.memory)
@@ -269,10 +294,15 @@ CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options,
     if (!s.linear)
         throw std::bad_alloc();
     check(CVodeSetLinearSolver(s.memory, s.linear, nullptr), "CVodeSetLinearSolver");
+    // CVODE normally multiplies the tolerance by sqrt(N) for a 2-norm
+    // linear solver. A 2-norm bound of the same size already bounds every
+    // component and does not become looser when adding quiet entries.
+    if (options.componentwise_control)
+        check(CVodeSetLSNormFactor(s.memory, 1.), "CVodeSetLSNormFactor");
     if (s.solve && s.project)
     {
         // CVODE treats a matrix-embedded solver as iterative. For a small
-        // weighted RMS residual it can skip the callback and use b as the
+        // weighted residual it can skip the callback and use b as the
         // first Newton correction. A stiff drying face can then overshoot
         // zero even when most faces are quiet. Let the application solve
         // enforce its own local accuracy. Zero would restore CVODE's default.

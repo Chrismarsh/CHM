@@ -39,6 +39,9 @@ class CvodeIntegrator
         int max_order = 2;
         bool nonnegative = false;
         int max_nonlinear_iterations = 0; // zero keeps CVODE's default
+        // Use the largest weighted component for Newton and BDF error
+        // control so adding quiet unknowns cannot dilute a local error.
+        bool componentwise_control = false;
     };
 
     struct Statistics

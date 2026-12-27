@@ -8,6 +8,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -94,6 +95,52 @@ void test_projection(int rank)
     const auto y = integrator.step(&stats);
     require(calls >= 2 && stats.steps == 1 && stats.projection_failures == 1, "Projection retry was not collective");
     require(std::abs(y[0] - 1.) < 1e-14 && std::abs(y[1]) < 1e-14, "Incorrect projected state");
+}
+
+void test_quiet_padding(int rank, bool embedded)
+{
+    // Put a single nonlinear decay on the last rank. The other ranks
+    // start empty and acquire only zero entries in the second integration.
+    int size;
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    const bool active = rank == size - 1;
+    Solver::LinearSolve solve;
+    if (embedded)
+        solve = [](double gamma, auto y, auto b, auto x)
+        {
+            for (size_t i = 0; i < y.size(); ++i)
+                x[i] = b[i] / (1. + 2. * gamma * y[i]);
+            return true;
+        };
+    const auto integrate = [&](size_t padding)
+    {
+        std::vector<double> initial(padding + active);
+        if (active)
+            initial.front() = 1.;
+        Solver integrator(
+            MPI_COMM_WORLD, initial,
+            {.absolute_tolerance = 1e-6, .relative_tolerance = 1e-4, .max_step = 1., .componentwise_control = true},
+            [](double, auto y, auto f)
+            {
+                for (size_t i = 0; i < y.size(); ++i)
+                    f[i] = -y[i] * y[i];
+            },
+            solve);
+        std::vector<double> times;
+        Solver::Statistics stats;
+        while (integrator.time() < 1. && times.size() < 500)
+        {
+            const auto y = integrator.step(&stats);
+            times.push_back(integrator.time());
+            if (active)
+                require(std::abs(y.front() - 1. / (1. + integrator.time())) < .002, "Wrong decay solution");
+        }
+        require(integrator.time() >= 1. && stats.last_order == 2, "Padded problem failed to advance at BDF2");
+        return std::pair{times, stats.nonlinear_iterations};
+    };
+    const auto unpadded = integrate(0);
+    const auto padded = integrate(1024);
+    require(unpadded == padded, "Quiet entries changed componentwise step times or Newton work");
 }
 
 void test_terminal_projection(int rank)
@@ -286,6 +333,8 @@ int main(int argc, char** argv)
     {
         test_exchange(rank, false);
         test_exchange(rank, true);
+        test_quiet_padding(rank, false);
+        test_quiet_padding(rank, true);
         test_projection(rank);
         test_terminal_projection(rank);
         test_linear_retry(rank);
