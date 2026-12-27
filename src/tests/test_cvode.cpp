@@ -57,6 +57,8 @@ void test_exchange(int rank, bool embedded)
     }
     const auto stats = integrator.statistics();
     const double before = integrator.time();
+    integrator.set_nonlinear_coefficient(.001);
+    require(integrator.time() == before && integrator.statistics().steps == steps, "Newton adjustment reset the event");
     integrator.set_max_step(1e-5);
     integrator.step();
     require(integrator.time() > before && integrator.time() <= before + 1.001e-5, "Ignored new ceiling");

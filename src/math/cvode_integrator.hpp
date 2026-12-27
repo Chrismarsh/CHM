@@ -67,6 +67,9 @@ class CvodeIntegrator
     Values step(Statistics* stats = nullptr);
     double time() const;
     void set_max_step(double limit);
+    // Adjust the convergence test inside Newton without changing the BDF
+    // error weights, step history or accepted state.
+    void set_nonlinear_coefficient(double coefficient);
     Statistics statistics() const;
 
   private:

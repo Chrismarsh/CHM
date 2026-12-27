@@ -405,6 +405,26 @@ update to CVODE for its usual convergence, projection and error tests.
 At order two, the history term itself can cause an undershoot. Those
 trials follow CVODE's normal retry path.
 
+Near a closing exit the mobile and deposited amounts can oscillate while
+their sum barely changes. On a large domain the Newton correction on a
+few faces can be small in the global weighted RMS norm even when it is
+large compared with the snow still moving there.
+
+SnowSlide tracks the globally summed mobile mass after each accepted
+interval. The released mass sets the first reference. Whenever the mass
+falls at least 1% below the reference, the lower value becomes the new
+reference and the observation window restarts. A rebound cannot raise the
+reference. A failed implicit solve also restarts the window because CVODE
+is already shortening steps to help Newton converge.
+
+If the mass stays above the target for at least 128 accepted intervals
+and one unit of event time in that window, SnowSlide lowers CVODE's
+nonlinear convergence coefficient by a factor of ten and restarts the
+window. The coefficient starts at 0.1 for each event and can fall to
+0.01, 0.001 and finally 0.0001. This changes how closely Newton solves the
+implicit equations. CVODE retains its history and error tolerances. The
+mass threshold below still decides when snow can settle in place.
+
 Event timing and completion
 ---------------------------
 
@@ -462,6 +482,9 @@ not be solved. CVODE also reports failures inside the nonlinear and
 linear solvers as ``nonlinear_failures`` and ``linear_failures``. A single
 retry can appear in all three counters. ``exchange_secants`` counts
 individual face derivative updates across all ranks, including retries.
+It cannot identify which face updated or how much snow it exchanged.
+``newton_tightenings`` counts changes to the nonlinear convergence
+coefficient during this event (0 to 3).
 
 ``cvode_order`` gives the order of the last accepted step.
 ``projection_bdf1`` and ``projection_bdf2`` split projection failures by
@@ -496,12 +519,23 @@ the evaluations and global solves through that same accepted interval, including
 work on rejected trials. Subtract each from its event total to measure the tail.
 All three read zero if the milestone was never reached. ``peak_mobile_mm``
 reports the largest mobile SWE on any face just before the final in-place
-deposit. Progress lines at 1,000 and 10,000 accepted steps include
+deposit. Progress lines at 1,000 and 10,000 accepted steps and whenever
+the nonlinear convergence coefficient changes include
 released, remaining and stopping masses in kg. They also report the global
 face ID at peak mobile SWE (the smallest ID on a tie) as ``peak_mobile_gid``
 and the mobile mass on that face as ``peak_mobile_kg``. Compare that mass
 with ``remaining_kg`` to see whether one face dominates the event.
+``previous_kg`` and ``penultimate_kg`` give the domain mobile masses one
+and two accepted steps earlier, so a short cycle is easier to spot.
 The event guard allows 100,000 accepted steps.
+
+Each progress line uses one extra rate evaluation at the accepted state,
+included in ``residuals``. On the peak face, ``peak_total_mm`` is mobile
+plus freshly deposited SWE and ``peak_exposure_mm`` is the exposed limit.
+``peak_lift_rate`` is the upper bound on remobilization.
+``peak_exchange_rate`` is positive for deposition and negative for
+remobilization. ``peak_transport_rate`` is net transport into the face
+including outlet losses. The rates are in mm SWE per unit of event time.
 
 The ``max_seconds`` fields ``total``, ``halo`` and ``ilut`` report maxima
 over ranks for module runtime, halo exchanges and ILUT factorization,

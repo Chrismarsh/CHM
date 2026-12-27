@@ -1116,6 +1116,8 @@ void snowslide_pde::run(mesh& domain)
     // Either test permits final settlement in place, hence the larger of the two thresholds.
     const double target_mass = std::max(released * tail_rel_tol, tail_abs_tol * min_land_area);
     double remaining = released;
+    double previous_mass = released, penultimate_mass = released;
+    size_t newton_tightenings = 0;
     double event_time = 0., step_limit = max_step, largest_step = 0.;
     double seconds_99_99 = 0., gmres_seconds_99_99 = 0.;
     size_t steps_at_cap = 0, step_99_99 = 0;
@@ -1145,13 +1147,13 @@ void snowslide_pde::run(mesh& domain)
             "linear_failures={} projection_bdf1={} projection_bdf2={} defect_corrections={} "
             "released_kg={:.9g} "
             "remaining_kg={:.9g} target_kg={:.9g} mobility_length_m={:.6g} lateral_mobility_length_m={:.6g} "
-            "eligible_kg={:.9g} sheltered_kg={:.9g}",
+            "eligible_kg={:.9g} sheltered_kg={:.9g} newton_tightenings={}",
             max_step, cvode_abs_tol, cvode_rel_tol, stats.last_order, stats.nonlinear_iterations, event_time, step,
             step_limit, largest_step, stats.steps ? static_cast<double>(steps_at_cap) / stats.steps : 0., step_99_99,
             stats.error_failures, stats.nonlinear_failures, stats.projection_failures, stats.step_solve_failures,
             stats.linear_failures, stats.first_order_projection_failures,
             stats.projection_failures - stats.first_order_projection_failures, stats.defect_corrections, released,
-            remaining, target_mass, mobility, lateral_mobility, eligible, eligible - released);
+            remaining, target_mass, mobility, lateral_mobility, eligible, eligible - released, newton_tightenings);
         if (timing)
             status += fmt::format(" drying_refinements={}", timing->drying_refinements);
         return status;
@@ -1159,27 +1161,48 @@ void snowslide_pde::run(mesh& domain)
     // A few mm on a large face can account for the entire remaining mass.
     // Locate that face only at progress reports or failure, outside the hot
     // path. All ranks participate, even when only rank zero prints the result.
-    const auto peak_status = [&]
+    const auto peak_status = [&](const std::vector<double>* rates = nullptr)
     {
         double peak = 0.;
         for (const auto& s : state)
             peak = std::max(peak, s.mobile);
         peak = global_max(domain, peak);
         size_t gid = std::numeric_limits<size_t>::max();
-        double kg = 0.;
+        size_t index = 0;
         for (size_t i = 0; i < state.size(); ++i)
             if (state[i].mobile == peak && surfaces[i].global_id < gid)
             {
                 gid = surfaces[i].global_id;
-                kg = cells[i].area * peak;
+                index = i;
             }
+        auto owner_gid = gid;
 #ifdef USE_MPI
-        const auto owner_gid = boost::mpi::all_reduce(domain->_comm_world, gid, boost::mpi::minimum<size_t>());
-        kg = global_max(domain, gid == owner_gid ? kg : 0.);
-        gid = owner_gid;
+        owner_gid = boost::mpi::all_reduce(domain->_comm_world, gid, boost::mpi::minimum<size_t>());
 #endif
+        const bool owns_peak = gid == owner_gid && index < cells.size();
+        const double kg = global_max(domain, owns_peak ? cells[index].area * peak : 0.);
+        std::string details;
+        if (rates)
+        {
+            // Only the owner contributes. Report signed rates at the accepted
+            // state, which can differ substantially from the last Newton probe.
+            std::array<double, 5> local{}, values{};
+            if (owns_peak)
+            {
+                const auto& row = cvode_rows[index];
+                local = {row.total, snowslide::exposure_limit(row.downhill_grade, shelter_length, mobile_density),
+                         row.max_remobilization, row.exchange.rate, (*rates)[state.size() + index]};
+            }
+            boost::mpi::all_reduce(domain->_comm_world, local.data(), static_cast<int>(local.size()), values.data(),
+                                   std::plus<double>());
+            details = fmt::format(" peak_total_mm={:.9g} peak_exposure_mm={:.9g} peak_lift_rate={:.9g}"
+                                  " peak_exchange_rate={:.9g} peak_transport_rate={:.9g}",
+                                  values[0], values[1], values[2], values[3], values[4]);
+        }
         const auto secants = secant_status();
-        return fmt::format("peak_mobile_mm={:.9g} peak_mobile_gid={} peak_mobile_kg={:.9g}{}{}", peak, gid, kg, secants,
+        return fmt::format("peak_mobile_mm={:.9g} peak_mobile_gid={} peak_mobile_kg={:.9g}"
+                           " previous_kg={:.9g} penultimate_kg={:.9g}{}{}{}",
+                           peak, owner_gid, kg, previous_mass, penultimate_mass, details, secants,
                            projections.report(domain->_comm_world));
     };
     const auto record_milestone = [&]
@@ -1244,6 +1267,9 @@ void snowslide_pde::run(mesh& domain)
                             return true;
                     return false;
                 });
+            double progress_mark = released;
+            double progress_time = 0.;
+            long window_start = 0, solve_failures = 0;
             // Only the accepted state is visible outside CVODE. Check the
             // global mass threshold after every accepted step,
             // including one opportunity for a sub-threshold release to move.
@@ -1266,6 +1292,8 @@ void snowslide_pde::run(mesh& domain)
                                  !std::isfinite(y[i] + y[n + i] + y[2 * n + i]);
                     local_mass += cells[i].area * m;
                 }
+                penultimate_mass = previous_mass;
+                previous_mass = remaining;
                 remaining = global_sum(domain, bad_state ? std::numeric_limits<double>::infinity() : local_mass);
                 if (!std::isfinite(remaining))
                     throw std::runtime_error("invalid accepted mass");
@@ -1284,9 +1312,44 @@ void snowslide_pde::run(mesh& domain)
                 }
                 if (remaining > target_mass && stats.steps >= max_event_steps)
                     throw std::runtime_error("event did not settle");
-                if (timing && (stats.steps == 1000 || stats.steps == 10000))
+                // A few oscillating faces can satisfy the global weighted RMS
+                // Newton test on a large mesh. Track progress against a falling
+                // mass threshold so a rebound cannot restart the clock. All
+                // ranks see the same accepted mass, even on empty partitions.
+                constexpr std::array coefficients{.01, .001, .0001};
+                bool tightened = false;
+                const bool drained = remaining <= .99 * progress_mark;
+                if (drained)
+                    progress_mark = remaining;
+                // A failed implicit solve already makes CVODE shorten the
+                // interval. Tightening while Newton struggles can make a
+                // slowly draining fan retry indefinitely. Start a fresh
+                // observation window after each such failure.
+                if (drained || stats.step_solve_failures != solve_failures)
                 {
-                    const auto peak = peak_status();
+                    solve_failures = stats.step_solve_failures;
+                    window_start = stats.steps;
+                    progress_time = event_time;
+                }
+                // A well resolved front can take hundreds of small steps in
+                // one exchange timescale. Give that relaxation time to act.
+                else if (remaining > target_mass && stats.steps - window_start >= 128 &&
+                         event_time - progress_time >= 1. && newton_tightenings < coefficients.size())
+                {
+                    // CVODE starts at 0.1. Keep the new coefficient for this
+                    // event only. No mass is moved or accepted by this test.
+                    integrator.set_nonlinear_coefficient(coefficients[newton_tightenings]);
+                    ++newton_tightenings;
+                    window_start = stats.steps;
+                    progress_time = event_time;
+                    tightened = true;
+                }
+                if (timing && (tightened || stats.steps == 1000 || stats.steps == 10000))
+                {
+                    // CVODE copied the initial state. Reuse its buffer for a
+                    // diagnostic evaluation outside the nonlinear iteration.
+                    cvode_rates(domain, y, initial, false);
+                    const auto peak = peak_status(&initial);
                     if (domain->_comm_world.rank() == 0)
                         SPDLOG_INFO("[snowslide_pde] in progress accepted={} rejected={} {} {}", stats.steps,
                                     failures(), event_status(), peak);

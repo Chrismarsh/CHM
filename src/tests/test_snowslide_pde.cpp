@@ -1210,6 +1210,21 @@ TEST(SnowSlideEvent, CvodeSettlesSkewReversalAndProtectsShelteredExcess)
     check_saturated_contour(cfg, 30., 1500., 1100.);
 }
 
+TEST(SnowSlideEvent, CvodeResolvesOscillatingExchangeOnASaturatedContour)
+{
+    // Approximate the WRMS weight of two active faces among 365,193 by
+    // multiplying both tolerances by sqrt(365193 / 2). A loose Newton
+    // test let the partition between mobile snow and deposits cycle for
+    // 100,000 accepted steps. Check the deposit split and water budget.
+    config_file cfg;
+    cfg.put("event_step", 4096.);
+    cfg.put("event_tail_abs_tol", .1);
+    cfg.put("lateral_mobility_length_m", 300.);
+    cfg.put("cvode_abs_tol", .427312);
+    cfg.put("cvode_rel_tol", .0427312);
+    check_saturated_contour(cfg, 66.809308282882, 9.55247776489705, .891567791231623);
+}
+
 TEST(SnowSlideEvent, CvodeClosesOpenAndClosedFanBudgets)
 {
     // Compare both BDF orders at the same accuracy and mass target.

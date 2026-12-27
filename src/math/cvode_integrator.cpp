@@ -314,6 +314,13 @@ CvodeIntegrator::Values CvodeIntegrator::step(Statistics* stats)
 
 double CvodeIntegrator::time() const { return impl->time; }
 
+void CvodeIntegrator::set_nonlinear_coefficient(double coefficient)
+{
+    if (!(coefficient > 0.) || !std::isfinite(coefficient))
+        throw std::invalid_argument("CVODE nonlinear coefficient must be finite and positive");
+    check(CVodeSetNonlinConvCoef(impl->memory, coefficient), "CVodeSetNonlinConvCoef");
+}
+
 void CvodeIntegrator::set_max_step(double limit)
 {
     if (!(limit > 0.) || !std::isfinite(limit))
