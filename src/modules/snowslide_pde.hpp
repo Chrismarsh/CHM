@@ -12,8 +12,8 @@
 /** \ingroup modules snow
  * Once per CHM timestep each eligible face releases the portion of its excess SWE
  * exposed by downhill relief on the intact snow surface.
- * run() advances a dimensionless event clock until the remaining mobile mass meets the stopping
- * criterion. CVODE integrates mobile SWE, total event SWE and export together, updating
+ * run() advances a dimensionless event clock until both the local SWE and remaining mass
+ * limits are satisfied. CVODE integrates mobile SWE, total event SWE and export together, updating
  * the surface head as fresh deposits settle or return to flow at unit relaxation rate.
  * The snow column receives the initial release and final
  * deposit once the event is complete. Initially sheltered snow stays in the original column.
@@ -133,6 +133,6 @@ class snowslide_pde : public module_base
     double multiplier, exponent;
     double max_step;
     std::optional<double> tail_max_step;
-    double tail_abs_tol, tail_rel_tol{0.}, min_land_area{};
+    double tail_abs_tol, tail_rel_tol{0.};
     bool reserve_drift_erosion, wet_dry;
 };

@@ -104,7 +104,7 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
         tail_max_step = std::max(4096., max_step);
     // ptree::get(key, default) also substitutes the default on conversion
     // failure. A malformed solver setting must not silently change a run.
-    const auto cvode_option = [&](const char* key, auto fallback)
+    const auto numeric_option = [&](const char* key, auto fallback)
     {
         const auto node = cfg.get_child_optional(key);
         if (!node)
@@ -114,17 +114,16 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
             CHM_THROW_EXCEPTION(module_error, fmt::format("Invalid snowslide_pde {} value '{}'", key, node->data()));
         return *value;
     };
-    cvode_abs_tol = cvode_option("cvode_abs_tol", 1e-4);
-    cvode_rel_tol = cvode_option("cvode_rel_tol", 1e-4);
-    cvode_max_order = cvode_option("cvode_max_order", 2);
+    cvode_abs_tol = numeric_option("cvode_abs_tol", 1e-4);
+    cvode_rel_tol = numeric_option("cvode_rel_tol", 1e-4);
+    cvode_max_order = numeric_option("cvode_max_order", 2);
     if (!std::isfinite(cvode_abs_tol) || cvode_abs_tol <= 0. || !std::isfinite(cvode_rel_tol) || cvode_rel_tol < 0. ||
         cvode_max_order < 1 || cvode_max_order > 2)
         CHM_THROW_EXCEPTION(module_error, "CVODE needs positive cvode_abs_tol, nonnegative "
                                           "cvode_rel_tol and cvode_max_order 1 or 2");
     // The event's stopping mass is independent of CVODE's local error tolerances.
-    tail_abs_tol = cfg.get("event_tail_abs_tol", 5.);
-    if (const auto tol = cfg.get_child_optional("event_tail_rel_tol"))
-        tail_rel_tol = tol->get_value<double>(std::numeric_limits<double>::quiet_NaN());
+    tail_abs_tol = numeric_option("event_tail_abs_tol", 5.);
+    tail_rel_tol = numeric_option("event_tail_rel_tol", 0.);
     if (cfg.get("log_timing", false))
         timing.emplace();
     for (double v :
@@ -186,7 +185,7 @@ void snowslide_pde::init(mesh& domain)
     constexpr size_t max_examples = 20;
     size_t invalid_count = 0;
     std::vector<std::string> examples;
-    min_land_area = std::numeric_limits<double>::infinity();
+    double min_land_area = std::numeric_limits<double>::infinity();
     for (size_t i = 0; i < count; ++i)
     {
         auto f = domain->face(i);
@@ -418,11 +417,6 @@ void snowslide_pde::init(mesh& domain)
             if (!lateral_edges.empty())
                 lateral_edges[i][j].bed_tangent -= gy * e.nx - gx * e.ny;
         }
-#ifdef USE_MPI
-    min_land_area = boost::mpi::all_reduce(domain->_comm_world, min_land_area, boost::mpi::minimum<double>());
-#endif
-    if (!std::isfinite(min_land_area)) // All faces are water.
-        min_land_area = 0;
     problem = std::make_unique<math::LinearAlgebra::NearestNeighborProblem>(domain, 1);
 }
 
@@ -1110,12 +1104,14 @@ void snowslide_pde::run(mesh& domain)
     const double released = eligible > 0. ? initialize_release(domain, state) : 0.;
     const double budget_kg = 1e-7 * std::max(1.0, released);
     const double release_halo_seconds = timing ? timing->halo_seconds : 0.;
-    // Both stopping tests are expressed in kg and apply to currently mobile snow.
-    // The absolute test bounds the final in-place addition even on the smallest
-    // land face. The relative test can allow a larger local deposit.
-    // Either test permits final settlement in place, hence the larger of the two thresholds.
-    const double target_mass = std::max(released * tail_rel_tol, tail_abs_tol * min_land_area);
+    // Bound the in-place addition on each face, and require most of the
+    // release to have settled or exited even if it was thin everywhere.
+    // Neither duplicating a valley nor adding a tiny quiet face should
+    // tighten the event's mass allowance per avalanche.
+    const double target_mass = released * (tail_rel_tol > 0. ? tail_rel_tol : milestone_fraction);
+    size_t above_limit = 0;
     double remaining = released;
+    const auto unsettled = [&] { return remaining > target_mass || above_limit != 0; };
     double previous_mass = released, penultimate_mass = released;
     double event_time = 0., step_limit = max_step, largest_step = 0.;
     double seconds_99_99 = 0., gmres_seconds_99_99 = 0.;
@@ -1146,13 +1142,14 @@ void snowslide_pde::run(mesh& domain)
             "linear_failures={} projection_bdf1={} projection_bdf2={} defect_corrections={} "
             "released_kg={:.9g} "
             "remaining_kg={:.9g} target_kg={:.9g} mobility_length_m={:.6g} lateral_mobility_length_m={:.6g} "
-            "eligible_kg={:.9g} sheltered_kg={:.9g}",
+            "eligible_kg={:.9g} sheltered_kg={:.9g} tail_limit_mm={:.9g} above_limit_faces={}",
             max_step, cvode_abs_tol, cvode_rel_tol, stats.last_order, stats.nonlinear_iterations, event_time, step,
             step_limit, largest_step, stats.steps ? static_cast<double>(steps_at_cap) / stats.steps : 0., step_99_99,
             stats.error_failures, stats.nonlinear_failures, stats.projection_failures, stats.step_solve_failures,
             stats.linear_failures, stats.first_order_projection_failures,
             stats.projection_failures - stats.first_order_projection_failures, stats.defect_corrections, released,
-            remaining, target_mass, mobility, lateral_mobility, eligible, eligible - released);
+            remaining, target_mass, mobility, lateral_mobility, eligible, eligible - released, tail_abs_tol,
+            above_limit);
         if (timing)
             status += fmt::format(" drying_refinements={}", timing->drying_refinements);
         return status;
@@ -1270,7 +1267,7 @@ void snowslide_pde::run(mesh& domain)
                     return false;
                 });
             // Only the accepted state is visible outside CVODE. Check the
-            // global mass threshold after every accepted step,
+            // local SWE and global mass after every accepted step,
             // including one opportunity for a sub-threshold release to move.
             do
             {
@@ -1280,6 +1277,7 @@ void snowslide_pde::run(mesh& domain)
                 steps_at_cap += stats.last_step >= step_limit * (1. - 1e-12);
                 bool bad_state = false;
                 double local_mass = 0.;
+                size_t local_above = 0;
                 for (size_t i = 0; i < n; ++i)
                 {
                     // The BDF history update can leave signed roundoff after
@@ -1290,10 +1288,20 @@ void snowslide_pde::run(mesh& domain)
                     bad_state |= std::min({y[i], y[n + i], y[2 * n + i]}) < -mass_roundoff_mm ||
                                  !std::isfinite(y[i] + y[n + i] + y[2 * n + i]);
                     local_mass += cells[i].area * m;
+                    local_above += tail_abs_tol > 0. && m > tail_abs_tol;
                 }
                 penultimate_mass = previous_mass;
                 previous_mass = remaining;
-                remaining = global_sum(domain, bad_state ? std::numeric_limits<double>::infinity() : local_mass);
+                // One collective for both tests. Count violating faces so
+                // the log explains why an event below target_kg continues.
+                const std::array local = {bad_state ? std::numeric_limits<double>::infinity() : local_mass,
+                                          static_cast<double>(local_above)};
+                auto sums = local;
+#ifdef USE_MPI
+                boost::mpi::all_reduce(domain->_comm_world, local.data(), 2, sums.data(), std::plus<double>());
+#endif
+                remaining = sums[0];
+                above_limit = static_cast<size_t>(sums[1]);
                 if (!std::isfinite(remaining))
                     throw std::runtime_error("invalid accepted mass");
                 record_milestone();
@@ -1309,7 +1317,7 @@ void snowslide_pde::run(mesh& domain)
                     step_limit = limit;
                     integrator.set_max_step(limit);
                 }
-                if (remaining > target_mass && stats.steps >= max_event_steps)
+                if (unsettled() && stats.steps >= max_event_steps)
                     throw std::runtime_error("event did not settle");
                 if (timing && (stats.steps == 1000 || stats.steps == 10000))
                 {
@@ -1321,7 +1329,7 @@ void snowslide_pde::run(mesh& domain)
                         SPDLOG_INFO("[snowslide_pde] in progress accepted={} rejected={} {} {}", stats.steps,
                                     failures(), event_status(), peak);
                 }
-            } while (remaining > target_mass);
+            } while (unsettled());
         }
         catch (const std::exception& e)
         {

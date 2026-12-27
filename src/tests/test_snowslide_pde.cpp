@@ -600,6 +600,8 @@ TEST(SnowSlideEvent, TailStoppingTolerancesRequireAPositiveMassBound)
     cfg.put("event_tail_rel_tol", 0.);
     cfg.put("event_tail_abs_tol", .1);
     EXPECT_NO_THROW({ snowslide_pde slide(cfg); });
+    cfg.put("event_tail_abs_tol", "5mm");
+    EXPECT_THROW({ snowslide_pde slide(cfg); }, module_error);
 }
 
 pt::ptree contour_pair()
@@ -922,6 +924,28 @@ TEST(SnowSlideEvent, NearlyLevelRunoutBoundsTheRemainingDepositOnTheSmallerFace)
         shorter_net += (*f)["delta_avalanche_mass"_s];
     }
     EXPECT_NEAR(boost::mpi::all_reduce(fan->_comm_world, shorter_net, std::plus<double>()), 0., 1e-12);
+
+    // Local and global safeguards must each be able to keep the event
+    // running. The donor is twice as large as the smallest face. A local
+    // threshold of 0.01 mm should therefore stop near 0.01, not 0.005 mm.
+    const auto check_tail = [&](double limit, double fraction, double expected)
+    {
+        cfg.put("event_tail_abs_tol", limit);
+        cfg.put("event_tail_rel_tol", fraction);
+        snowslide_pde bounded(cfg);
+        bounded.global_param = slide.global_param;
+        bounded.init(domain);
+        bounded.run(domain);
+        for (size_t i = 0; i < fan->size_local_faces(); ++i)
+            if (fan->face(i)->cell_global_id == 0)
+            {
+                const double donor = (*fan->face(i))["avalanche_deposit_swe"_s];
+                EXPECT_LE(donor, expected);
+                EXPECT_GT(donor, .5 * expected);
+            }
+    };
+    check_tail(.01, .5, .01);
+    check_tail(5., 0., 1e-4);
 }
 
 enum class Boundary
@@ -1110,7 +1134,7 @@ TEST(SnowSlideEvent, CvodeDriesAnIsolatedReleaseAmongQuietFaces)
     cfg.put("lateral_mobility_length_m", 300.);
     cfg.put("cvode_abs_tol", .001);
     cfg.put("cvode_rel_tol", .0001);
-    cfg.put("event_tail_abs_tol", .00005); // 0.01 kg target for a 2 kg release
+    cfg.put("event_tail_abs_tol", .00005); // 2 kg release, default mass safeguard of 0.0002 kg
     cfg.put("log_timing", true);
     compare_event_runs(spec, cfg,
                        [](mesh_elem f)
@@ -1174,7 +1198,7 @@ TEST(SnowSlideEvent, CvodeSettlesAtTheBreakOntoASaturatedFan)
     cfg.put("release_profile", "chm_vionnet_2021");
     cfg.put("lateral_mobility_length_m", 300.);
     cfg.put("cvode_abs_tol", .001);
-    cfg.put("event_tail_abs_tol", .02); // 64 kg target for 2,720,000 kg released
+    cfg.put("event_tail_abs_tol", .02); // 64 kg local limit on each 3,200 m² triangle
     // Exercise the exchange update with diagnostic counters disabled.
     compare_event_runs(spec, cfg,
                        [](mesh_elem f)

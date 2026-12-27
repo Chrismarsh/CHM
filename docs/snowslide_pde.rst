@@ -426,22 +426,28 @@ Setting both values equal keeps one cap throughout the event. With
 of 1024 and ``event_step``. It doubles when both the accepted interval and
 CVODE's next proposal reach it.
 
-Each positive release takes at least one accepted interval. After each
-accepted interval, SnowSlide sums the mobile mass over all MPI ranks.
-It deposits the remaining mobile snow in place when either condition holds.
+Each positive release takes at least one accepted interval. SnowSlide then
+checks both limits together after every accepted interval, across all ranks.
 
-* Remaining mass as a fraction of released mass is at most
-  ``event_tail_rel_tol`` (default zero, disabling this test for positive mass).
-* Remaining mass in kg divided by the smallest land-face plan area in m² is
-  at most ``event_tail_abs_tol`` (default 5 mm SWE). At least one of the
-  two stopping tolerances must be positive.
+* Every face must have at most ``event_tail_abs_tol`` mobile SWE (default
+  5 mm). This bounds the final in-place deposit directly, independent of
+  the smallest triangle in the domain.
+* The remaining mobile mass must be at most ``event_tail_rel_tol`` times the
+  released mass. Zero (the default) selects the 99.99% settlement milestone,
+  i.e. a remaining fraction of :math:`10^{-4}`. This protects a widespread
+  thin release that might already pass the local test at the first step.
 
-The absolute condition bounds the final in-place addition on any one
-face. The relative condition can allow a larger local addition. For example,
-``event_tail_rel_tol = 0.0001`` permits stopping when 99.99% of the release
-has settled or exited. Both tests measure currently mobile snow. More
-deposits could become exposed if the event were continued, so the cutoff
-alone cannot bound the difference from a longer integration.
+For example, a release of one million kg must have at most 100 kg mobile
+and at most 5 mm on every face under the defaults. Earlier versions
+allowed either test to end the event and scaled the absolute limit by
+the smallest land area. Set a positive relative fraction below one to
+override the mass safeguard. With an explicit fraction, setting the
+absolute limit to zero disables only the local test. Both limits cannot
+be zero.
+
+Once the tests pass, SnowSlide deposits the remainder in place. Fresh
+deposits could become exposed if the event continued, so these limits
+do not bound the difference from a longer integration.
 SnowSlide checks the total deposit plus outlet export against the
 released mass before publishing transfers. The allowed imbalance is
 :math:`10^{-7}\max(1~\mathrm{kg}, M_{\rm released})`.
@@ -502,7 +508,10 @@ work on rejected trials. Subtract each from its event total to measure the tail.
 All three read zero if the milestone was never reached. ``peak_mobile_mm``
 reports the largest mobile SWE on any face just before the final in-place
 deposit. Progress lines at 1,000 and 10,000 accepted steps include
-released, remaining and stopping masses in kg. They also report the global
+released, remaining and stopping masses in kg. ``target_kg`` is the mass
+safeguard. ``above_limit_faces`` counts faces still exceeding
+``tail_limit_mm``, even when the global mass is below target. The lines
+also report the global
 face ID at peak mobile SWE (the smallest ID on a tie) as ``peak_mobile_gid``
 and the mobile mass on that face as ``peak_mobile_kg``. Compare that mass
 with ``remaining_kg`` to see whether one face dominates the event.
