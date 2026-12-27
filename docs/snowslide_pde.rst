@@ -329,6 +329,19 @@ The remaining linear system uses one mobile unknown per face. The approximate
 Jacobian holds edge reconstructions fixed and includes the sensitivity of
 local exchange to the deposit height. The rates still use the live state.
 
+The first rate evaluation of each event builds all rows. Subsequent
+evaluations refresh the rows within two edges of any face that holds
+mobile snow or a fresh deposit in the current or preceding trial. This
+includes rejected trials, so drying or rolling back refreshes affected
+rows once more. The first ring includes direct receivers. The second
+accounts for the neighbour gradients used at each edge. These flags travel
+with the usual MPI halo exchanges. There is no minimum SWE for activation.
+
+Outside that region the rate is zero, the stationary and total head
+gradients coincide and the cached dry derivatives remain valid. Dry
+derivatives can be nonzero. An implicit correction can therefore reach
+farther than the faces with a nonzero rate.
+
 At a break in slope, two Newton iterates can alternate between an open
 and a closed exit while the total SWE on the face barely changes. The
 derivative on either side can underestimate the change in the exchange
@@ -363,13 +376,16 @@ and a donor draining at rate :math:`km`, the update gives
 affects Newton iterations. The acceptance and conservation tests above
 are unchanged.
 
-CVODE can skip an iterative linear solve when the right-hand side is
-small in the global weighted norm. Many inactive faces can hide a local
-violation. With a custom solver and projection, CHM sets this shortcut
+CVODE can skip an iterative linear solve when the weighted right-hand
+side is small. With a custom solver and projection, CHM sets this shortcut
 threshold near machine precision so the local defect check runs.
 
 Short intervals often give a diagonally dominant system. SnowSlide tries up
 to five batches of two forward and backward Gauss–Seidel sweep pairs.
+Each solve starts from zero and visits rows reachable from the shifted
+right-hand side through nonzero matrix coefficients, in local face order.
+A new correction across a partition can expand this list before the next
+batch. Ranks without local work still participate in every exchange.
 After each batch it exchanges the corrections at partition boundaries and
 checks the full linear residual on all ranks. The defect, scaled by the
 smaller of the plan area and the shifted diagonal, must be at most 1% of
@@ -549,6 +565,45 @@ precision of the log.
 ``gmres_iterations_99_99`` and ``r0_gmres_99_99_s`` record the count and
 rank-zero GMRES time up to the 99.99% milestone. Milestone times cover part
 of the event and overlap the operation timings above.
+
+Measuring the benefit of a smaller linear system
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With ``log_timing`` enabled, the completed event line reports fractions
+of the ``faces`` owned across the domain, excluding ghost copies.
+
+* ``inventory_fraction`` and ``residual_fraction`` give the mean fractions
+  with positive event SWE and with recomputed rows per rate evaluation,
+  including the full first pass. ``sweep_fraction`` gives the mean fraction
+  visited per sweep batch. The final residual check still covers all rows.
+* ``solve_attempts`` counts Newton linear systems including defect corrections.
+  ``linear_solves`` counts those sent to Belos. ``gmres_samples`` counts
+  successful Belos solves used for the graph estimate.
+* ``gmres_active_fraction`` counts the mean fraction of faces with a nonzero
+  solved mobile correction, including arbitrarily small values.
+  ``gmres_max_rank_fraction`` is the largest per-rank mean fraction of local
+  faces. ``gmres_rank_fraction`` is the mean fraction of ranks with any
+  nonzero correction. A large gap between the busiest rank and the global
+  fraction suggests load imbalance.
+* ``gmres_graph_builds`` estimates the number of collective graph builds
+  during this event, including the first. Start with an empty set. If a
+  solved correction falls outside the set on any rank, add all faces with
+  nonzero corrections and their immediate neighbours, keeping prior rows.
+  ``gmres_buffered_fraction`` is the mean fraction retained after each
+  sample. No graph is actually rebuilt. This estimate uses the solution
+  after each solve. It cannot guarantee the same support during a future
+  reduced solve.
+* ``r0_sweep_s`` measures the local sweeps and residual checks, excluding halo
+  exchange. ``r0_graph_probe_s`` measures the optional graph estimate, including
+  one extra collective per successful GMRES solve. Both are already included
+  in ``r0_matrix_s``. Fractions with no samples are logged as zero.
+
+Compare ``r0_gmres_s`` plus ``r0_ilut_s`` with ``r0_total_s``. A small
+buffered fraction and few builds per successful solve favour a smaller
+graph if those two phases account for substantial wall time. Events
+with no Belos calls have no savings in those phases. The production
+solver retains the full graph, the full CVODE vectors and a common
+adaptive interval across all ranks.
 
 Testing tolerance sensitivity
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

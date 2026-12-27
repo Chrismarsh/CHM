@@ -1118,6 +1118,83 @@ void compare_event_runs(pt::ptree spec, config_file cfg, SnowField snow_swe, boo
     }
 }
 
+TEST(SnowSlideEvent, SparseFrontCrossesDryPartitionsAndResetsBetweenEvents)
+{
+    // A long, narrow chute. The first source sits upstream of both MPI
+    // cuts on three ranks. Receivers start with zero event inventory.
+    std::vector<int> xs;
+    for (int ix = 0; ix <= 24; ++ix)
+        xs.push_back(20 * ix);
+    auto spec = graded_fan(xs, 1, 20);
+    for (auto& vertex : spec.get_child("mesh.vertex"))
+    {
+        const double x = vertex.second.front().second.get_value<double>();
+        vertex.second.back().second.put_value(2500. - 1.5 * std::min(x, 400.));
+    }
+    auto fan = std::make_shared<FanMesh>();
+    fan->from_json(spec);
+    mesh domain = fan;
+    config_file cfg;
+    cfg.put("release_profile", "chm_vionnet_2021");
+    cfg.put("lateral_mobility_length_m", 300.);
+    cfg.put("cvode_abs_tol", .001);
+    cfg.put("log_timing", true);
+    snowslide_pde slide(cfg);
+    slide.global_param = std::make_shared<global>();
+    std::set<std::string> variables{"swe", "snowdepthavg", "snowdepthavg_vert"};
+    for (const auto& v : *slide.provides())
+        variables.insert(v.name);
+    fan->init_timeseries(variables);
+    fan->distribute();
+    slide.init(domain);
+
+    const auto run = [&](int source)
+    {
+        for (size_t i = 0; i < fan->size_local_faces(); ++i)
+        {
+            auto f = fan->face(i);
+            const double room = 300. * snowslide::chm_depth(f->slope(), 0., 3178.4, -1.998);
+            double swe = f->center().x() < 400. ? std::max(0., room - 1e-7) : 0.;
+            if (static_cast<int>(f->cell_global_id) == source)
+                swe += 25.;
+            (*f)["swe"_s] = swe;
+            (*f)["snowdepthavg"_s] = swe / 300.;
+            (*f)["snowdepthavg_vert"_s] = swe / (300. * std::cos(f->slope()));
+        }
+        slide.run(domain);
+        double balance = 0., downstream = 0.;
+        std::vector<double> deposits;
+        for (size_t i = 0; i < fan->size_local_faces(); ++i)
+        {
+            auto f = fan->face(i);
+            const double deposit = (*f)["avalanche_deposit_swe"_s];
+            EXPECT_GE(deposit, 0.);
+            EXPECT_EQ((*f)["avalanche_export_volume"_s], 0.);
+            if (source < 0)
+            {
+                EXPECT_EQ(deposit, 0.);
+                EXPECT_EQ((*f)["snowslide_pde_active"_s], 0.);
+            }
+            deposits.push_back(deposit);
+            balance += f->get_area() * (deposit - (*f)["avalanche_release_swe"_s]);
+            if (f->center().x() > 340.)
+                downstream += f->get_area() * deposit;
+        }
+        const auto& comm = fan->_comm_world;
+        EXPECT_NEAR(boost::mpi::all_reduce(comm, balance, std::plus<double>()), 0., 1e-5);
+        const double kg = boost::mpi::all_reduce(comm, downstream, std::plus<double>());
+        if (source >= 0)
+            EXPECT_GT(kg, 4900.); // 5,000 kg released
+        else
+            EXPECT_EQ(kg, 0.);
+        return deposits;
+    };
+    const auto first = run(11);
+    run(29);
+    run(-1);
+    EXPECT_EQ(first, run(11));
+}
+
 TEST(SnowSlideEvent, CvodeDriesAnIsolatedReleaseAmongQuietFaces)
 {
     // A small release moves down a steep chute and settles on a level fan.

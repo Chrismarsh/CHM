@@ -36,7 +36,7 @@ class snowslide_pde : public module_base
     void load_checkpoint(mesh& domain, netcdf& file) override;
 
   private:
-    // CHM allocates these four halo fields on each owned and ghost face before module init.
+    // CHM allocates these halo fields on each owned and ghost face before module init.
     struct Surface
     {
         size_t global_id;
@@ -49,6 +49,8 @@ class snowslide_pde : public module_base
         // fills them with the current head gradient before evaluating fluxes.
         double& gx;
         double& gy;
+        // One-hop stencil flag sent with the reconstruction, including across ranks.
+        double& active;
     };
     static constexpr size_t exterior = std::numeric_limits<size_t>::max();
     // neighbour indexes surfaces, which includes ghost faces. The exterior sentinel marks a domain edge.
@@ -97,17 +99,29 @@ class snowslide_pde : public module_base
         // Keep one sample for the next Newton iteration at the same trial time.
         double mobile{}, total{};
         double shifted_diagonal{}, shifted_rhs{};
+        bool sweep{};
     };
     struct EventTiming
     {
         size_t residuals{}, linear_solves{}, local_sweeps{}, drying_refinements{}, exchange_secants{};
         size_t gmres_iterations{};
+        size_t inventory_faces{}, residual_faces{}, sweep_visits{}, solve_attempts{};
+        size_t gmres_samples{}, gmres_faces{}, gmres_active_calls{}, buffer_faces{}, graph_builds{}, buffered_count{};
+        double sweeps_seconds{}, probe_seconds{};
+        std::vector<unsigned char> buffered;
         int gmres_max_iterations{};
         double residual_seconds{}, halo_seconds{}, linear_halo_seconds{}, linear_seconds{}, ilut_seconds{},
             gmres_seconds{};
     };
     using Field = std::vector<State>;
+    // Indices always refer to the full, fixed CHM partition. Only work lists change.
+    std::vector<size_t> rate_faces, sweep_faces;
+    std::vector<std::array<double, 2>> head_gradients;
+    bool first_rates{};
     void reconstruct_mobile(mesh& domain);
+    void expand_sweeps(size_t expanded);
+    void sample_graph(mesh& domain);
+    std::string work_status(mesh& domain) const;
     void update_lateral_mobility(mesh& domain);
     void fit_head_gradients(mesh& domain);
     // Both passes set row.downhill_grade. Only transport needs the net interior

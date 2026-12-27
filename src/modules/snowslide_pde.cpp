@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <fmt/format.h>
+#include <numeric>
 #include <string_view>
 #include <unordered_map>
 
@@ -25,6 +26,7 @@ constexpr uint64_t field_key(std::string_view name) { return xxh64::hash(name.da
 constexpr auto mobile_key = field_key("snowslide_pde_mobile");
 constexpr auto head_key = field_key("snowslide_pde_head");
 constexpr auto gx_key = field_key("snowslide_pde_gradient_x");
+constexpr auto active_key = field_key("snowslide_pde_active");
 constexpr auto gy_key = field_key("snowslide_pde_gradient_y");
 
 double global_max(mesh& domain, double value)
@@ -155,7 +157,7 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
     for (auto key : snow_redistribution::gross_fields)
         provides(key);
     for (auto key : {"maxDepth", "avalanche_export_volume", "snowslide_pde_mobile", "snowslide_pde_head",
-                     "snowslide_pde_gradient_x", "snowslide_pde_gradient_y"})
+                     "snowslide_pde_gradient_x", "snowslide_pde_gradient_y", "snowslide_pde_active"})
         provides(key);
 }
 
@@ -164,13 +166,19 @@ void snowslide_pde::init(mesh& domain)
     const bool geographic = domain->is_geographic();
     const size_t count = domain->size_local_faces();
     cells.assign(count, {});
+    head_gradients.resize(count);
+    rate_faces.reserve(count);
+    sweep_faces.reserve(count);
     if (lateral_mobility != mobility)
         lateral_edges.assign(count, {});
     surfaces.clear();
     surfaces.reserve(count);
     std::unordered_map<size_t, size_t> ghost_indices;
     const auto add_surface = [&](mesh_elem f)
-    { surfaces.push_back({f->cell_global_id, (*f)[mobile_key], (*f)[head_key], (*f)[gx_key], (*f)[gy_key]}); };
+    {
+        surfaces.push_back(
+            {f->cell_global_id, (*f)[mobile_key], (*f)[head_key], (*f)[gx_key], (*f)[gy_key], (*f)[active_key]});
+    };
     for (size_t i = 0; i < count; ++i)
     {
         auto f = domain->face(i);
@@ -470,7 +478,33 @@ void snowslide_pde::reconstruct_mobile(mesh& domain)
         f.gy *= limiter;
     }
     // Both sides of a partition must apply the owner's limited gradient.
-    exchange_halo(domain, {gx_key, gy_key});
+    exchange_halo(domain, {gx_key, gy_key, active_key});
+
+    // Fluxes use a gradient from each side, so a changed face can affect
+    // Jacobian coefficients two edges away, even where the rate is zero.
+    // On the second ring include peers of the one-hop flags sent above.
+    // Keep the previous trial in the stencil for one last refresh on drying
+    // or rollback. In particular, never retain a wet derivative on a dry edge.
+    rate_faces.clear();
+    for (size_t i = 0; i < cells.size(); ++i)
+    {
+        bool refresh = surfaces[i].active != 0.;
+        if (!refresh)
+            for (const auto& e : cells[i].edges)
+                if (e.neighbour != exterior && surfaces[e.neighbour].active != 0.)
+                    refresh = true;
+        if (refresh)
+            rate_faces.push_back(i);
+        else
+        {
+            // Outside both stencils this face and its neighbours are dry.
+            // Stationary and total head gradients coincide and are unchanged.
+            // Restore them for a refreshed row that references this peer.
+            // The mobile reconstruction below never reads a dry gradient.
+            surfaces[i].gx = head_gradients[i][0];
+            surfaces[i].gy = head_gradients[i][1];
+        }
+    }
     const auto scale = [](const Surface& f, double dx, double dy)
     {
         // No profile to reconstruct for a dry face.
@@ -480,7 +514,7 @@ void snowslide_pde::reconstruct_mobile(mesh& domain)
         // Once limited to nonnegative SWE, each edge-to-mean ratio therefore lies in [0, 3].
         return std::clamp(1. + (f.gx * dx + f.gy * dy) / f.mobile, 0., 3.);
     };
-    for (size_t i = 0; i < cells.size(); ++i)
+    for (const size_t i : rate_faces)
         for (auto& e : cells[i].edges)
         {
             e.own_scale = scale(surfaces[i], e.mid_x, e.mid_y);
@@ -499,7 +533,7 @@ void snowslide_pde::update_lateral_mobility(mesh& domain)
     // Remove the mobile thickness from the exchanged heads. Both owners can then
     // reconstruct the same stationary surface B, including the current deposit.
     const auto stationary = [&](const Surface& f) { return f.head - f.mobile / mobile_density; };
-    for (size_t i = 0; i < cells.size(); ++i)
+    for (const size_t i : rate_faces)
     {
         auto& f = surfaces[i];
         f.gx = f.gy = 0.;
@@ -514,7 +548,7 @@ void snowslide_pde::update_lateral_mobility(mesh& domain)
     }
     // Both ranks need the stationary gradients before the head fit reuses these slots.
     exchange_halo(domain, {gx_key, gy_key});
-    for (size_t i = 0; i < cells.size(); ++i)
+    for (const size_t i : rate_faces)
     {
         const auto& f = surfaces[i];
         if (cells[i].water)
@@ -545,7 +579,7 @@ void snowslide_pde::fit_head_gradients(mesh& domain)
 {
     // Each owner now has the neighbouring heads for its gradient fit. Exchange those
     // fitted gradients before evaluating a shared edge so both ranks use the same pair.
-    for (size_t i = 0; i < cells.size(); ++i)
+    for (const size_t i : rate_faces)
     {
         auto& f = surfaces[i];
         double gx = 0., gy = 0.;
@@ -559,6 +593,7 @@ void snowslide_pde::fit_head_gradients(mesh& domain)
         }
         f.gx = gx;
         f.gy = gy;
+        head_gradients[i] = {gx, gy};
     }
     exchange_halo(domain, {gx_key, gy_key});
 }
@@ -691,6 +726,8 @@ double snowslide_pde::initialize_release(mesh& domain, Field& state)
     // surface. Leave it unchanged until every donor has been screened. Stripping a
     // neighbour first would create an artificial exit and make release order dependent.
     exchange_halo(domain, {mobile_key, head_key});
+    rate_faces.resize(cells.size());
+    std::iota(rate_faces.begin(), rate_faces.end(), size_t{0});
     fit_head_gradients(domain);
 
     double released = 0.;
@@ -726,8 +763,22 @@ void snowslide_pde::cvode_rates(mesh& domain, std::span<const double> y, std::sp
         const double m = std::clamp(y[i], 0., total);
         f.mobile = c.water ? -1. : m;
         f.head = c.bed + c.source.vertical_left + (total - m) / (c.deposit_density * c.cosine) + m / mobile_density;
+        // Include all fresh debris and the preceding RHS, even after a
+        // rejected trial. The first RHS builds every row. Use gx as a
+        // temporary flag until reconstruct_mobile fits the mobile profile.
+        f.gx = first_rates || total > 0. || cvode_rows[i].total > 0.;
     }
-    exchange_halo(domain, {mobile_key, head_key});
+    first_rates = false;
+    exchange_halo(domain, {mobile_key, head_key, gx_key});
+    for (size_t i = 0; i < n; ++i)
+    {
+        auto& f = surfaces[i];
+        f.active = f.gx;
+        if (!f.active)
+            for (const auto& e : cells[i].edges)
+                if (e.neighbour != exterior && surfaces[e.neighbour].gx != 0.)
+                    f.active = 1.;
+    }
     // Both m and D evolve in a single nonlinear system. Even the stationary
     // gradient must be recomputed for a new iterate, including for an MPI peer.
     reconstruct_mobile(domain);
@@ -735,7 +786,11 @@ void snowslide_pde::cvode_rates(mesh& domain, std::span<const double> y, std::sp
         update_lateral_mobility(domain);
     fit_head_gradients(domain);
 
-    for (size_t i = 0; i < n; ++i)
+    // CVODE can supply a reused vector. Quiet entries must be zero in
+    // all three blocks regardless of which entries the last call wrote.
+    std::fill(rates.begin(), rates.end(), 0.);
+    size_t inventory = 0;
+    for (const size_t i : rate_faces)
     {
         auto& row = cvode_rows[i];
         const double previous_m = row.mobile, previous_s = row.total, previous_rate = row.exchange.rate;
@@ -763,6 +818,7 @@ void snowslide_pde::cvode_rates(mesh& domain, std::span<const double> y, std::sp
         rates[2 * n + i] = row.export_rate;
         row.mobile = m;
         row.total = m + d;
+        inventory += row.total > 0.;
         if (same_trial)
         {
             // A frozen gradient misses changes in the accessible exit between
@@ -779,6 +835,8 @@ void snowslide_pde::cvode_rates(mesh& domain, std::span<const double> y, std::sp
     if (timing)
     {
         ++timing->residuals;
+        timing->inventory_faces += inventory;
+        timing->residual_faces += rate_faces.size();
         timing->residual_seconds += std::chrono::duration<double>(Clock::now() - start).count();
     }
 }
@@ -876,6 +934,41 @@ bool snowslide_pde::cvode_project(std::span<const double> y, std::span<double> c
     return valid;
 }
 
+void snowslide_pde::expand_sweeps(size_t expanded)
+{
+    // A dry row may have a nonzero upwind derivative. Follow the actual
+    // matrix couplings from the RHS, including receivers arbitrarily far
+    // down a local chute. Only rows outside this closure are guaranteed to
+    // stay zero. Restore local index order to reproduce the dense sweeps.
+    const auto n = cells.size();
+    const bool from_halo = expanded != 0;
+    const auto seeds = sweep_faces.size();
+    while (expanded < sweep_faces.size() && sweep_faces.size() < n)
+    {
+        const auto i = sweep_faces[expanded++];
+        for (const auto& edge : cells[i].edges)
+        {
+            const auto k = edge.neighbour;
+            if (k >= n || cvode_rows[k].sweep)
+                continue;
+            for (size_t j = 0; j < 3; ++j)
+                if (cells[k].edges[j].neighbour == i && cvode_rows[k].off_diagonal[j] != 0.)
+                {
+                    cvode_rows[k].sweep = true;
+                    sweep_faces.push_back(k);
+                    break;
+                }
+        }
+    }
+    if (from_halo || seeds != sweep_faces.size())
+    {
+        sweep_faces.clear();
+        for (size_t i = 0; i < n; ++i)
+            if (cvode_rows[i].sweep)
+                sweep_faces.push_back(i);
+    }
+}
+
 bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const double> y, std::span<const double> rhs,
                                 std::span<double> correction)
 {
@@ -901,6 +994,7 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
     // Adding the m and D equations cancels exchange. Substituting x_D
     // leaves just the existing one-layer Tpetra graph for the global solve.
     // Outlet export has no feedback and is recovered after the solve.
+    sweep_faces.clear();
     for (size_t i = 0; i < n; ++i)
     {
         auto& row = cvode_rows[i];
@@ -909,12 +1003,15 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
         const double storage = (1. + gamma * (r.d_mobile - r.d_deposit)) / (1. - gamma * r.d_deposit);
         row.shifted_diagonal = cells[i].area * storage + gamma * row.diagonal;
         row.shifted_rhs = cells[i].area * (mobile_rhs(i) - scale * r.d_deposit * deposit_rhs(i));
+        row.sweep = row.shifted_rhs != 0.;
+        if (row.sweep)
+            sweep_faces.push_back(i);
     }
 
     // For short BDF steps the mass term dominates. Try a few symmetric
     // Gauss-Seidel sweeps before rebuilding ILUT. The head fit has already
     // been consumed by the rows, so reuse its first halo slot for x_m.
-    // Every subsequent rate evaluation refits both gradient components.
+    // Every subsequent rate evaluation restores or refits the gradients.
     for (auto& f : surfaces)
         f.gx = 0.;
     const auto neighbours = [&](size_t i)
@@ -941,15 +1038,33 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
         correction[n + i] = rhs[n + i] - (gamma * row.diagonal * x + off) / cells[i].area;
         correction[2 * n + i] = rhs[2 * n + i] + gamma * row.export_speed * x;
     };
+    const auto sweep_start = timing ? Clock::now() : Clock::time_point{};
     const double halo_before = timing ? timing->halo_seconds : 0.;
+    const auto record_sweeps = [&]
+    {
+        if (timing)
+        {
+            ++timing->solve_attempts;
+            timing->sweeps_seconds += std::chrono::duration<double>(Clock::now() - sweep_start).count() -
+                                      (timing->halo_seconds - halo_before);
+        }
+    };
+    size_t expanded = 0;
     for (int batch = 0; batch < 5; ++batch)
     {
+        if (expanded < sweep_faces.size())
+        {
+            expand_sweeps(expanded);
+            expanded = sweep_faces.size();
+        }
+        if (timing)
+            timing->sweep_visits += sweep_faces.size();
         for (int pair = 0; pair < 2; ++pair)
         {
-            for (size_t i = 0; i < n; ++i)
+            for (const auto i : sweep_faces)
                 sweep(i);
-            for (size_t i = n; i > 0; --i)
-                sweep(i - 1);
+            for (auto it = sweep_faces.rbegin(); it != sweep_faces.rend(); ++it)
+                sweep(*it);
         }
         exchange_halo(domain, {gx_key});
         if (timing)
@@ -968,8 +1083,15 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
         auto status = converged;
         for (size_t i = 0; i < n; ++i)
         {
-            const auto& row = cvode_rows[i];
+            auto& row = cvode_rows[i];
             const double x = surfaces[i].gx, off = neighbours(i);
+            // The halo can introduce work on a previously quiet rank.
+            // Include it in the next batch if this one needs refinement.
+            if (!row.sweep && off != 0.)
+            {
+                row.sweep = true;
+                sweep_faces.push_back(i);
+            }
             // Allow at most 1% of the local error scale for this inexact
             // linear solve. Scale by the smaller diagonal so this test
             // covers both the mobile increment and total SWE balance.
@@ -997,6 +1119,7 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
             ++timing->drying_refinements;
         if (worst == converged)
         {
+            record_sweeps();
             if (timing)
             {
                 timing->linear_seconds += std::chrono::duration<double>(Clock::now() - start).count();
@@ -1005,6 +1128,7 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
             return true;
         }
     }
+    record_sweeps();
     problem->zeroSystem();
     for (size_t i = 0; i < n; ++i)
     {
@@ -1030,6 +1154,8 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
         exchange_halo(domain, {gx_key});
         for (size_t i = 0; i < n; ++i)
             recover(i, x[i], neighbours(i));
+        if (timing)
+            sample_graph(domain);
     }
     if (timing)
     {
@@ -1040,6 +1166,76 @@ bool snowslide_pde::cvode_solve(mesh& domain, double gamma, std::span<const doub
         timing->linear_halo_seconds += timing->halo_seconds - halo_before;
     }
     return result.converged;
+}
+
+// Estimate the coverage of a hypothetical reduced Trilinos graph without
+// changing the real matrix. Sample the full solved increment, including tiny
+// nonzero entries beyond the mobile front. This is a proxy, not a proof
+// that excluded rows may be dropped from an implicit solve.
+void snowslide_pde::sample_graph(mesh& domain)
+{
+    const auto start = Clock::now();
+    auto& t = *timing;
+    const auto n = cells.size();
+    if (t.buffered.empty())
+        t.buffered.resize(n);
+    ++t.gmres_samples;
+    const size_t previous_faces = t.gmres_faces;
+    bool misses = false;
+    for (size_t i = 0; i < n; ++i)
+        if (surfaces[i].gx != 0.)
+        {
+            ++t.gmres_faces;
+            misses |= !t.buffered[i];
+        }
+    t.gmres_active_calls += t.gmres_faces != previous_faces;
+    // A new Tpetra map would require all ranks to participate. Grow the
+    // union only on a miss, keeping all previously buffered rows this event.
+    if (global_max(domain, misses) > 0.)
+    {
+        ++t.graph_builds;
+        for (size_t i = 0; i < n; ++i)
+        {
+            if (t.buffered[i])
+                continue;
+            bool needed = surfaces[i].gx != 0.;
+            for (const auto& e : cells[i].edges)
+                if (e.neighbour != exterior && surfaces[e.neighbour].gx != 0.)
+                    needed = true;
+            if (needed)
+            {
+                t.buffered[i] = 1;
+                ++t.buffered_count;
+            }
+        }
+    }
+    t.buffer_faces += t.buffered_count;
+    t.probe_seconds += std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+std::string snowslide_pde::work_status(mesh& domain) const
+{
+    const auto& t = *timing;
+    const std::array local = {cells.size(),  t.inventory_faces, t.residual_faces,    t.sweep_visits,
+                              t.gmres_faces, t.buffer_faces,    t.gmres_active_calls};
+    auto sums = local;
+#ifdef USE_MPI
+    boost::mpi::all_reduce(domain->_comm_world, local.data(), static_cast<int>(local.size()), sums.data(),
+                           std::plus<size_t>());
+#endif
+    const auto fraction = [](size_t visits, size_t calls, size_t faces)
+    { return calls && faces ? static_cast<double>(visits) / calls / faces : 0.; };
+    const auto n = sums[0];
+    const auto ranks = domain->_comm_world.size();
+    const double max_rank = global_max(domain, fraction(t.gmres_faces, t.gmres_samples, cells.size()));
+    return fmt::format(" faces={} inventory_fraction={:.8g} residual_fraction={:.8g} sweep_fraction={:.8g}"
+                       " solve_attempts={} gmres_samples={} gmres_active_fraction={:.8g} gmres_max_rank_fraction={:.8g}"
+                       " gmres_rank_fraction={:.8g} gmres_buffered_fraction={:.8g} gmres_graph_builds={} "
+                       "r0_sweep_s={:.6f} r0_graph_probe_s={:.6f}",
+                       n, fraction(sums[1], t.residuals, n), fraction(sums[2], t.residuals, n),
+                       fraction(sums[3], t.local_sweeps / 2, n), t.solve_attempts, t.gmres_samples,
+                       fraction(sums[4], t.gmres_samples, n), max_rank, fraction(sums[6], t.gmres_samples, ranks),
+                       fraction(sums[5], t.gmres_samples, n), t.graph_builds, t.sweeps_seconds, t.probe_seconds);
 }
 
 void snowslide_pde::run(mesh& domain)
@@ -1095,6 +1291,7 @@ void snowslide_pde::run(mesh& domain)
         // This is still one intact snow column, even on faces above the threshold.
         surfaces[i].mobile = c.water ? -1. : 0.;
         surfaces[i].head = c.bed + vertical;
+        surfaces[i].active = 0.; // A quiet step never enters the rate callback.
     }
     if (global_max(domain, invalid) > 0)
         CHM_THROW_EXCEPTION(module_error, "snowslide_pde received inconsistent SWE or snow depth");
@@ -1233,6 +1430,7 @@ void snowslide_pde::run(mesh& domain)
             cells[i].roundoff_mm = std::min(mass_roundoff_mm, correction_kg / cells[i].area);
         }
         cvode_rows.resize(n);
+        first_rates = true;
         try
         {
             // Give an updated exchange slope time to converge. CVODE still
@@ -1374,7 +1572,7 @@ void snowslide_pde::run(mesh& domain)
     {
         const std::array local = {std::chrono::duration<double>(Clock::now() - start).count(), timing->halo_seconds,
                                   timing->ilut_seconds, seconds_99_99, peak_mobile};
-        auto solver_details = secant_status();
+        auto solver_details = secant_status() + work_status(domain);
         if (stats.projection_failures)
             solver_details += projections.report(domain->_comm_world);
         auto maxima = local;
