@@ -586,6 +586,30 @@ TEST(SnowSlideEvent, AccurateTailIntervalsCanOutgrowTheAutomaticCeiling)
     EXPECT_EQ(snowslide::tail_step_ceiling(8., true, 8.), 8.);
 }
 
+TEST(SnowSlideEvent, StepBudgetRequiresGlobalSettlementAndDecliningPeakExcess)
+{
+    snowslide::SettlementBudget budget;
+    EXPECT_EQ(budget.limit, 100000);
+    ASSERT_TRUE(budget.review(50000, 2., 1., false));
+    EXPECT_EQ(budget.limit, 100000);
+
+    // A falling total is insufficient. A flat or rebounding peak can
+    // hide behind it, even when only one face remains above the limit.
+    EXPECT_FALSE(budget.review(100000, 1.43, 1., false));
+    EXPECT_FALSE(budget.review(100000, 2., 1., true));
+    EXPECT_FALSE(budget.review(100000, 2.1, 1., true));
+    EXPECT_FALSE(budget.review(100000, 1.95, 1., true));
+    EXPECT_EQ(budget.limit, 100000);
+
+    ASSERT_TRUE(budget.review(100000, 1.43, 1., true));
+    EXPECT_EQ(budget.limit, 150000);
+    EXPECT_FALSE(budget.review(150000, 1.42, 1., true));
+    EXPECT_FALSE(budget.review(150000, 1.1, 1., false));
+    ASSERT_TRUE(budget.review(150000, 1.1, 1., true));
+    EXPECT_EQ(budget.limit, 200000);
+    EXPECT_FALSE(budget.review(200000, 1.01, 1., true));
+}
+
 TEST(SnowSlideEvent, TailStoppingTolerancesRequireAPositiveMassBound)
 {
     config_file cfg;
@@ -733,6 +757,20 @@ void check_saturated_contour(double rise, double sheltered_swe = 0.)
 }
 
 TEST(SnowSlideEvent, SaturatedFacesSettleAcrossALevelSharedEdge) { check_saturated_contour(110.); }
+
+TEST(SnowSlideEvent, DrainingContourPassesTheLocalLimitAfterTheInitialStepBudget)
+{
+    // Force small intervals to exercise the work guard on two faces.
+    // At 100,000 steps the release is over 99% settled but the donor
+    // still carries about 1.4 mm. Continue the same BDF history until
+    // it crosses 1 mm. Premature settlement misses the deposit split.
+    config_file cfg;
+    cfg.put("event_step", .00093);
+    cfg.put("event_tail_max_step", .00093);
+    cfg.put("cvode_abs_tol", .001);
+    cfg.put("lateral_mobility_length_m", 300.);
+    check_saturated_contour(cfg, 48., 1500., 0.);
+}
 
 TEST(SnowSlideEvent, SteepDepositDrainsWithALargeStepCeiling)
 {

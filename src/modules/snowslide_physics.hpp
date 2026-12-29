@@ -30,6 +30,36 @@ inline double tail_step_ceiling(double current, bool capped, std::optional<doubl
     return current;
 }
 
+// A saturated pair can drain slowly as the driving head vanishes. Only
+// grant more work if the global mass test already passes and the worst
+// remaining local violation is shrinking. The peak may move between
+// faces or ranks. No face gets an exemption from the final SWE limit.
+struct SettlementBudget
+{
+    static constexpr long initial = 100000;
+    static constexpr long interval = 50000;
+    static constexpr long maximum = 200000;
+    long limit = initial;
+    double previous_peak{};
+
+    // Called on an unsettled event at multiples of interval. The first
+    // sample is a reference, taken before the initial budget expires.
+    bool review(long steps, double peak, double local_limit, bool mass_settled)
+    {
+        if (steps >= limit)
+        {
+            // Require at least a 10% reduction in the excess over the
+            // preceding 50,000 steps. A plateau must still fail promptly.
+            if (steps >= maximum || !mass_settled || local_limit <= 0. || peak <= local_limit ||
+                peak - local_limit > .9 * (previous_peak - local_limit))
+                return false;
+            limit += interval;
+        }
+        previous_peak = peak;
+        return true;
+    }
+};
+
 // Metres of vertical snow depth digitized every 5 degrees from Bernhardt & Schulz
 // (2010), Fig. 2b. The printed curve has about 0.17 m per pixel on its depth axis.
 // Section 3 specifies the >=75 degree plateau separately, in SWE.

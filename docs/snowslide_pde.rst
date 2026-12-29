@@ -316,10 +316,15 @@ at fixed total. If the correction exceeds :math:`a+r|m_i|`, CVODE retries
 the interval on every rank. A negative total or export also forces a retry
 unless setting it to zero would add at most :math:`10^{-9}` mm SWE and at
 most one interval's share of the mass budget. This second limit divides
-the allowed imbalance in kg by the 100,000-interval safety cap. It matters
+the allowed imbalance in kg by the initial 100,000 intervals. It matters
 for small releases on large triangles, where even a tiny depth correction
 can add appreciable mass. Both limits apply to each component on each face.
-The final domain audit checks the sum over all faces and intervals.
+If an event continues beyond 100,000 intervals, SnowSlide first checks
+the mass still on the mesh plus cumulative export against the release.
+It subtracts the absolute imbalance from the original allowance and
+divides what remains over the 100,000 possible extra intervals. This
+can only tighten the projection limit. The final domain audit still
+checks the sum over all faces and intervals.
 
 At every rate evaluation, SnowSlide recomputes the donor reconstruction,
 stationary surface, head gradients and accessible exits using the current
@@ -460,6 +465,24 @@ settlement requirement (remaining fraction :math:`10^{-4}`). To disable
 only the local test, set ``event_tail_abs_tol`` to zero and supply an
 explicit ``event_tail_rel_tol`` greater than zero and less than one.
 
+The initial work budget is 100,000 accepted intervals. Near a level
+runout, the driving head and the mobile snow available to carry a flux
+can both fall as the face drains. To distinguish this from a stalled
+event, SnowSlide samples the domain maximum mobile SWE every 50,000
+accepted intervals. At 100,000 and 150,000 intervals an unfinished
+event may continue for another 50,000 only if both conditions hold.
+
+* The global remaining mass already satisfies its limit.
+* The peak excess above the local limit has fallen by at least 10%
+  since the previous sample. The peak may move between faces or ranks.
+
+For example, with the default local limit of 1 mm, a peak of 2 mm at
+50,000 intervals must fall to 1.9 mm or less at 100,000 to qualify.
+The extension preserves the CVODE history and the same error controls.
+SnowSlide still checks both settlement limits after every interval. If
+the event cannot continue or remains unsettled at 200,000 intervals,
+it raises an error without publishing a partial transfer.
+
 Once the tests pass, SnowSlide deposits the remainder in place. Fresh
 deposits could become exposed if the event continued, so these limits
 do not bound the difference from a longer integration.
@@ -523,9 +546,9 @@ the evaluations and global solves through that same accepted interval, including
 work on rejected trials. Subtract each from its event total to measure the tail.
 All three read zero if the milestone was never reached. ``peak_mobile_mm``
 reports the largest mobile SWE on any face just before the final in-place
-deposit. Progress lines at 1,000 and 10,000 accepted steps include
-released, remaining and stopping masses in kg. ``target_kg`` is the mass
-safeguard. ``above_limit_faces`` counts faces still exceeding
+deposit. Progress lines at 1,000 and 10,000 accepted steps and each
+50,000-step review include released, remaining and stopping masses in kg.
+``target_kg`` is the mass safeguard. ``above_limit_faces`` counts faces still exceeding
 ``tail_limit_mm``, even when the global mass is below target. The lines
 also report the global
 face ID at peak mobile SWE (the smallest ID on a tie) as ``peak_mobile_gid``
@@ -533,7 +556,11 @@ and the mobile mass on that face as ``peak_mobile_kg``. Compare that mass
 with ``remaining_kg`` to see whether one face dominates the event.
 ``previous_kg`` and ``penultimate_kg`` give the domain mobile masses one
 and two accepted steps earlier, so a short cycle is easier to spot.
-The event guard allows 100,000 accepted steps.
+``step_budget`` gives the current maximum number of accepted steps. It
+differs from ``step_limit``, which caps the length of one interval.
+At a budget review, ``previous_peak_mm`` is the previous 50,000-step
+sample (zero before the first sample). A failed review logs the
+accepted-state rates at the peak even with timing disabled.
 
 Each progress line uses one extra rate evaluation at the accepted state,
 included in ``residuals``. On the peak face, ``peak_total_mm`` is mobile

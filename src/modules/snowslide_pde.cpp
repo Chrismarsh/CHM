@@ -14,7 +14,6 @@ REGISTER_MODULE_CPP(snowslide_pde);
 namespace
 {
 using Clock = std::chrono::steady_clock;
-constexpr long max_event_steps = 100000;
 constexpr double linear_tolerance_fraction = .01; // fraction of the local CVODE error scale
 constexpr double mass_roundoff_mm = 1e-9;         // maximum roundoff correction for total SWE and export
 constexpr double milestone_fraction = 1e-4;       // remaining fraction at 99.99% settled or exported
@@ -1308,6 +1307,7 @@ void snowslide_pde::run(mesh& domain)
     // tighten the event's mass allowance per avalanche.
     // An explicit zero retains the historical 99.99% safeguard.
     const double target_mass = released * (tail_rel_tol > 0. ? tail_rel_tol : milestone_fraction);
+    snowslide::SettlementBudget step_budget;
     size_t above_limit = 0;
     double remaining = released;
     const auto unsettled = [&] { return remaining > target_mass || above_limit != 0; };
@@ -1341,27 +1341,31 @@ void snowslide_pde::run(mesh& domain)
             "linear_failures={} projection_bdf1={} projection_bdf2={} defect_corrections={} "
             "released_kg={:.9g} "
             "remaining_kg={:.9g} target_kg={:.9g} mobility_length_m={:.6g} lateral_mobility_length_m={:.6g} "
-            "eligible_kg={:.9g} sheltered_kg={:.9g} tail_limit_mm={:.9g} above_limit_faces={}",
+            "eligible_kg={:.9g} sheltered_kg={:.9g} tail_limit_mm={:.9g} above_limit_faces={} "
+            "step_budget={}",
             max_step, cvode_abs_tol, cvode_rel_tol, stats.last_order, stats.nonlinear_iterations, event_time, step,
             step_limit, largest_step, stats.steps ? static_cast<double>(steps_at_cap) / stats.steps : 0., step_99_99,
             stats.error_failures, stats.nonlinear_failures, stats.projection_failures, stats.step_solve_failures,
             stats.linear_failures, stats.first_order_projection_failures,
             stats.projection_failures - stats.first_order_projection_failures, stats.defect_corrections, released,
             remaining, target_mass, mobility, lateral_mobility, eligible, eligible - released, tail_abs_tol,
-            above_limit);
+            above_limit, step_budget.limit);
         if (timing)
             status += fmt::format(" drying_refinements={}", timing->drying_refinements);
         return status;
     };
     // A few mm on a large face can account for the entire remaining mass.
-    // Locate that face only at progress reports or failure, outside the hot
-    // path. All ranks participate, even when only rank zero prints the result.
-    const auto peak_status = [&](const std::vector<double>* rates = nullptr)
+    // Only scan for the peak at progress reports, budget reviews or
+    // failure. All ranks participate, even when only rank zero logs.
+    const auto peak_swe = [&]
     {
         double peak = 0.;
         for (const auto& s : state)
             peak = std::max(peak, s.mobile);
-        peak = global_max(domain, peak);
+        return global_max(domain, peak);
+    };
+    const auto peak_status = [&](double peak, const std::vector<double>* rates = nullptr)
+    {
         size_t gid = std::numeric_limits<size_t>::max();
         size_t index = 0;
         for (size_t i = 0; i < state.size(); ++i)
@@ -1425,7 +1429,7 @@ void snowslide_pde::run(mesh& domain)
         // consume the entire mass budget. Limit a single component's
         // correction to one interval's share. The final audit checks
         // the combined effect of all faces and both inventories.
-        const double correction_kg = budget_kg / max_event_steps;
+        const double correction_kg = budget_kg / step_budget.initial;
         for (size_t i = 0; i < n; ++i)
         {
             initial[i] = initial[n + i] = state[i].mobile;
@@ -1517,23 +1521,49 @@ void snowslide_pde::run(mesh& domain)
                     step_limit = limit;
                     integrator.set_max_step(limit);
                 }
-                if (unsettled() && stats.steps >= max_event_steps)
-                    throw std::runtime_error("event did not settle");
-                if (timing && (stats.steps == 1000 || stats.steps == 10000))
+                // Only long events pay for a global peak reduction. The
+                // decision is identical on every rank, even without timing.
+                const bool review = stats.steps % step_budget.interval == 0 && unsettled();
+                if (review || (timing && (stats.steps == 1000 || stats.steps == 10000)))
                 {
-                    // CVODE copied the initial state. Reuse its buffer for a
-                    // diagnostic evaluation outside the nonlinear iteration.
-                    cvode_rates(domain, y, initial, false);
-                    const auto peak = peak_status(&initial);
-                    if (domain->_comm_world.rank() == 0)
-                        SPDLOG_INFO("[snowslide_pde] in progress accepted={} rejected={} {} {}", stats.steps,
-                                    failures(), event_status(), peak);
+                    const double peak = peak_swe();
+                    const double previous_peak = step_budget.previous_peak;
+                    const bool proceed =
+                        !review || step_budget.review(stats.steps, peak, tail_abs_tol, remaining <= target_mass);
+                    if (timing || !proceed)
+                    {
+                        // Evaluate the accepted state even on budget failure.
+                        // The last Newton probe can have different rates.
+                        cvode_rates(domain, y, initial, false);
+                        const auto details = peak_status(peak, &initial);
+                        if (domain->_comm_world.rank() == 0)
+                            SPDLOG_INFO("[snowslide_pde] {} accepted={} rejected={} {} {} previous_peak_mm={:.9g}",
+                                        proceed ? "in progress" : "step budget exhausted", stats.steps, failures(),
+                                        event_status(), details, previous_peak);
+                    }
+                    if (!proceed)
+                        throw std::runtime_error("event did not settle");
+                    if (stats.steps == step_budget.initial)
+                    {
+                        // Preserve all pre-extension projection thresholds.
+                        // Debit any existing mass error before sharing the
+                        // remaining budget over both possible extra blocks.
+                        double inventory = 0.;
+                        for (size_t i = 0; i < n; ++i)
+                            inventory += cells[i].area * (state[i].mobile + state[i].deposited + state[i].exported);
+                        const double used = std::abs(global_sum(domain, inventory) - released);
+                        if (!(used <= budget_kg))
+                            throw std::runtime_error("mass balance failed before extending the event");
+                        const double allowance = (budget_kg - used) / (step_budget.maximum - step_budget.initial);
+                        for (auto& c : cells)
+                            c.roundoff_mm = std::min(c.roundoff_mm, allowance / c.area);
+                    }
                 }
             } while (unsettled());
         }
         catch (const std::exception& e)
         {
-            const auto peak = peak_status();
+            const auto peak = peak_status(peak_swe());
             CHM_THROW_EXCEPTION(module_error,
                                 fmt::format("snowslide_pde CVODE failed ({}), accepted={} rejected={} {} {}", e.what(),
                                             stats.steps, failures(), event_status(), peak));
