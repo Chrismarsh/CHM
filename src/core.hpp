@@ -253,7 +253,8 @@ public:
     core();
     ~core();
 
-    void run();
+    // False only for a synchronized module failure. A wallclock checkpoint is a successful pause.
+    bool run();
 
     /**
      * Shutdown. In MPI mode allows us to trigger an MPI_Abort on exception

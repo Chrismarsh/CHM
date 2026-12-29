@@ -25,6 +25,7 @@
 #include "core.hpp"
 #include "gtest/gtest.h"
 
+#include <fstream>
 #include <stdlib.h>
 #include <string>
 #include <utility>
@@ -75,6 +76,64 @@ protected:
 //            };
 //    ASSERT_ANY_THROW(c1.init(2,argv));
 //}
+
+TEST(CoreRun, ModuleFailureStopsEveryRankBeforePublishingTheFailedHour)
+{
+    struct TestMesh : triangulation
+    {
+        TestMesh() { _srs_wkt = "+proj=longlat +datum=WGS84"; }
+    };
+    struct FailingModule : module_base
+    {
+        FailingModule() : module_base("test", parallel::domain) {}
+        int calls = 0;
+        void run(mesh& domain) override
+        {
+            const auto& comm = domain->_comm_world;
+            if (++calls == 2 && comm.rank() == comm.size() - 1)
+                CHM_THROW_EXCEPTION(module_error, "Deliberate test failure");
+        }
+    };
+    struct TestCore : core
+    {
+        void prepare(boost::posix_time::ptime& start, boost::posix_time::ptime& finish)
+        {
+            namespace fs = boost::filesystem;
+            output_folder_path = fs::temp_directory_path() / fs::unique_path();
+            _mesh = std::make_shared<TestMesh>();
+            _global = std::make_shared<global>();
+            _metdata = std::make_shared<metdata>(_mesh, output_folder_path, 1);
+            metdata::ascii_metdata station;
+            station.path = "test_met_data_longer1.txt";
+            station.latitude = station.longitude = station.elevation = 0.;
+            _metdata->load_from_ascii({station}, 0);
+            start = _metdata->start_time();
+            finish = _metdata->end_time();
+            _start_ts = &start;
+            _end_ts = &finish;
+            _chunked_modules = {{std::make_shared<FailingModule>()}};
+            auto& output = _outputs.emplace_back();
+            output.type = output_info::time_series;
+            output.fname = (output_folder_path / "point.csv").string();
+            output.ts.init({"t"}, start, finish, _metdata->dt());
+        }
+    };
+
+    boost::posix_time::ptime start, finish;
+    TestCore model;
+    model.prepare(start, finish);
+    EXPECT_FALSE(model.run());
+    model.end();
+    EXPECT_FALSE(model.clean_exit);
+    EXPECT_FALSE(boost::filesystem::exists(model.output_folder_path / "clean_exit"));
+    EXPECT_EQ(start, finish);
+    std::ifstream series((model.output_folder_path / "point.csv").string());
+    std::string line;
+    EXPECT_TRUE(std::getline(series, line)); // header
+    EXPECT_TRUE(std::getline(series, line)); // only the first hour
+    EXPECT_FALSE(std::getline(series, line));
+    boost::filesystem::remove_all(model.output_folder_path);
+}
 
 TEST_F(CoreTest, PreservesDefaultLoggerWhenCoreWasNeverInitialized)
 {

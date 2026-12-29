@@ -18,8 +18,9 @@ from check_restart import inputs, run, write_json
 def run_column(directory, chm, config):
     write_json(directory / "config.json", config)
     run([chm, "-f", "config.json"], directory)
-    # CHM can flush partial output and return success after a module exception.
-    logs = directory / config["output"]["output_dir"] / "logs_"
+    out = directory / config["output"]["output_dir"]
+    assert (out / "clean_exit").is_file(), f"Column run did not complete in {out}"
+    logs = out / "logs_"
     for log in logs.glob("*.log"):
         assert "Exception at timestep" not in log.read_text(), f"Column run failed in {log}"
 
