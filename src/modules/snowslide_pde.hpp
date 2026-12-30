@@ -105,7 +105,8 @@ class snowslide_pde : public module_base
         bool deposit_only{};
         snowslide::ExchangeRate exchange{};
         // Keep one sample for the next Newton iteration at the same trial time.
-        double mobile{}, total{};
+        double mobile{}, deposited{};
+        double total_rate{}, base_mobile_slope{}; // before a trial-specific secant
         double shifted_diagonal{}, shifted_rhs{};
         bool sweep{};
     };

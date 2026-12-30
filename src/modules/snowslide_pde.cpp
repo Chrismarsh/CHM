@@ -500,6 +500,8 @@ void snowslide_pde::reconstruct_mobile()
     for (size_t i = 0; i < cells.size(); ++i)
     {
         auto& f = surfaces[i];
+        if (!f.active)
+            continue;
         f.mx = f.my = 0.;
         if (f.mobile <= 0.)
             continue;
@@ -574,8 +576,8 @@ void snowslide_pde::prepare_edges()
     // Fluxes use a gradient from each side, so a changed face can affect
     // Jacobian coefficients two edges away, even where the rate is zero.
     // On the second ring include peers of the one-hop flags sent above.
-    // Keep the previous trial in the stencil for one last refresh on drying
-    // or rollback. In particular, never retain a wet derivative on a dry edge.
+    // Compare against the immediately preceding evaluation, including
+    // retries. Drying and rolling back must invalidate both rings.
     rate_faces.clear();
     for (size_t i = 0; i < cells.size(); ++i)
     {
@@ -791,6 +793,7 @@ void snowslide_pde::cvode_rates(mesh& domain, std::span<const double> y, std::sp
 {
     const auto start = timing ? Clock::now() : Clock::time_point{};
     const size_t n = cells.size();
+    size_t inventory = 0;
     // The three blocks are mobile SWE m, total on-face event SWE S=m+D
     // and cumulative export W. Advancing S directly keeps exchange out of
     // the budget even if CVODE corrects a tiny negative m during drying.
@@ -804,9 +807,13 @@ void snowslide_pde::cvode_rates(mesh& domain, std::span<const double> y, std::sp
         const double m = std::clamp(y[i], 0., total);
         f.mobile = c.water ? -1. : m;
         f.head = c.bed + c.source.vertical_left + (total - m) / (c.deposit_density * c.cosine) + m / mobile_density;
-        // Include all fresh debris and the preceding RHS, even after a
-        // rejected trial. The first RHS builds every row.
-        f.scratch = first_rates || total > 0. || cvode_rows[i].total > 0.;
+        // The rate and frozen-gradient Jacobian depend on (m,D) and
+        // the neighbours' profiles. An unchanged deposit can remobilize
+        // if a nearby exit opens. Invalidate both rings for ANY change,
+        // even one below the integration or settlement tolerances.
+        const auto& row = cvode_rows[i];
+        f.scratch = first_rates || m != row.mobile || total - m != row.deposited;
+        inventory += total > 0.;
     }
     first_rates = false;
     exchange_halo(domain, {&Surface::mobile, &Surface::head, &Surface::scratch});
@@ -832,14 +839,13 @@ void snowslide_pde::cvode_rates(mesh& domain, std::span<const double> y, std::sp
     if (lateral_mobility != mobility)
         update_lateral_mobility();
 
-    // CVODE can supply a reused vector. Quiet entries must be zero in
-    // all three blocks regardless of which entries the last call wrote.
-    std::fill(rates.begin(), rates.end(), 0.);
-    size_t inventory = 0;
+    // A repeated state can have a nonzero rate. CVODE may recycle its
+    // output vector, so always write every block, even on quiet ranks.
     for (const size_t i : rate_faces)
     {
         auto& row = cvode_rows[i];
-        const double previous_m = row.mobile, previous_s = row.total, previous_rate = row.exchange.rate;
+        const double previous_m = row.mobile, previous_s = row.mobile + row.deposited;
+        const double previous_rate = row.exchange.rate;
         row = {};
         const auto& c = cells[i];
         const double m = std::max(0., surfaces[i].mobile), d = std::max(0., y[n + i] - m);
@@ -859,12 +865,10 @@ void snowslide_pde::cvode_rates(mesh& domain, std::span<const double> y, std::sp
             if (!lifting || !row.deposit_only)
                 exchange.d_mobile = std::max(exchange.d_deposit, exchange.d_mobile - slope / mobile_density);
         }
-        rates[n + i] = -net / c.area - row.export_rate;
-        rates[i] = rates[n + i] - exchange.rate;
-        rates[2 * n + i] = row.export_rate;
+        row.total_rate = -net / c.area - row.export_rate;
         row.mobile = m;
-        row.total = m + d;
-        inventory += row.total > 0.;
+        row.deposited = d;
+        row.base_mobile_slope = exchange.d_mobile;
         if (same_trial)
         {
             // A frozen gradient misses changes in the accessible exit between
@@ -872,11 +876,23 @@ void snowslide_pde::cvode_rates(mesh& domain, std::span<const double> y, std::sp
             // resolve. This changes the matrix, never the rates above.
             const double resolution = linear_tolerance_fraction * (cvode_abs_tol + cvode_rel_tol * m);
             const bool refined = snowslide::refine_exchange_slope(exchange, previous_rate, m - previous_m,
-                                                                  row.total - previous_s, resolution);
+                                                                  m + d - previous_s, resolution);
             if (timing && refined)
                 ++timing->exchange_secants;
         }
         row.exchange = exchange;
+    }
+    for (size_t i = 0; i < n; ++i)
+    {
+        auto& row = cvode_rows[i];
+        // A secant belongs only to the trial that changed this face's m.
+        // At zero change the original derivative applies, even if the
+        // previous row was refined during the same Newton solve.
+        if (!surfaces[i].active)
+            row.exchange.d_mobile = row.base_mobile_slope;
+        rates[n + i] = row.total_rate;
+        rates[i] = row.total_rate - row.exchange.rate;
+        rates[2 * n + i] = row.export_rate;
     }
     if (timing)
     {
@@ -1435,7 +1451,8 @@ void snowslide_pde::run(mesh& domain)
             if (owns_peak)
             {
                 const auto& row = cvode_rows[index];
-                local = {row.total, snowslide::exposure_limit(row.downhill_grade, shelter_length, mobile_density),
+                local = {row.mobile + row.deposited,
+                         snowslide::exposure_limit(row.downhill_grade, shelter_length, mobile_density),
                          row.max_remobilization, row.exchange.rate, (*rates)[state.size() + index]};
             }
             boost::mpi::all_reduce(domain->_comm_world, local.data(), static_cast<int>(local.size()), values.data(),

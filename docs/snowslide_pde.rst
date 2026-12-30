@@ -340,17 +340,19 @@ Jacobian holds edge reconstructions fixed and includes the sensitivity of
 local exchange to the deposit height. The rates still use the live state.
 
 The first rate evaluation of each event builds all rows. Subsequent
-evaluations refresh the rows within two edges of any face that holds
-mobile snow or a fresh deposit in the current or preceding trial. This
-includes rejected trials, so drying or rolling back refreshes affected
-rows once more. The first ring includes direct receivers. The second
-accounts for the neighbour gradients used at each edge. These flags travel
-with the usual MPI halo exchanges. There is no minimum SWE for activation.
+evaluations refresh the rows within two edges of any change in mobile
+SWE or freshly deposited SWE. The comparison is exact and uses the
+immediately preceding evaluation, including rejected trials. The first
+ring accounts for changes in reconstructed profiles. The second ring
+includes all fluxes using those profiles, even across MPI boundaries.
+A dry face can start receiving snow and an unchanged deposit can remobilize
+when a neighbour changes. There is no minimum SWE for activation.
 
-Outside that region the rate is zero, the stationary and total head
-gradients coincide and the cached dry derivatives remain valid. Dry
-derivatives can be nonzero. An implicit correction can therefore reach
-farther than the faces with a nonzero rate.
+Outside both rings the module reuses the rates and derivatives for the
+identical inputs. These rates can be nonzero. Each evaluation restores
+the original local derivative before reusing a row that previously had
+a Newton secant. CVODE still receives all three rates on every face and
+the linear solve can propagate corrections beyond the refreshed region.
 
 At a break in slope, two Newton iterates can alternate between an open
 and a closed exit while the total SWE on the face barely changes. The
