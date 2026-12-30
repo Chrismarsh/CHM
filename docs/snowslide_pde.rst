@@ -185,7 +185,12 @@ edge midpoint using neighbouring land faces (Barth and Jespersen, 1989).
 The limiter keeps the estimate within the range of local cell means
 while preserving a positive donor's connection to a dry neighbour.
 Across MPI partitions, neighbouring ranks exchange mobile SWE and head,
-then share the reconstructed gradients for the edge calculation.
+then share the reconstructed gradients for the edge calculation. The
+limited mobile, total head and (for anisotropy) stationary gradients all
+depend on the same neighbouring means. Their owners send the fitted
+gradients and the one-hop activity flag together in the second exchange.
+The module binds its contiguous work arrays to the mesh communication
+order at initialization and reuses the send and receive buffers.
 
 Domain edges and interfaces with water faces are closed. A positive face
 parameter ``snowslide_outlet`` opens its exterior edges to outward transport.
@@ -569,6 +574,12 @@ plus freshly deposited SWE and ``peak_exposure_mm`` is the exposed limit.
 ``peak_exchange_rate`` is positive for deposition and negative for
 remobilization. ``peak_transport_rate`` is net transport into the face
 including outlet losses. The rates are in mm SWE per unit of event time.
+
+``halo_rounds`` counts calls to exchange face data during this event.
+Each rate evaluation takes two rounds, even for anisotropic mobility.
+Each sweep batch takes one more. The count also includes release screening
+and any exchange of a converged Belos solution. One round can involve
+several neighbours or none on a serial run.
 
 The ``max_seconds`` fields ``total``, ``halo`` and ``ilut`` report maxima
 over ranks for module runtime, halo exchanges and ILUT factorization,

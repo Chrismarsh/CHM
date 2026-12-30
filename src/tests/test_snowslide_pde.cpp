@@ -1026,7 +1026,7 @@ TEST(SnowSlideEvent, InitIdentifiesInvalidFacesAndEdgesOnEveryRank)
     // Face 3 belongs to the last rank. Its details must also reach rank zero,
     // even if all of rank zero's own checks passed.
     const auto owner = "rank=" + std::to_string(comm.size() - 1);
-    const auto check = [&](pt::ptree spec, std::initializer_list<std::string> expected)
+    const auto check = [&](pt::ptree spec, std::initializer_list<std::string> expected, bool missing_ghost = false)
     {
         auto fan = std::make_shared<FanMesh>();
         fan->from_json(spec);
@@ -1040,6 +1040,10 @@ TEST(SnowSlideEvent, InitIdentifiesInvalidFacesAndEdgesOnEveryRank)
             variables.insert(v.name);
         fan->init_timeseries(variables);
         fan->distribute();
+        // The exchange lists are already paired. Mark an owned neighbour
+        // on one rank as a ghost without adding it to those lists.
+        if (missing_ghost && comm.rank() == 0)
+            fan->face(1)->is_ghost = true;
         try
         {
             slide.init(domain);
@@ -1057,6 +1061,9 @@ TEST(SnowSlideEvent, InitIdentifiesInvalidFacesAndEdgesOnEveryRank)
     spec.put_child("parameters.CanopyHeight", spec.get_child("parameters.snowslide_outlet"));
     spec.get_child("parameters.CanopyHeight").back().second.put_value(-1.25);
     check(spec, {owner, "gid=3", "check=holding_depth", "vegetation=-1.25", "source=face.CanopyHeight"});
+
+    if (comm.size() <= 2)
+        check(fan_spec(), {"rank=0", "check=missing_ghost", "neighbour_gid=1"}, true);
 
     // Incorrectly pair two horizontal exterior edges. Their centres are
     // separated along the edge but the normal distance is zero. Keep the

@@ -36,22 +36,30 @@ class snowslide_pde : public module_base
     void load_checkpoint(mesh& domain, netcdf& file) override;
 
   private:
-    // CHM allocates these halo fields on each owned and ghost face before module init.
+    // Contiguous owned faces followed by the nearest ghosts. Keep the three
+    // gradients simultaneously so that they can share a single exchange.
     struct Surface
     {
         size_t global_id;
-        // Land with zero mobile SWE can still have a stationary snowpack and can receive a slide.
-        // A negative mobile value identifies a water face to every rank sharing this stencil.
-        double& mobile;
-        double& head;
-        // These paired halo fields first carry the limited SWE gradient for the edge reconstruction.
-        // Anisotropic runs reuse them for the stationary gradient. Each residual then
-        // fills them with the current head gradient before evaluating fluxes.
-        double& gx;
-        double& gy;
-        // One-hop stencil flag sent with the reconstruction, including across ranks.
-        double& active;
+        double mobile{}, head{}; // mobile < 0 identifies a water face on every rank
+        double gx{}, gy{};       // total head
+        double mx{}, my{};       // limited mobile SWE
+        double bx{}, by{};       // stationary surface (anisotropic runs)
+        double active{};         // one-hop flag
+        double scratch{};        // stencil seed, then the Newton increment
     };
+#ifdef USE_MPI
+    static constexpr size_t max_fields = 7; // three gradient pairs and the one-hop flag
+    struct HaloPeer
+    {
+        int rank, tag;
+        size_t first_ghost, ghost_count;
+        std::vector<int> owned;
+        std::vector<double> send, receive;
+    };
+    std::vector<HaloPeer> halo_peers;
+    std::vector<MPI_Request> halo_requests;
+#endif
     static constexpr size_t exterior = std::numeric_limits<size_t>::max();
     // neighbour indexes surfaces, which includes ghost faces. The exterior sentinel marks a domain edge.
     struct Edge
@@ -103,7 +111,7 @@ class snowslide_pde : public module_base
     };
     struct EventTiming
     {
-        size_t residuals{}, linear_solves{}, local_sweeps{}, drying_refinements{}, exchange_secants{};
+        size_t residuals{}, linear_solves{}, local_sweeps{}, drying_refinements{}, exchange_secants{}, halo_rounds{};
         size_t gmres_iterations{};
         size_t inventory_faces{}, residual_faces{}, sweep_visits{}, solve_attempts{};
         size_t gmres_samples{}, gmres_faces{}, gmres_active_calls{}, buffer_faces{}, graph_builds{}, buffered_count{};
@@ -116,19 +124,20 @@ class snowslide_pde : public module_base
     using Field = std::vector<State>;
     // Indices always refer to the full, fixed CHM partition. Only work lists change.
     std::vector<size_t> rate_faces, sweep_faces;
-    std::vector<std::array<double, 2>> head_gradients;
     bool first_rates{};
-    void reconstruct_mobile(mesh& domain);
+    void reconstruct_mobile();
+    void prepare_edges();
     void expand_sweeps(size_t expanded);
     void sample_graph(mesh& domain);
     std::string work_status(mesh& domain) const;
-    void update_lateral_mobility(mesh& domain);
-    void fit_head_gradients(mesh& domain);
+    void update_lateral_mobility();
+    void fit_gradients(bool transport);
     // Both passes set row.downhill_grade. Only transport needs the net interior
     // outflow, export rate and derivatives, so omit them when screening releases.
     template <bool transport> double evaluate_edges(size_t i, CvodeRow& row) const;
     double initialize_release(mesh& domain, Field& state);
-    void exchange_halo(mesh& domain, std::initializer_list<uint64_t> fields);
+    using SurfaceField = double Surface::*;
+    template <size_t N> void exchange_halo(mesh& domain, const SurfaceField (&fields)[N]);
     double cvode_abs_tol{}, cvode_rel_tol{};
     int cvode_max_order{};
     std::vector<CvodeRow> cvode_rows;

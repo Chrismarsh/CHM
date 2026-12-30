@@ -696,6 +696,17 @@ public:
   /// Partners unpack in face order and then field order, so every rank must pass the keys in the same order.
   void ghost_neighbors_communicate_variables(std::initializer_list<uint64_t> variables);
 
+  /// Bind a module's contiguous scratch arrays to the nearest-neighbour exchange
+  /// order once after mesh distribution. The lists are in wire order, not gid
+  /// order. Finish all requests before reusing the mesh tags for another halo.
+  template <class Visit> void for_each_ghost_partner(Visit visit) const
+  {
+#ifdef USE_MPI
+      for (const auto& [rank, tag] : _ghost_exchange_tags)
+          visit(rank, tag, local_indices_to_send.at(rank), ghost_faces_to_recv.at(rank));
+#endif
+  }
+
   /**
    * Transfers the variable from the local ghost-face to the corresponding non-ghost face on another MPI rank.
    *
