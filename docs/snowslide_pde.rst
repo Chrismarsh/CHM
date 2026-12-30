@@ -316,6 +316,33 @@ the accumulated error in a deposit.
 ``cvode_max_order`` defaults to 2. Set it to 1 to restrict CVODE to backward
 Euler with the same coupled equations.
 
+For events that pass the global mass test long before every face meets
+the local limit, ``cvode_tail_mobile_abs_tol`` optionally changes the
+absolute tolerance on :math:`m` alone. It defaults to ``cvode_abs_tol``.
+For example, to test 0.05 mm mobile SWE accuracy in the tail while
+retaining 0.001 mm for total event SWE and export, use these settings
+inside ``config.snowslide_pde``.
+
+.. code-block:: json
+
+   {
+       "cvode_abs_tol": 0.001,
+       "cvode_rel_tol": 0.0001,
+       "cvode_tail_mobile_abs_tol": 0.05,
+       "log_timing": true
+   }
+
+The new scale applies to the next interval's Newton and BDF error
+weights after an accepted step meets the global target while at least
+one face exceeds the local limit. All ranks switch together. A rebound
+above the mass target restores the original scale for the next interval.
+The switch keeps the BDF history. Fluxes, remobilization, the linear
+defect test and the projection limits below retain their original
+definitions. Both settlement tests and the mass audit still apply.
+A larger tolerance can change routing, so compare deposits as well as
+timings on the same initial state. With the local test disabled there
+is no interval eligible for this option.
+
 Before accepting each interval, a projection corrects the mobile fraction
 at fixed total. If the correction exceeds :math:`a+r|m_i|`, CVODE retries
 the interval on every rank. A negative total or export also forces a retry
@@ -569,6 +596,20 @@ At a budget review, ``previous_peak_mm`` is the previous 50,000-step
 sample (zero before the first sample). A failed review logs the
 accepted-state rates at the peak even with timing disabled.
 
+``step_mass_target`` and ``seconds_mass_target`` record the first accepted
+step meeting the configured global target and elapsed rank-zero seconds
+to that step. Zero indicates no crossing. ``mobile_tail_steps`` counts
+accepted intervals using a distinct ``cvode_tail_mobile_abs_tol``. It can
+be smaller than the number of intervals since the first crossing because
+mobile mass can rebound.
+
+At a progress report, ``error_gid`` and ``error_field`` locate the largest
+absolute weighted local error estimate for that accepted interval.
+``weighted_error`` is dimensionless, ``error_mm`` is the signed estimate
+and ``error_mobile_mm`` is the accepted mobile SWE there. These fields
+are omitted for an all-zero estimate. This sample may be on a different
+face from ``peak_mobile_gid`` and does not identify earlier failed trials.
+
 Each progress line uses one extra rate evaluation at the accepted state,
 included in ``residuals``. On the peak face, ``peak_total_mm`` is mobile
 plus freshly deposited SWE and ``peak_exposure_mm`` is the exposed limit.
@@ -660,6 +701,16 @@ divided by twice the common released mass.
 
    mpiexec -n 3 build/tests/runUnitTests --gtest_also_run_disabled_tests --gtest_filter=SnowSlideEvent.DISABLED_CvodeConnectedValley
 
+The 102-face spring benchmark has a saturated runout zone on a
+0.1% grade. It compares a uniform 0.001 mm absolute tolerance to
+0.05 mm for mobile SWE alone after the global mass test passes. Both
+runs use the default 1 mm and 99% settlement tests. It reports the same
+deposit and mass diagnostics as the connected valley.
+
+.. code-block:: bash
+
+   mpiexec -n 1 build/tests/runUnitTests --gtest_also_run_disabled_tests --gtest_filter=SnowSlideEvent.DISABLED_CvodeSpringTail
+
 Outputs
 -------
 
@@ -678,8 +729,8 @@ Outputs
 * ``maxDepth`` is the local holding threshold expressed as slope-normal depth
   in metres. Release eligibility is evaluated separately.
 
-Face variables prefixed with ``snowslide_pde_`` are working storage for MPI
-halo exchange during the solve.
+Face variables prefixed with ``snowslide_pde_`` expose scratch values
+from the solver. Use ``avalanche_deposit_swe`` for the final deposit.
 
 References
 ----------

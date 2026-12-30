@@ -139,7 +139,7 @@ class snowslide_pde : public module_base
     double initialize_release(mesh& domain, Field& state);
     using SurfaceField = double Surface::*;
     template <size_t N> void exchange_halo(mesh& domain, const SurfaceField (&fields)[N]);
-    double cvode_abs_tol{}, cvode_rel_tol{};
+    double cvode_abs_tol{}, cvode_rel_tol{}, cvode_tail_mobile_abs_tol{};
     int cvode_max_order{};
     std::vector<CvodeRow> cvode_rows;
     void cvode_rates(mesh& domain, std::span<const double> y, std::span<double> rates, bool same_trial);

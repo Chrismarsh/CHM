@@ -60,6 +60,8 @@ struct CvodeIntegrator::Impl
     N_Vector state{};
     SUNLinearSolver linear{};
     void* memory{};
+    double relative_tolerance{};
+    std::vector<double> block_tolerances;
     Rates rates;
     LinearSolve solve;
     Projection project;
@@ -114,6 +116,21 @@ struct CvodeIntegrator::Impl
         if (refine_requested)
             *refine_requested = status == refine_step;
         return status == failed ? -1 : int(status == retry);
+    }
+
+    // Register the weight function once, before the first step. Altering
+    // the stored absolute scales between steps keeps the BDF history and
+    // lets CVODE recompute its weights normally at the next accepted time.
+    static int error_weights(N_Vector state, N_Vector weight, void* data)
+    {
+        const auto& self = *static_cast<Impl*>(data);
+        const auto y = local(state), w = local(weight);
+        const auto width = y.size() / self.block_tolerances.size();
+        size_t i = 0;
+        for (const double absolute : self.block_tolerances)
+            for (size_t j = 0; j < width; ++j, ++i)
+                w[i] = 1. / (self.relative_tolerance * std::abs(y[i]) + absolute);
+        return 0;
     }
 
     static int rhs(sunrealtype t, N_Vector y, N_Vector dy, void* data)
@@ -256,7 +273,18 @@ CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options,
         throw std::bad_alloc();
     check(CVodeInit(s.memory, Impl::rhs, 0., s.state), "CVodeInit");
     check(CVodeSetUserData(s.memory, &s), "CVodeSetUserData");
-    check(CVodeSStolerances(s.memory, options.relative_tolerance, options.absolute_tolerance), "CVodeSStolerances");
+    if (options.tolerance_blocks == 1)
+        check(CVodeSStolerances(s.memory, options.relative_tolerance, options.absolute_tolerance), "CVodeSStolerances");
+    else
+    {
+        int invalid = !options.tolerance_blocks || initial.size() % options.tolerance_blocks != 0;
+        MPI_Allreduce(MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, comm);
+        if (invalid)
+            throw std::invalid_argument("CVODE tolerance blocks must divide each local vector");
+        s.relative_tolerance = options.relative_tolerance;
+        s.block_tolerances.assign(options.tolerance_blocks, options.absolute_tolerance);
+        check(CVodeWFtolerances(s.memory, Impl::error_weights), "CVodeWFtolerances");
+    }
     check(CVodeSetMaxOrd(s.memory, options.max_order), "CVodeSetMaxOrd");
     if (options.max_nonlinear_iterations)
         check(CVodeSetMaxNonlinIters(s.memory, options.max_nonlinear_iterations), "CVodeSetMaxNonlinIters");
@@ -349,6 +377,34 @@ void CvodeIntegrator::set_nonlinear_coefficient(double coefficient)
     if (!(coefficient > 0.) || !std::isfinite(coefficient))
         throw std::invalid_argument("CVODE nonlinear coefficient must be finite and positive");
     check(CVodeSetNonlinConvCoef(impl->memory, coefficient), "CVodeSetNonlinConvCoef");
+}
+
+void CvodeIntegrator::set_block_absolute_tolerance(size_t block, double tolerance)
+{
+    if (block >= impl->block_tolerances.size() || !(tolerance > 0.) || !std::isfinite(tolerance))
+        throw std::invalid_argument("Invalid CVODE block or absolute tolerance");
+    impl->block_tolerances[block] = tolerance;
+}
+
+CvodeIntegrator::ErrorPeak CvodeIntegrator::local_error_peak() const
+{
+    // Only sampled for diagnostics. These getters copy into caller-owned
+    // vectors, leaving the solution and internal error estimates intact.
+    using Vector = std::unique_ptr<std::remove_pointer_t<N_Vector>, decltype(&N_VDestroy)>;
+    Vector errors(N_VClone(impl->state), N_VDestroy), weights(N_VClone(impl->state), N_VDestroy);
+    if (!errors || !weights)
+        throw std::bad_alloc();
+    check(CVodeGetEstLocalErrors(impl->memory, errors.get()), "CVodeGetEstLocalErrors");
+    check(CVodeGetErrWeights(impl->memory, weights.get()), "CVodeGetErrWeights");
+    const auto e = local(errors.get()), w = local(weights.get());
+    ErrorPeak peak{};
+    for (size_t i = 0; i < e.size(); ++i)
+    {
+        const double weighted = std::abs(e[i] * w[i]);
+        if (weighted > peak.weighted)
+            peak = {i, e[i], weighted};
+    }
+    return peak;
 }
 
 void CvodeIntegrator::set_max_step(double limit)

@@ -143,6 +143,54 @@ void test_quiet_padding(int rank, bool embedded)
     require(unpadded == padded, "Quiet entries changed componentwise step times or Newton work");
 }
 
+void test_block_tolerances(int rank)
+{
+    // Identical decays, with a third, quiet block. The tighter of the
+    // two decays must set the maximum weighted error after each switch.
+    // Exercise the same changes on ranks owning no local entries.
+    const std::vector<double> initial = rank == 0 ? std::vector<double>{1., 1., 0.} : std::vector<double>{};
+    constexpr double tight = 1e-7, loose = .01;
+    Solver integrator(
+        MPI_COMM_WORLD, initial,
+        {.absolute_tolerance = tight,
+         .relative_tolerance = 0.,
+         .max_step = .1,
+         .componentwise_control = true,
+         .tolerance_blocks = 3},
+        [](double, auto y, auto f)
+        {
+            for (size_t i = 0; i < y.size(); ++i)
+                f[i] = -y[i];
+        },
+        [](double gamma, auto, auto b, auto x)
+        {
+            for (size_t i = 0; i < x.size(); ++i)
+                x[i] = b[i] / (1. + gamma);
+            return true;
+        });
+    Solver::Statistics stats;
+    for (int i = 0; i < 10; ++i)
+        integrator.step(&stats);
+    for (size_t block : {0u, 1u})
+    {
+        const auto before = stats.steps;
+        integrator.set_block_absolute_tolerance(1 - block, tight);
+        integrator.set_block_absolute_tolerance(block, loose);
+        const auto y = integrator.step(&stats);
+        const auto peak = integrator.local_error_peak();
+        require(stats.steps == before + 1, "Changing block tolerances restarted the integration");
+        if (rank == 0)
+        {
+            require(y[0] == y[1], "Reading the error estimate modified the state");
+            require(peak.index == 1 - block && peak.weighted > 0. &&
+                        std::abs(peak.weighted - std::abs(peak.error) / tight) < 1e-12,
+                    "Wrong error scale after changing a block tolerance");
+        }
+        else
+            require(peak.weighted == 0., "An empty rank acquired a weighted error");
+    }
+}
+
 void test_terminal_projection(int rank)
 {
     const std::array initial{1.};
@@ -343,6 +391,7 @@ int main(int argc, char** argv)
         test_drying_correction(rank, false);
         test_drying_correction(rank, true);
         test_empty_partition(rank);
+        test_block_tolerances(rank);
         test_callback_failure(rank, false);
         test_callback_failure(rank, true);
     }

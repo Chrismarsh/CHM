@@ -116,6 +116,9 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
         return *value;
     };
     cvode_abs_tol = numeric_option("cvode_abs_tol", 1e-4);
+    cvode_tail_mobile_abs_tol = numeric_option("cvode_tail_mobile_abs_tol", cvode_abs_tol);
+    if (!(cvode_tail_mobile_abs_tol > 0.) || !std::isfinite(cvode_tail_mobile_abs_tol))
+        CHM_THROW_EXCEPTION(module_error, "snowslide_pde requires positive finite cvode_tail_mobile_abs_tol");
     cvode_rel_tol = numeric_option("cvode_rel_tol", 1e-4);
     cvode_max_order = numeric_option("cvode_max_order", 2);
     if (!std::isfinite(cvode_abs_tol) || cvode_abs_tol <= 0. || !std::isfinite(cvode_rel_tol) || cvode_rel_tol < 0. ||
@@ -1376,6 +1379,10 @@ void snowslide_pde::run(mesh& domain)
     double event_time = 0., step_limit = max_step, largest_step = 0.;
     double seconds_99_99 = 0., gmres_seconds_99_99 = 0.;
     size_t steps_at_cap = 0, step_99_99 = 0;
+    size_t step_mass_target = 0, mobile_tail_steps = 0;
+    double seconds_mass_target = 0.;
+    const bool use_mobile_tail = cvode_tail_mobile_abs_tol != cvode_abs_tol && tail_abs_tol > 0.;
+    bool mobile_tail = false;
     size_t residuals_99_99 = 0, linear_solves_99_99 = 0, gmres_iterations_99_99 = 0;
     math::CvodeIntegrator::Statistics stats{};
     ProjectionStats projections;
@@ -1411,9 +1418,11 @@ void snowslide_pde::run(mesh& domain)
             stats.projection_failures - stats.first_order_projection_failures, stats.defect_corrections, released,
             remaining, target_mass, mobility, lateral_mobility, eligible, eligible - released, tail_abs_tol,
             above_limit, step_budget.limit);
+        status += fmt::format(" cvode_tail_mobile_abs_tol={:.9g} mobile_tail_steps={} step_mass_target={}",
+                              cvode_tail_mobile_abs_tol, mobile_tail_steps, step_mass_target);
         if (timing)
-            status +=
-                fmt::format(" drying_refinements={} halo_rounds={}", timing->drying_refinements, timing->halo_rounds);
+            status += fmt::format(" seconds_mass_target={:.6f} drying_refinements={} halo_rounds={}",
+                                  seconds_mass_target, timing->drying_refinements, timing->halo_rounds);
         return status;
     };
     // A few mm on a large face can account for the entire remaining mass.
@@ -1469,6 +1478,12 @@ void snowslide_pde::run(mesh& domain)
     };
     const auto record_milestone = [&]
     {
+        if (!step_mass_target && remaining <= target_mass)
+        {
+            step_mass_target = stats.steps;
+            if (timing)
+                seconds_mass_target = std::chrono::duration<double>(Clock::now() - start).count();
+        }
         // Record the first crossing only. Fresh deposits can become mobile again,
         // so this milestone never decides whether an event can stop.
         if (step_99_99 == 0 && remaining <= released * milestone_fraction)
@@ -1511,7 +1526,8 @@ void snowslide_pde::run(mesh& domain)
                                                          .max_step = max_step,
                                                          .max_order = cvode_max_order,
                                                          .max_nonlinear_iterations = 6,
-                                                         .componentwise_control = true};
+                                                         .componentwise_control = true,
+                                                         .tolerance_blocks = use_mobile_tail ? 3u : 1u};
             double previous_time = -1.;
             math::CvodeIntegrator integrator(
                 domain->_comm_world, initial, options,
@@ -1572,6 +1588,19 @@ void snowslide_pde::run(mesh& domain)
                 if (!std::isfinite(remaining))
                     throw std::runtime_error("invalid accepted mass");
                 record_milestone();
+                // Decide from the global accepted mass, never a rank-local
+                // face count. The following interval can use a different
+                // absolute error scale for m only. S and export retain their
+                // weights, as do the projection and linear defect checks.
+                // Fresh deposits may lift again, so switch back immediately
+                // after any accepted rebound above the mass target.
+                mobile_tail_steps += mobile_tail;
+                const bool next_tail = use_mobile_tail && remaining <= target_mass && above_limit != 0;
+                if (next_tail != mobile_tail)
+                {
+                    mobile_tail = next_tail;
+                    integrator.set_block_absolute_tolerance(0, mobile_tail ? cvode_tail_mobile_abs_tol : cvode_abs_tol);
+                }
                 // CVODE reports its next proposal *after* applying hmax.
                 // In auto mode allow a larger ceiling when it stays at the
                 // cap. CVODE still chooses and error-tests the actual step.
@@ -1598,7 +1627,29 @@ void snowslide_pde::run(mesh& domain)
                         // Evaluate the accepted state even on budget failure.
                         // The last Newton probe can have different rates.
                         cvode_rates(domain, y, initial, false);
-                        const auto details = peak_status(peak, &initial);
+                        auto details = peak_status(peak, &initial);
+                        // A thin film on a different face can dominate the
+                        // BDF error estimate. Sample only at these reports.
+                        const auto error = integrator.local_error_peak();
+                        const double worst = global_max(domain, error.weighted);
+                        if (worst > 0.)
+                        {
+                            const auto& comm = domain->_comm_world;
+                            const int owner = boost::mpi::all_reduce(
+                                comm, error.weighted == worst ? comm.rank() : comm.size(), boost::mpi::minimum<int>());
+                            std::string sample;
+                            if (comm.rank() == owner)
+                            {
+                                constexpr std::array names{"mobile", "total", "export"};
+                                const size_t i = error.index % n;
+                                sample = fmt::format(" error_gid={} error_field={} weighted_error={:.9g} "
+                                                     "error_mm={:.9g} error_mobile_mm={:.9g}",
+                                                     surfaces[i].global_id, names[error.index / n], worst, error.error,
+                                                     state[i].mobile);
+                            }
+                            boost::mpi::broadcast(comm, sample, owner);
+                            details += sample;
+                        }
                         if (domain->_comm_world.rank() == 0)
                             SPDLOG_INFO("[snowslide_pde] {} accepted={} rejected={} {} {} previous_peak_mm={:.9g}",
                                         proceed ? "in progress" : "step budget exhausted", stats.steps, failures(),

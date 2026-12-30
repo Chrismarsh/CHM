@@ -1342,9 +1342,17 @@ TEST(SnowSlideEvent, CvodeSettlesAtTheBreakOntoASaturatedFan)
 
 TEST(SnowSlideEvent, CvodeRejectsInvalidControls)
 {
-    const ConfigChanges invalid{{"cvode_abs_tol", "0"},   {"cvode_rel_tol", "-1"},    {"cvode_max_order", "0"},
-                                {"cvode_max_order", "3"}, {"cvode_abs_tol", "1e-4x"}, {"cvode_rel_tol", ""},
-                                {"cvode_rel_tol", "bad"}, {"cvode_max_order", "1.5"}};
+    const ConfigChanges invalid{{"cvode_abs_tol", "0"},
+                                {"cvode_rel_tol", "-1"},
+                                {"cvode_max_order", "0"},
+                                {"cvode_max_order", "3"},
+                                {"cvode_abs_tol", "1e-4x"},
+                                {"cvode_rel_tol", ""},
+                                {"cvode_rel_tol", "bad"},
+                                {"cvode_max_order", "1.5"},
+                                {"cvode_tail_mobile_abs_tol", "-1"},
+                                {"cvode_tail_mobile_abs_tol", "0"},
+                                {"cvode_tail_mobile_abs_tol", "bad"}};
     for (const auto& [key, value] : invalid)
     {
         SCOPED_TRACE(std::string(key) + "=" + value);
@@ -1537,6 +1545,40 @@ TEST(SnowSlideEvent, DISABLED_CvodeConnectedValley)
                            return .75 * capacity;
                        },
                        false, 10., {{"cvode_abs_tol", ".001"}, {"cvode_abs_tol", ".01"}});
+}
+
+// A nearly level, saturated toe can keep exchanging m and D long after
+// the domain meets its 99% mass test. Let CVODE pick every interval. This
+// exercises a naturally long tail without artificially capping its steps.
+TEST(SnowSlideEvent, DISABLED_CvodeSpringTail)
+{
+    constexpr int nx = 17, ny = 3;
+    std::vector<int> xs;
+    for (int ix = 0; ix <= nx; ++ix)
+        xs.push_back(40 * ix);
+    auto spec = graded_fan(xs, ny, 40);
+    for (auto& vertex : spec.get_child("mesh.vertex"))
+    {
+        auto coordinate = vertex.second.begin();
+        const double x = (coordinate++)->second.get_value<double>();
+        const double y = (coordinate++)->second.get_value<double>() - 40.;
+        coordinate->second.put_value(1700. - .78 * std::min(x, 440.) - .001 * std::max(x - 440., 0.) + .0001 * (y * y));
+    }
+    config_file cfg;
+    cfg.put("lateral_mobility_length_m", 300.);
+    cfg.put("release_profile", "chm_vionnet_2021");
+    cfg.put("cvode_abs_tol", .001);
+    cfg.put("log_timing", true);
+    compare_event_runs(spec, cfg,
+                       [](mesh_elem f)
+                       {
+                           const int ix = f->cell_global_id / (2 * ny), iy = (f->cell_global_id / 2) % ny;
+                           const double capacity = 300. * snowslide::chm_depth(f->slope(), 0., 3178.4, -1.998);
+                           if (ix >= 2 && ix < 13)
+                               return capacity + (1250. + 180. * std::sin(ix + .2 * iy));
+                           return capacity;
+                       },
+                       false, 1., {{"cvode_tail_mobile_abs_tol", ".05"}});
 }
 
 TEST(SnowSlideEvent, DepositDensityUsesTheReceivingColumnAndSurvivesTheHandoff)

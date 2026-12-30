@@ -42,6 +42,9 @@ class CvodeIntegrator
         // Use the largest weighted component for Newton and BDF error
         // control so adding quiet unknowns cannot dilute a local error.
         bool componentwise_control = false;
+        // Equal-length local state blocks, all initially using absolute_tolerance.
+        // More than one enables changing an individual block between accepted steps.
+        size_t tolerance_blocks = 1;
     };
 
     struct Statistics
@@ -73,7 +76,17 @@ class CvodeIntegrator
     // Adjust the convergence test inside Newton without changing the BDF
     // error weights, step history or accepted state.
     void set_nonlinear_coefficient(double coefficient);
+    void set_block_absolute_tolerance(size_t block, double tolerance);
     Statistics statistics() const;
+
+    struct ErrorPeak
+    {
+        size_t index{};
+        double error{}, weighted{};
+    };
+    // Snapshot the last accepted local error estimate and the weights used
+    // on that interval. No reduction. An empty partition returns all zeros.
+    ErrorPeak local_error_peak() const;
 
   private:
     struct Impl;
