@@ -2386,7 +2386,7 @@ void core::_schedule_modules()
 
 
 
-void core::run()
+bool core::run()
 {
     timer c;
 
@@ -2416,6 +2416,7 @@ void core::run()
     size_t current_ts = 0;
       size_t max_ts = _metdata->n_timestep();
     bool done = false;
+    bool module_failed = false;
 
     while (!done)
     {
@@ -2431,8 +2432,7 @@ void core::run()
         ss << _global->posix_time();
 
         c.tic();
-        // Commented to remove set but not used compiler warnings
-        // size_t chunks = 0;
+        bool failed_here = false;
         try
         {
             for (auto &itr : _chunked_modules)
@@ -2476,46 +2476,35 @@ void core::run()
                         jtr->run(_mesh);
                     }
                 }
-
-                // chunks++;
-
             }
         }
-        catch (exception_base &e)
+        catch (const exception_base& e)
         {
-            SPDLOG_ERROR("Exception at timestep: {}", boost::posix_time::to_simple_string(_global->posix_time()));
-            //if we die in a module, try to dump our time series out so we can figure out wtf went wrong
-            SPDLOG_ERROR("Exception has occured. Timeseries and meshes WILL BE INCOMPLETE!");
-            *_end_ts = _global->posix_time();
-            done = true;
+            failed_here = true;
             SPDLOG_ERROR(boost::diagnostic_information(e));
-
         }
-        catch(std::exception& e)
+        catch (const std::exception& e)
         {
+            failed_here = true;
+            SPDLOG_ERROR(e.what());
+        }
+
+        // A failed timestep cannot be checkpointed or published. Stop all ranks
+        // together, then flush only the completed timesteps before returning.
+        boost::mpi::all_reduce(_comm_world, failed_here, module_failed, boost::mpi::maximum<bool>());
+        if (module_failed)
+        {
+            clean_exit = false;
             SPDLOG_ERROR("Exception at timestep: {}", boost::posix_time::to_simple_string(_global->posix_time()));
-            SPDLOG_ERROR(e.what());
-            *_end_ts = _global->posix_time();
-            done = true;
-            SPDLOG_ERROR(e.what());
+            if (current_ts > 0)
+                *_end_ts = _global->posix_time() - _metdata->dt();
+            break;
         }
 
-        // If any rank failed, stop every rank: otherwise the surviving ranks keep iterating
-        // and block in the next collective, and the job hangs instead of finishing with the
-        // (partial) output that was written up to this point.
-        {
-            bool my_failed = done;
-            boost::mpi::all_reduce(_comm_world, my_failed, done, boost::mpi::maximum<bool>());
-        }
-
-        // ensure all ranks agree on this
-        // (never checkpoint a timestep that failed: the state on the failing rank is not usable)
-        bool my_shouldckp = !done && _checkpoint_opts.should_checkpoint(current_ts,
-                                               (max_ts-1) == current_ts, // -1 because current_ts is 0 indexed
-                                               _hpc_scheduler_info,
-                                               _comm_world,
-                                               _global->_current_date
-                                               );
+        bool my_shouldckp =
+            _checkpoint_opts.should_checkpoint(current_ts,
+                                               (max_ts - 1) == current_ts, // -1 because current_ts is 0 indexed
+                                               _hpc_scheduler_info, _comm_world, _global->_current_date);
         bool global_shouldckp=false;
         boost::mpi::all_reduce(_comm_world, my_shouldckp, global_shouldckp, boost::mpi::maximum<bool>());
         // save the current state
@@ -2792,10 +2781,9 @@ void core::run()
 
     for (auto &itr : _outputs)
     {
-        //save the full timeseries
-        if (itr.type == output_info::output_type::time_series)
+        if (itr.type == output_info::output_type::time_series && current_ts > 0)
         {
-            itr.ts.subset(*_start_ts,*_end_ts); // in the event of an exception, _end_ts will be reset to have the esception timestep so-as to no write massive amounts of nan values
+            itr.ts.subset(*_start_ts, *_end_ts);
             itr.ts.to_file(itr.fname);
         }
 
@@ -2805,11 +2793,15 @@ void core::run()
         }
     }
 
+    if (module_failed)
+        return false;
+
     if(_notification_script != "")
     {
         SPDLOG_DEBUG("Calling notification script");
         int ierr = std::system(_notification_script.c_str()); CHK_SYSTEM_ERR(ierr);
     }
+    return true;
 }
 
 void core::end(const bool abort)

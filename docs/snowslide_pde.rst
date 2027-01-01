@@ -6,6 +6,10 @@ holding capacity that has access to downhill relief. It routes this mobile mass 
 CHM's triangular faces. A face can receive snow, retain part of it, and pass the
 rest farther downslope during the same CHM timestep.
 
+CHM requires SUNDIALS with CVODE and MPI parallel vectors (see :doc:`build`).
+CVODE advances transport and deposition together using variable-step
+backward differentiation formulas (BDF).
+
 Configuration
 -------------
 
@@ -63,7 +67,7 @@ Holding depth
   calibration. The fallback is CHM canopy height where supplied, otherwise zero.
 * ``chm_vionnet_2021`` uses the same slope-normal holding depth calculation
   as CHM's ``snow_slide``, including the 10-degree regression floor, 20 m cap,
-  canopy protection and legacy options ``avalache_mult`` (3178.4) and
+  canopy protection and coefficients ``avalache_mult`` (3178.4) and
   ``avalache_pow`` (-1.998). Use this setting to compare redistribution schemes
   while preserving the historical CHM release threshold.
 
@@ -148,11 +152,11 @@ entries inside ``config.snowslide_pde``.
        "shelter_length_m": 150
    }
 
-For unequal lengths, the solver fits the stationary surface once per substep
-and exchanges its gradient components together. The full and first half step
-share this calculation. Each trial projects both normal and tangential
-components of the new total head gradient onto the fixed tensor. Near a
-level stationary surface the transverse correction is multiplied by
+For unequal lengths, SnowSlide fits the stationary surface at each rate
+evaluation and exchanges both gradient components together. It projects
+the normal and tangential components of the total head gradient onto the
+current mobility tensor. Near a level stationary surface the transverse
+correction is multiplied by
 :math:`|\nabla B|^2/(|\nabla B|^2+\epsilon^2)` with
 :math:`\epsilon=10^{-8}` m/m. This restores isotropic mobility on flats.
 
@@ -176,27 +180,22 @@ when the flow supports at least the lower principal mobility. As the
 projected flow cancels, the exit closes continuously. Higher mobility
 alone cannot amplify the inferred relief.
 
-At the beginning of each backward-Euler substep, a limited linear reconstruction
-estimates the donor's mobile SWE at the edge midpoint using neighbouring land
-faces (Barth and Jespersen, 1989). Its values stay within the local range of
-cell means. The limiter also keeps a positive donor connected to a dry
-neighbour. One paired halo exchange shares the limited gradients. During
-the implicit solve the edge-to-mean ratio stays fixed and multiplies the
-current donor mean. A face starting dry uses its current mean as it fills.
-Every trial updates the mobile SWE, total head, flux direction and corrected
-edge slopes. The stationary surface stays fixed within the substep.
-The solver tries a diagonal update followed, when needed, by forward and
-backward Gauss–Seidel sweeps over each rank's local Jacobian rows. It checks
-each update against the full nonlinear residual across all ranks. If these
-corrections converge slowly, it switches to damped Newton using PBSM's
-one-layer nearest-neighbour graph, Belos GMRES and Ifpack2 ILUT. Both paths
-recover accepted mass from the edge fluxes. Both enforce a positivity
-tolerance of at most :math:`10^{-9}` mm SWE.
-Each residual evaluation exchanges mobile SWE and surface elevation together,
-then exchanges both reconstructed gradient components together. A dry cell
-can reuse its previous zero residual and Jacobian row while all adjacent cells
-stay dry and the gradients on both sides of every edge remain identical.
-Each new substep rebuilds the coefficients.
+A limited linear reconstruction estimates the donor's mobile SWE at the
+edge midpoint using neighbouring land faces (Barth and Jespersen, 1989).
+The limiter keeps the estimate within the range of local cell means
+while preserving a positive donor's connection to a dry neighbour.
+Across MPI partitions, neighbouring ranks exchange mobile SWE and head,
+then share the reconstructed gradients for the edge calculation. The
+limited mobile, total head and (for anisotropy) stationary gradients all
+depend on the same neighbouring means. Their owners send the fitted
+gradients and the one-hop activity flag together in the second exchange.
+The module binds its contiguous work arrays to the mesh communication
+order at initialization and reuses the send and receive buffers.
+
+Domain edges and interfaces with water faces are closed. A positive face
+parameter ``snowslide_outlet`` opens its exterior edges to outward transport.
+The boundary flux uses the reconstructed interior slope. Geographic meshes
+need plan area in square metres in the ``area`` parameter.
 
 Reversible deposition
 ~~~~~~~~~~~~~~~~~~~~~
@@ -236,43 +235,17 @@ only the amount that can return to flow.
    m_{\rm eq} = \min\left([m+D-C]_+,\ X,\ m+X_D\right),\qquad
    d=\frac{m-m_{\rm eq}}{\tau},\qquad \tau=1.
 
-The relaxation time is fixed at one dimensionless event unit. After each
-implicit transport solve, freeze the target for the local exchange. With
-:math:`f=1-\exp(-\Delta s)`, the proposed deposit change is
-:math:`f(m-m_{\rm eq})`.
+The relaxation time is fixed at one dimensionless event unit. The exchange
+conserves :math:`m+D` locally. For example, consider a face with 20 mm of
+room, 100 mm of fresh deposit and no mobile snow. If an exit opens fully,
+up to 80 mm can return to flow. With the equilibrium held at 80 mm and
+ignoring transport, after :math:`\ln 2` event units 40 mm is mobile and
+60 mm remains deposited. During routing, SnowSlide recomputes the equilibrium
+as the mobile layer and deposit surface evolve. Initially sheltered snow
+stays in the original column.
 
-On steep faces a deposit can be taller than the same SWE in motion.
-Lifting the entire deposit can then close the exit that triggered the
-lift. The next half-step deposits it again without moving snow downhill.
-To prevent this, let :math:`p=\rho_{\rm deposit}\cos\theta` be the SWE
-per vertical metre of fresh deposit. When :math:`p<\rho_{\rm mobile}`,
-limit the lift through each interior exit to the accessible thickness
-:math:`h_{ij}`. On skew triangles much of the centre-to-centre elevation
-difference can be along the shared edge. Counting that difference as
-available depth can reopen a blocked path every other half-step. The
-maximum return to flow through this exit in one interval is
-
-.. math::
-
-   U_{ij}=\min\left(f\rho_{\rm mobile} L_s G_{D,ij},\
-                     p h_{ij}\right).
-
-On other slopes and at open outlets use just the first term. Take the
-maximum across exits after applying the bound to each one. This leaves
-short intervals governed by the original rate as the interval tends
-to zero. The update is
-
-.. math::
-
-   \Delta D=\max\left(f(m-m_{\rm eq}),-\max_j U_{ij}\right),\qquad
-   (m,D)\leftarrow(m-\Delta D, D+\Delta D).
-
-This conserves :math:`m+D` on each face. The next transport solve uses
-both updated masses in its head. For example, a face with 20 mm of room,
-100 mm of fresh deposit and no mobile snow can return up to 80 mm to flow
-if a downstream exit opens fully. After one half-life (:math:`\ln 2` event
-units), 40 mm is mobile and 60 mm remains deposited. The original snow
-column supplies no additional release.
+Calibration and snow-column coupling
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 ``mobility_length_m`` has an experimental default of 150 m.
 ``shelter_length_m`` defaults to the configured ``mobility_length_m``.
@@ -311,180 +284,252 @@ face. It creates the incoming snow layers at the combined deposit density,
 then processes precipitation with its original rain fraction. With PBSM3D
 alone, SNOWPACK uses its existing wind-drift and precipitation treatment.
 
-Event timing and boundaries
----------------------------
+Coupled CVODE integration
+~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-One CHM call runs a released event to completion. The solver advances a
-dimensionless event clock within that CHM timestep. The first trial interval is
-``event_step`` (default 8). It also caps the interval until 90% of the
-released mass has settled or left the domain. With ``adaptive`` enabled (default),
-subsequent intervals can grow by up to a factor of two per accepted step.
-While at most 10% of the release is mobile, ``event_tail_max_step`` sets the
-ceiling. If fresh deposits return to flow and the fraction rises above 10%,
-the next trial again uses ``event_step`` as its ceiling.
+For each face, CVODE evolves mobile SWE :math:`m_i`, fresh deposits
+:math:`D_i` and cumulative outlet export :math:`W_i`, all in mm SWE.
+Let :math:`F_{ij}` be the signed outward land-edge flux in kg per event
+time, :math:`A_i` the plan area in m² and :math:`w_i` the outlet rate
+per unit area. The equations are
 
-``event_tail_max_step`` defaults to the larger of 4096 and ``event_step``.
-Setting both values equal keeps one cap throughout the event. To restore automatic growth use
-``"event_tail_max_step": "auto"``. Its ceiling starts at the larger of 1024
-and ``event_step`` and doubles when an accepted interval reaches that ceiling
-and the error estimate permits growth.
+.. math::
 
-The E8 numerical defaults are equivalent to these entries inside
-``config.snowslide_pde``. They apply to either release profile.
+   \frac{dm_i}{ds}=-\frac{1}{A_i}\sum_j F_{ij}-w_i-d_i,\qquad
+   \frac{dD_i}{ds}=d_i,\qquad \frac{dW_i}{ds}=w_i.
+
+Internally the second state is :math:`S_i=m_i+D_i`. Its derivative contains
+only net transport and export. Evaluating :math:`m_i` in the range
+:math:`[0,S_i]` and reconstructing :math:`D_i=S_i-m_i` keeps the partition
+between mobile and deposited snow separate from the face's total.
+
+The absolute tolerance :math:`a` is ``cvode_abs_tol`` (default ``1e-4`` mm
+SWE, positive). The relative tolerance :math:`r` is ``cvode_rel_tol``
+(default ``1e-4``, nonnegative). CVODE divides each estimated local error
+by :math:`a+r|u|`. SnowSlide uses the largest absolute weighted component
+on any face and rank for both Newton convergence and the BDF error test.
+Appending quiet faces cannot dilute an isolated error. The most demanding
+component still limits the common step. Existing tolerances can therefore
+require more steps than the previous domain RMS test, especially near a
+drying front. The tolerances control estimates per step and do not bound
+the accumulated error in a deposit.
+``cvode_max_order`` defaults to 2. Set it to 1 to restrict CVODE to backward
+Euler with the same coupled equations.
+
+For events that pass the global mass test long before every face meets
+the local limit, ``cvode_tail_mobile_abs_tol`` optionally changes the
+absolute tolerance on :math:`m` alone. It defaults to ``cvode_abs_tol``.
+For example, to test 0.05 mm mobile SWE accuracy in the tail while
+retaining 0.001 mm for total event SWE and export, use these settings
+inside ``config.snowslide_pde``.
 
 .. code-block:: json
 
    {
-       "event_step": 8,
-       "event_abs_tol": 2.0,
-       "event_rel_tol": 0.001,
-       "event_transport_abs_tol": 1e-5,
-       "event_tail_transport_abs_tol": 1e-5,
-       "event_tail_abs_tol": 5.0,
-       "event_tail_rel_tol": 0.0,
-       "event_tail_max_step": 4096
+       "cvode_abs_tol": 0.001,
+       "cvode_rel_tol": 0.0001,
+       "cvode_tail_mobile_abs_tol": 0.05,
+       "log_timing": true
    }
 
-For bursts that spend most of their time solving for mobile SWE,
-``event_transport_abs_tol`` controls how accurately the implicit solver balances
-each face within a trial interval (mm SWE). The default is ``1e-5``.
-The corrected SWE obtained from the edge fluxes must still be
-nonnegative to within ``1e-9`` mm, or the requested tolerance if tighter.
-The inner tolerance is capped at the larger of ``1e-9`` mm and ``1e-4`` times
-``event_abs_tol``. Fixed-step runs and releases already within the stopping
-budget use ``1e-9`` mm or the active setting if tighter.
+The new scale applies to the next interval's Newton and BDF error
+weights after an accepted step meets the global target while at least
+one face exceeds the local limit. All ranks switch together. A rebound
+above the mass target restores the original scale for the next interval.
+The switch keeps the BDF history. Fluxes, remobilization, the linear
+defect test and the projection limits below retain their original
+definitions. Both settlement tests and the mass audit still apply.
+A larger tolerance can change routing, so compare deposits as well as
+timings on the same initial state. With the local test disabled there
+is no interval eligible for this option.
 
-While at most 0.01% of the release is mobile,
-``event_tail_transport_abs_tol`` sets a per-face ceiling for the current
-trial. It defaults to ``1e-5`` mm or the active setting if tighter.
-For example, ``1e-5`` mm allows a wet face to use up
-to that much balance defect. Faces dry at the start of the full trial retain the strict
-tolerance. Each face uses its own starting mobile SWE :math:`m_i` (kg/m²) to
-set the allowance. For a tail ceiling :math:`b` above the strict floor
-:math:`s=10^{-9}` mm, a trial starting with domain mobile mass :math:`M`
-and stopping mass :math:`M_*` uses
+Before accepting each interval, a projection corrects the mobile fraction
+at fixed total. If the correction exceeds :math:`a+r|m_i|`, CVODE retries
+the interval on every rank. A negative total or export also forces a retry
+unless setting it to zero would add at most :math:`10^{-9}` mm SWE and at
+most one interval's share of the mass budget. This second limit divides
+the allowed imbalance in kg by the initial 100,000 intervals. It matters
+for small releases on large triangles, where even a tiny depth correction
+can add appreciable mass. Both limits apply to each component on each face.
+If an event continues beyond 100,000 intervals, SnowSlide first checks
+the mass still on the mesh plus cumulative export against the release.
+It subtracts the absolute imbalance from the original allowance and
+divides what remains over the 100,000 possible extra intervals. This
+can only tighten the projection limit. The final domain audit still
+checks the sum over all faces and intervals.
 
-.. math::
+At every rate evaluation, SnowSlide recomputes the donor reconstruction,
+stationary surface, head gradients and accessible exits using the current
+mobile and deposited masses. In each Newton solve, SnowSlide eliminates
+the total and export corrections locally.
+The remaining linear system uses one mobile unknown per face. The approximate
+Jacobian holds edge reconstructions fixed and includes the sensitivity of
+local exchange to the deposit height. The rates still use the live state.
 
-   b_i = \max\!\left(s,\min\!\left(b,\;m_i\,\min(1,r)\,M_* / M\right)\right),
+The first rate evaluation of each event builds all rows. Subsequent
+evaluations refresh the rows within two edges of any change in mobile
+SWE or freshly deposited SWE. The comparison is exact and uses the
+immediately preceding evaluation, including rejected trials. The first
+ring accounts for changes in reconstructed profiles. The second ring
+includes all fluxes using those profiles, even across MPI boundaries.
+A dry face can start receiving snow and an unchanged deposit can remobilize
+when a neighbour changes. There is no minimum SWE for activation.
 
-where :math:`r` is ``event_rel_tol``. Multiplication by plan area and summation
-bounds the additional balance allowance above the strict floor by
-:math:`\min(1,r)M_*` kg per implicit advance. For a 57.55 kg
-stopping target and ``event_rel_tol=0.01`` this is about 0.58 kg. The full step and both half
-steps use the same allocation from the start of the trial. The ceiling
-has the same upper limit relative to ``event_abs_tol`` as the active setting.
-A ceiling at or below the strict floor is used uniformly.
+Outside both rings the module reuses the rates and derivatives for the
+identical inputs. These rates can be nonzero. Each evaluation restores
+the original local derivative before reusing a row that previously had
+a Newton secant. CVODE still receives all three rates on every face and
+the linear solve can propagate corrections beyond the refreshed region.
 
-The solver uses the largest scaled face defect to check convergence and
-decide when a local correction needs GMRES. A change in the relative weights
-of wet and dry faces can move that maximum to a different face. In a tail
-solve, a correction can reduce the SWE imbalance on many faces and still
-make little progress in this norm.
-
-``event_tail_batched_sweeps`` (default ``true``) applies three local
-forward/backward Gauss–Seidel pairs to the same Jacobian and right-hand
-side before evaluating a corrected state. These extra local passes use the
-latest owned increments and require no communication. Each candidate then
-takes the full MPI residual and positivity check. If the candidate reduces
-the defect, the solver tests for convergence immediately and requires at
-least a factor-of-two decrease over three such updates to keep iterating
-locally. A stalled local update hands off to GMRES immediately. The limit
-of twelve candidates includes the initial diagonal correction.
-
-Setting this option to ``false`` uses one local pair per candidate and
-tests for a factor-of-two decrease after each local update. This provides a
-same-build timing comparison. Hold both inner tolerances, the time-error
-settings and the two event stopping tolerances fixed. Both methods use the
-same conservative flux, nonlinear balance, positivity and time-error tests.
-The adaptive controller can select different accepted intervals, so compare
-final face deposits and outlet export in the replay.
-
-The solver recovers transported SWE from the conservative edge fluxes and
-enforces the strict positivity bound throughout. The per-face time-error test
-and the released-mass stopping test still apply. The allowance bounds the
-implicit equation defect for one solve. Compare final deposits and outlet
-export when assessing its effect over an event.
-
-At every adaptive interval, compare one full step against two half steps from
-the same initial state. The full step and first half step share the initial
-limited mobile-SWE reconstruction. For mobile SWE, signed change in fresh
-deposit and export per unit area, take the maximum across faces and fields of
+At a break in slope, two Newton iterates can alternate between an open
+and a closed exit while the total SWE on the face barely changes. The
+derivative on either side can underestimate the change in the exchange
+rate :math:`R`. For successive evaluations at the same trial time,
+SnowSlide estimates the slope at fixed :math:`S=m+D` from
 
 .. math::
 
-   E = \frac{|u_{\rm fine}-u_{\rm coarse}|}
-            {a+r\max(|u_{\rm fine}|,|u_{\rm coarse}|)}.
+   k_{\mathrm{sec}}=\frac{\Delta R-R_D\,\Delta S}{\Delta m},
+   \qquad R_D=\frac{\partial R}{\partial D}.
 
-Defaults are ``event_abs_tol`` = 2 mm SWE and ``event_rel_tol`` = 0.001.
-These control a single interval's estimated error. Errors can accumulate
-throughout the event.
-Accept the two-half-step result when :math:`E\leq 1`. Halve and retry on error
-or failed nonlinear convergence. A successful retry caps the next trial at its
-accepted interval. Failure at ``min_event_step`` (default
-:math:`10^{-5}`) aborts the event before committing any coupling increments.
-With ``adaptive`` set to false, the solver uses ``event_step`` throughout unless
-a convergence failure requires subdivision. The larger tail cap applies only
-to adaptive integration.
+This estimate is used only when :math:`|\Delta m|>0.01(a+r|m|)`,
+:math:`|\Delta S|<0.1|\Delta m|` and the finite slope exceeds the
+current damping :math:`R_m-R_D`. Only the mobile derivative in the
+Newton matrix changes. Each new trial time starts with the original
+derivatives. SnowSlide allows up to six Newton iterations per solve so
+the corrected slope can take effect. CVODE still retries on divergence
+and applies the same error and projection tests.
 
-A long adaptive interval can pass the error check even when both half-steps
-together restore the starting mobile and deposited masses. If the change in
-domain mobile mass is at most :math:`\min(1,r)` times the stopping mass,
-SnowSlide checks for this reversal. It counts the extra mobile SWE relative
-to the full step on faces where the full step transfers that amount to the
-deposit and the two half-steps restore both inventories, within the balance
-tolerance. If the sum in kg can account for the entire excess over the
-stopping mass, SnowSlide shortens the next proposed interval to one exchange
-time (subject to ``min_event_step``). The ``exchange_refinements`` counter
-records these reductions. The accepted state and stopping mass stay intact.
+A predictor can put a drying donor below zero. Let :math:`P(y)` be the state
+used for the rates, with nonnegative total and mobile SWE bounded by that
+total. With :math:`d=P(y)-y`, the Newton solve uses
 
-Each positive release takes at least one accepted interval. The event then
-settles the remaining mobile mass in place and checks the water budget when
-either of these conditions holds:
+.. math::
 
-* Remaining mass as a fraction of released mass is at most
-  ``event_tail_rel_tol`` (default zero, disabling this test for positive mass).
-* Remaining mass in kg divided by the smallest land-face plan area in m² is
-  at most ``event_tail_abs_tol`` in mm SWE. This defaults to 5 mm independently
-  of ``event_abs_tol``. Either stopping tolerance can be zero when the other is positive.
+   (I-\gamma J)x=b-d,\qquad \Delta y=d+x.
 
-The absolute condition bounds the final in-place addition on any one
-face. The relative condition can allow a larger local addition. For example,
-``event_tail_rel_tol = 0.0001`` permits stopping when 99.99% of the release
-has settled or exited. Both tests measure currently mobile snow. More
-deposits could become exposed if the event were continued, so the cutoff
-alone cannot bound the difference from a longer integration.
-``event_rel_tol`` controls the accuracy of individual substeps.
+Here :math:`b` is the original Newton right-hand side. This evaluates both
+rates and increments about the same physical state. For backward Euler
+and a donor draining at rate :math:`km`, the update gives
+:math:`m_{\rm old}/(1+hk)` even for a negative predictor. The shift only
+affects Newton iterations. The acceptance and conservation tests above
+are unchanged.
+
+CVODE can skip an iterative linear solve when the weighted right-hand
+side is small. With a custom solver and projection, CHM sets this shortcut
+threshold near machine precision so the local defect check runs.
+
+Short intervals often give a diagonally dominant system. SnowSlide tries up
+to five batches of two forward and backward Gauss–Seidel sweep pairs.
+Each solve starts from zero and visits rows reachable from the shifted
+right-hand side through nonzero matrix coefficients, in local face order.
+A new correction across a partition can expand this list before the next
+batch. Ranks without local work still participate in every exchange.
+After each batch it exchanges the corrections at partition boundaries and
+checks the full linear residual on all ranks. The defect, scaled by the
+smaller of the plan area and the shifted diagonal, must be at most 1% of
+:math:`a+r|m_i|` on every face.
+
+The sweep recovers total SWE from the fluxes so the two sides of an
+interior edge cancel. Immediately after a halo exchange this total can
+differ from the sum of the local mobile and deposit estimates by the row
+residual divided by face area. At a drying front that difference can
+exceed the snow left on the face. If the total would violate the projection
+limit and the discrepancy exceeds that limit, the solver continues
+the same linear solve. This lets the next sweep use the updated neighbour
+values before CVODE decides whether to shorten the interval.
+
+If either check still fails after five batches, CHM solves the same system
+on its Trilinos graph with Belos GMRES and Ifpack2 ILUT. After GMRES
+converges, one halo exchange shares the mobile increments. The solver then
+recovers total SWE from the paired fluxes just as it does for the sweeps.
+This prevents the residual of an approximate GMRES solution from appearing
+as added or lost mass. CVODE still checks Newton convergence, the inventory
+constraints and the BDF error.
+
+Even a well-resolved linear system can give a negative total if the
+update changes which edges carry snow. For backward Euler, a donor with
+zero inventory cannot send snow out, so a negative total cannot solve
+the implicit balance. If any face falls below its roundoff limit at
+order one, all ranks recompute the rates at the candidate state
+:math:`y+x` and form a new Newton right-hand side
+
+.. math::
+
+   b(y+x) = b(y) - x + \gamma \left[f(y+x)-f(y)\right].
+
+Here :math:`x` is the cumulative update at the same trial time. CHM allows
+at most two extra solves per Newton iteration and returns the combined
+update to CVODE for its usual convergence, projection and error tests.
+At order two, the history term itself can cause an undershoot. Those
+trials follow CVODE's normal retry path.
+
+Event timing and completion
+---------------------------
+
+One CHM call runs a released event to completion. CVODE chooses its first
+interval and advances a dimensionless event clock within that CHM timestep.
+``event_step`` (default 8) caps the interval while more than 10% of the
+released mass is mobile. Once the mobile fraction reaches 10% or less,
+``event_tail_max_step`` sets the ceiling. If fresh deposits return to flow
+and the fraction rises above 10%, the next interval again uses ``event_step``
+as its ceiling.
+
+``event_tail_max_step`` defaults to the larger of 4096 and ``event_step``.
+Setting both values equal keeps one cap throughout the event. With
+``"event_tail_max_step": "auto"``, the tail ceiling starts at the larger
+of 1024 and ``event_step``. It doubles when both the accepted interval and
+CVODE's next proposal reach it.
+
+Each positive release takes at least one accepted interval. SnowSlide then
+checks both limits together after every accepted interval, across all ranks.
+
+* Every face must have at most ``event_tail_abs_tol`` mobile SWE (default
+  1 mm). This bounds the final in-place deposit on each face, independent
+  of the smallest triangle in the domain.
+* At most ``event_tail_rel_tol`` of the released mass may remain mobile
+  across the domain (default 0.01). At least 99% must therefore have
+  settled or left the mesh, even for a thin, widespread release.
+
+For example, under the defaults a release of one million kg must have
+at most 10,000 kg still mobile and at most 1 mm SWE on every face.
+
+An explicit ``event_tail_rel_tol`` of zero retains the historical 99.99%
+settlement requirement (remaining fraction :math:`10^{-4}`). To disable
+only the local test, set ``event_tail_abs_tol`` to zero and supply an
+explicit ``event_tail_rel_tol`` greater than zero and less than one.
+
+The initial work budget is 100,000 accepted intervals. SnowSlide samples
+the domain maximum mobile SWE and the total mobile mass every 50,000
+accepted intervals. At 100,000 and 150,000 intervals an unfinished event
+can earn another 50,000 if exactly one limit is still exceeded and the
+excess above that limit has fallen by at least 10% since the last sample.
+
+* If the mass test passes, track the peak SWE above the local limit.
+  With a 1 mm limit, a peak of 2 mm must fall to 1.9 mm or less.
+  The peak may move between faces or ranks.
+* If every face passes the local test, or that test is disabled, track
+  the remaining mass above the global target. With a 10,000 kg target,
+  15,000 kg must fall to 14,500 kg or less. A thin layer spread over
+  many faces can still exceed this target.
+
+The extension preserves the CVODE history and the same error controls.
+SnowSlide still checks both settlement limits after every interval. If
+the event cannot continue or remains unsettled at 200,000 intervals,
+it raises an error without publishing a partial transfer.
+
+Once the tests pass, SnowSlide deposits the remainder in place. Fresh
+deposits could become exposed if the event continued, so these limits
+do not bound the difference from a longer integration.
+SnowSlide checks the total deposit plus outlet export against the
+released mass before publishing transfers. The allowed imbalance is
+:math:`10^{-7}\max(1~\mathrm{kg}, M_{\rm released})`.
+
+Diagnostics
+-----------
 
 Set ``config.snowslide_pde.log_timing`` to ``true`` to write one timing line
-on rank zero per completed CHM timestep. It reports accepted and rejected event steps,
-residual evaluations, diagonal updates, pairs of local Gauss–Seidel sweeps
-(``local_sweeps``) and global linear solves. The total module time, time in
-event halo exchanges, and time computing the ILUT
-factors are each reported in seconds on the slowest rank for that measurement.
-The log includes the configured ``event_step``, the effective active balance
-tolerance (``active_transport_tol_mm``), the tail ceiling (``tail_transport_tol_mm``),
-elapsed dimensionless event time, the next trial interval,
-the current ceiling (``step_limit``), the largest accepted interval
-(``largest_step``), the fraction of accepted steps taken at their active
-ceiling (``cap_fraction``), and the first accepted step
-at which 99.99% of the release had settled or left the mesh (``step_99_99``
-is zero if that milestone was never reached). ``seconds_99_99`` reports wall
-time to that milestone. ``residuals_99_99`` and ``linear_solves_99_99`` count
-the evaluations and global solves through that same accepted interval, including
-work on rejected trials. Subtract each from its event total to measure the tail.
-All three read zero if the milestone was never reached. ``peak_mobile_mm``
-reports the largest mobile SWE on any face just before the final in-place
-deposit. Progress lines at 1,000 and
-10,000 trials report the same event state, including released, remaining and
-stopping masses in kg. ``rejected_accuracy`` counts failed full-step versus
-half-step comparisons. ``rejected_implicit`` counts trials in which one of
-the implicit advances failed. Progress lines also report the global face ID
-at peak mobile SWE (the smallest ID on a tie) as ``peak_mobile_gid``
-and the mobile mass on that face as ``peak_mobile_kg``. Compare that mass
-with ``remaining_kg`` to see whether one face dominates the event.
-Timing is disabled by default. The 100,000-trial guard reports the same
-state and peak diagnostics even with timing disabled.
+on rank zero per completed CHM timestep. Timing is disabled by default.
 
 ``eligible_kg`` is the mass above the calibrated threshold on eligible
 faces after wind reservation. ``sheltered_kg`` is the portion left in the
@@ -493,35 +538,110 @@ original columns by the initial relief calculation. Their difference is
 has excess, SnowSlide skips the two release halo exchanges. When all excess
 is sheltered, the event needs no transport solves.
 
-The timing line includes the effective step-error and stopping tolerances,
-both mobility lengths and the inner balance ceilings. It also records ``tail_batched_sweeps`` and the reason each tail
-implicit advance first entered GMRES. ``tail_gmres_stalled`` counts local
-updates that failed to reduce the defect, ``tail_gmres_slow`` counts
-insufficient progress over the assessment window, and ``tail_gmres_limit``
-counts advances that exhausted their candidate allowance. Their sum counts
-the tail advances that used GMRES. Each advance can require several Newton
-corrections and hence several global solves. ``local_sweeps`` counts
-forward/backward pairs, including the pairs that share a residual evaluation.
+``accepted`` counts completed CVODE intervals. ``rejected`` sums
+``error_test_failures``, ``step_solve_failures`` and ``projection_failures``.
+``step_solve_failures`` counts attempts where the nonlinear system could
+not be solved. CVODE also reports failures inside the nonlinear and
+linear solvers as ``nonlinear_failures`` and ``linear_failures``. A single
+retry can appear in all three counters. ``exchange_secants`` counts
+individual face derivative updates across all ranks, including retries.
+It cannot identify which face updated or how much snow it exchanged.
 
-For runtime attribution, the following rank-zero wall times sum to
-``r0_total_s`` to the precision of the log. They refer to the same rank.
-The previously described per-field maxima can come from different ranks.
+``cvode_order`` gives the order of the last accepted step.
+``projection_bdf1`` and ``projection_bdf2`` split projection failures by
+the order of the rejected trial. ``defect_corrections`` counts extra
+first-order corrections, including work on trials that CVODE later retries.
+``newton_iterations`` counts Newton iterations and ``residuals`` counts
+rate evaluations. ``local_sweeps`` counts forward/backward Gauss–Seidel
+pairs for the shifted Newton system and ``linear_solves`` counts calls to
+Belos. ``drying_refinements`` counts sweep batches that passed the usual
+residual check on all ranks but needed more work because a drying face
+had an unresolved negative total. These refinements stay within the
+current Newton solve and do not count as rejected CVODE intervals.
 
-* ``r0_residual_s`` measures the nonlinear residual work, including its
-  maximum-defect MPI reduction, after deducting face-field halo exchanges.
+When projections fail, ``negative_total_hits``, ``negative_export_hits``,
+``negative_mobile_hits``, ``excess_mobile_hits`` and ``nonfinite_hits`` count
+violating faces summed over all rejected trials. A face is counted once
+per trial and several faces can reject the same interval. The most
+frequent offender is ``projection_gid`` with ``projection_hits`` violations.
+``projection_reason``, ``trial_mobile_mm``, ``trial_total_mm`` and
+``trial_export_mm`` describe its latest rejected trial. This face may
+differ from the peak mobile SWE face in the accepted solution.
+
+The timing line includes the configured ``event_step``, elapsed dimensionless
+event time, the next proposed interval,
+the current ceiling (``step_limit``), the largest accepted interval
+(``largest_step``), the fraction of accepted steps taken at their active
+ceiling (``cap_fraction``), and the first accepted step
+at which 99.99% of the release had settled or left the mesh (``step_99_99``
+is zero if that milestone was never reached). With the default 99% global
+limit, an event may finish before this milestone. ``seconds_99_99`` reports wall
+time to that milestone. ``residuals_99_99`` and ``linear_solves_99_99`` count
+the evaluations and global solves through that same accepted interval, including
+work on rejected trials. Subtract each from its event total to measure the tail.
+All three read zero if the milestone was never reached. ``peak_mobile_mm``
+reports the largest mobile SWE on any face just before the final in-place
+deposit. Progress lines at 1,000 and 10,000 accepted steps and each
+50,000-step review include released, remaining and stopping masses in kg.
+``target_kg`` is the mass safeguard. ``above_limit_faces`` counts faces still exceeding
+``tail_limit_mm``, even when the global mass is below target. The lines
+also report the global
+face ID at peak mobile SWE (the smallest ID on a tie) as ``peak_mobile_gid``
+and the mobile mass on that face as ``peak_mobile_kg``. Compare that mass
+with ``remaining_kg`` to see whether one face dominates the event.
+``previous_kg`` and ``penultimate_kg`` give the domain mobile masses one
+and two accepted steps earlier, so a short cycle is easier to spot.
+``step_budget`` gives the current maximum number of accepted steps. It
+differs from ``step_limit``, which caps the length of one interval.
+At a budget review, ``previous_peak_mm`` and ``previous_review_kg`` give
+the peak mobile SWE and total mobile mass sampled 50,000 accepted steps
+earlier (both zero before the first sample). A failed review logs the
+accepted-state rates at the peak even with timing disabled.
+
+``step_mass_target`` and ``seconds_mass_target`` record the first accepted
+step meeting the configured global target and elapsed rank-zero seconds
+to that step. Zero indicates no crossing. ``mobile_tail_steps`` counts
+accepted intervals using a distinct ``cvode_tail_mobile_abs_tol``. It can
+be smaller than the number of intervals since the first crossing because
+mobile mass can rebound.
+
+At a progress report, ``error_gid`` and ``error_field`` locate the largest
+absolute weighted local error estimate for that accepted interval.
+``weighted_error`` is dimensionless, ``error_mm`` is the signed estimate
+and ``error_mobile_mm`` is the accepted mobile SWE there. These fields
+are omitted for an all-zero estimate. This sample may be on a different
+face from ``peak_mobile_gid`` and does not identify earlier failed trials.
+
+Each progress line uses one extra rate evaluation at the accepted state,
+included in ``residuals``. On the peak face, ``peak_total_mm`` is mobile
+plus freshly deposited SWE and ``peak_exposure_mm`` is the exposed limit.
+``peak_lift_rate`` is the upper bound on remobilization.
+``peak_exchange_rate`` is positive for deposition and negative for
+remobilization. ``peak_transport_rate`` is net transport into the face
+including outlet losses. The rates are in mm SWE per unit of event time.
+
+``halo_rounds`` counts calls to exchange face data during this event.
+Each rate evaluation takes two rounds, even for anisotropic mobility.
+Each sweep batch takes one more. The count also includes release screening
+and any exchange of a converged Belos solution. One round can involve
+several neighbours or none on a serial run.
+
+The ``max_seconds`` fields ``total``, ``halo`` and ``ilut`` report maxima
+over ranks for module runtime, halo exchanges and ILUT factorization,
+respectively. Each maximum can come from a different rank. For runtime
+attribution, the following rank-zero wall times sum to ``r0_total_s`` to the
+precision of the log.
+
+* ``r0_residual_s`` measures rate evaluations after deducting face-field halo
+  exchanges.
 * ``r0_halo_s`` measures those exchanges, including packing and unpacking.
 * ``r0_matrix_s`` measures the rest of linear-system setup and bookkeeping,
-  including Jacobian and RHS assembly and Tpetra matrix finalization.
+  including Jacobian and RHS assembly, the CVODE linear sweeps and Tpetra
+  matrix finalization.
 * ``r0_ilut_s`` measures numeric preconditioner construction.
 * ``r0_gmres_s`` measures the Belos reset and solve, including Krylov reductions.
-* ``r0_other_s`` includes the local sweeps, error controller, other collectives,
-  event initialization and final deposition and coupling.
-
-``r0_defect_reduce_s`` is the portion of ``r0_residual_s`` spent finding
-the maximum transport defect across MPI ranks. It includes any time rank
-zero waits for other ranks to finish their local residual calculations.
-Subtract it from ``r0_residual_s`` to obtain rank zero's local residual work.
-The solver measures the existing reduction when ``log_timing`` is enabled.
+* ``r0_other_s`` includes time integration, other collectives, event
+  initialization, final deposition and coupling.
 
 ``gmres_iterations`` counts Krylov iterations across all global linear solves.
 ``gmres_max_iterations`` is the largest count in a single solve.
@@ -529,25 +649,69 @@ The solver measures the existing reduction when ``log_timing`` is enabled.
 rank-zero GMRES time up to the 99.99% milestone. Milestone times cover part
 of the event and overlap the operation timings above.
 
-A reproducible, opt-in burst benchmark releases about 173 million kg SWE
-on a synthetic connected valley. It runs strict transport, relaxed active
-transport, and relaxed active and tail transport (ceilings of ``1e-5`` mm)
-from the same snow state. It logs solver costs, checks the domain budget
-and compares deposits face by face between successive settings. From a test build, run::
+Measuring the benefit of a smaller linear system
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-   mpiexec -n 3 build/tests/runUnitTests --gtest_also_run_disabled_tests --gtest_filter=SnowSlideEvent.DISABLED_ConnectedValleyBurst
+With ``log_timing`` enabled, the completed event line reports fractions
+of the ``faces`` owned across the domain, excluding ghost copies.
 
-A second replay compares both local sweep methods on a larger valley release
-with the inner tolerances held at ``1e-5`` mm. It runs each method to the
-same 57.55 kg target, repeats at 46,084.33 kg, checks the mass budget, and
-compares the final deposits on every face::
+* ``inventory_fraction`` and ``residual_fraction`` give the mean fractions
+  with positive event SWE and with recomputed rows per rate evaluation,
+  including the full first pass. ``sweep_fraction`` gives the mean fraction
+  visited per sweep batch. The final residual check still covers all rows.
+* ``solve_attempts`` counts Newton linear systems including defect corrections.
+  ``linear_solves`` counts those sent to Belos. ``gmres_samples`` counts
+  successful Belos solves used for the graph estimate.
+* ``gmres_active_fraction`` counts the mean fraction of faces with a nonzero
+  solved mobile correction, including arbitrarily small values.
+  ``gmres_max_rank_fraction`` is the largest per-rank mean fraction of local
+  faces. ``gmres_rank_fraction`` is the mean fraction of ranks with any
+  nonzero correction. A large gap between the busiest rank and the global
+  fraction suggests load imbalance.
+* ``gmres_graph_builds`` estimates the number of collective graph builds
+  during this event, including the first. Start with an empty set. If a
+  solved correction falls outside the set on any rank, add all faces with
+  nonzero corrections and their immediate neighbours, keeping prior rows.
+  ``gmres_buffered_fraction`` is the mean fraction retained after each
+  sample. No graph is actually rebuilt. This estimate uses the solution
+  after each solve. It cannot guarantee the same support during a future
+  reduced solve.
+* ``r0_sweep_s`` measures the local sweeps and residual checks, excluding halo
+  exchange. ``r0_graph_probe_s`` measures the optional graph estimate, including
+  one extra collective per successful GMRES solve. Both are already included
+  in ``r0_matrix_s``. Fractions with no samples are logged as zero.
 
-   mpiexec -n 3 build/tests/runUnitTests --gtest_also_run_disabled_tests --gtest_filter=SnowSlideEvent.DISABLED_ConnectedValleyTail
+Compare ``r0_gmres_s`` plus ``r0_ilut_s`` with ``r0_total_s``. A small
+buffered fraction and few builds per successful solve favour a smaller
+graph if those two phases account for substantial wall time. Events
+with no Belos calls have no savings in those phases. The production
+solver retains the full graph, the full CVODE vectors and a common
+adaptive interval across all ranks.
 
-Domain edges and interfaces with water faces are closed. A positive face
-parameter ``snowslide_outlet`` opens its exterior edges to outward transport.
-The boundary flux uses the reconstructed interior slope. Geographic meshes
-need plan area in square metres in the ``area`` parameter.
+Testing tolerance sensitivity
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The connected-valley benchmark replays a release on 672 faces with 2:1
+lateral mobility and the same stopping mass in each run.
+The test starts with CVODE defaults, then repeats at absolute tolerances
+of 0.001 and 0.01 mm SWE. Each comparison uses the preceding run. It reports
+the largest deposit difference in mm SWE, the mass imbalance in kg and
+``relocated_fraction``, the sum of absolute destination mass changes
+divided by twice the common released mass.
+
+.. code-block:: bash
+
+   mpiexec -n 3 build/tests/runUnitTests --gtest_also_run_disabled_tests --gtest_filter=SnowSlideEvent.DISABLED_CvodeConnectedValley
+
+The 102-face spring benchmark has a saturated runout zone on a
+0.1% grade. It compares a uniform 0.001 mm absolute tolerance to
+0.05 mm for mobile SWE alone after the global mass test passes. Both
+runs use the default 1 mm and 99% settlement tests. It reports the same
+deposit and mass diagnostics as the connected valley.
+
+.. code-block:: bash
+
+   mpiexec -n 1 build/tests/runUnitTests --gtest_also_run_disabled_tests --gtest_filter=SnowSlideEvent.DISABLED_CvodeSpringTail
 
 Outputs
 -------
@@ -567,8 +731,8 @@ Outputs
 * ``maxDepth`` is the local holding threshold expressed as slope-normal depth
   in metres. Release eligibility is evaluated separately.
 
-Face variables prefixed with ``snowslide_pde_`` are working storage for MPI
-halo exchange during the solve.
+Face variables prefixed with ``snowslide_pde_`` expose scratch values
+from the solver. Use ``avalanche_deposit_swe`` for the final deposit.
 
 References
 ----------

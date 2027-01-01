@@ -1050,10 +1050,15 @@ checkpoints every ``on_frequency`` timesteps as well as on the last timestep.
 
 .. note::
 
-    Upon a successful completion of a simulation of CHM, a sentinel file is written to the output folder
-    "<output_folder>/clean_exit". This will not be written if CHM suspends due to a wall lock limit. Therefor, the
-    intent of this file is to be used to allow repeated automatic requeuing of a job on HPC that have short
-    wallclock limits, i.e., keep requeuing until that file is found.
+    For a chain of jobs, use a fresh output directory for each simulation.
+    Check the process exit status before looking for ``<output_folder>/clean_exit``.
+
+    * A completed run exits with status zero and writes ``clean_exit``.
+    * A successful wallclock checkpoint exits with status zero without writing
+      ``clean_exit``. The next job can resume from the checkpoint.
+    * A module failure reported at the timestep synchronization exits with
+      a nonzero status. CHM closes the output files without publishing or
+      checkpointing the failed step and does not write ``clean_exit``.
 
 
 Basic checkpoint example

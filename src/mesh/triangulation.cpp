@@ -16,6 +16,34 @@
 
 
 #include "triangulation.hpp"
+#include <atomic>
+#include <limits>
+
+void mesh_diagnostics::report_invalid_slope(size_t gid, bool geographic, bool normal_null_before,
+                                            const arma::vec& normal, const arma::vec& vertical, double cosine,
+                                            const std::source_location& caller)
+{
+    // Geometry may be initialized in parallel. Limit output per process and never
+    // start a collective here, since other ranks may have entirely valid slopes.
+    static std::atomic<unsigned> reports{0};
+    if (reports.fetch_add(1, std::memory_order_relaxed) >= 3)
+        return;
+
+    // Independent of the normalized dot product and its BLAS implementation.
+    // A zero or non-finite normal has no meaningful comparison angle.
+    const double xy = std::hypot(normal(0), normal(1));
+    const double length = std::hypot(xy, normal(2));
+    const double angle =
+        length > 0. && std::isfinite(length) ? std::atan2(xy, normal(2)) : std::numeric_limits<double>::quiet_NaN();
+    const arma::vec probe{3., 4., 0.};
+    SPDLOG_ERROR("[mesh] invalid slope on first calculation gid={} caller={}:{} face_geographic={} "
+                 "normal_null_before={} normal=({:.17g},{:.17g},{:.17g}) norm_dot={:.17g} "
+                 "hypot_norm={:.17g} atan2_slope={:.17g} arma_dot={:.17g} arma_norm={:.17g} "
+                 "arma_vertical_norm={:.17g} arma_norm_340={:.17g}",
+                 gid, caller.file_name(), caller.line(), geographic, normal_null_before, normal(0), normal(1),
+                 normal(2), cosine, length, angle, arma::dot(normal, vertical), arma::norm(normal, 2),
+                 arma::norm(vertical, 2), arma::norm(probe, 2));
+}
 
 triangulation::triangulation()
 {

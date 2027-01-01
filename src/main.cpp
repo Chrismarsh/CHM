@@ -21,10 +21,11 @@
 // <http://www.gnu.org/licenses/>.
 //
 
-#include <iostream>
-#include <string>
 #include <boost/filesystem.hpp>
 #include <boost/mpi.hpp>
+#include <cstdlib>
+#include <iostream>
+#include <string>
 
 #include <Kokkos_Core.hpp>
 
@@ -42,10 +43,11 @@ int main (int argc, char *argv[])
     auto kernel = std::make_unique<core>();
 
     int ret = 0;
+    bool module_failed = false;
     try
     {
         kernel->init(argc, argv) ;
-        kernel->run();
+        module_failed = !kernel->run();
     }
     catch(chm_done& e)
     {
@@ -88,5 +90,6 @@ int main (int argc, char *argv[])
     // and finalize kokkos right before we call MPI finalize
     Kokkos::finalize();
 
-    return ret;
+    // A synchronized timestep failure allows normal MPI and Kokkos teardown.
+    return module_failed ? EXIT_FAILURE : ret;
 }

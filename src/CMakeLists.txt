@@ -491,6 +491,14 @@ if (BUILD_TESTS)
 	  target_compile_options(runUnitTests PRIVATE -fno-openmp)
 	endif()
 
+    if(NOT MPIEXEC_MAX_NUMPROCS OR MPIEXEC_MAX_NUMPROCS GREATER_EQUAL 2)
+        add_test(NAME core_module_failure
+            COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                    $<TARGET_FILE:runUnitTests> ${MPIEXEC_POSTFLAGS} --gtest_filter=CoreRun.*
+            WORKING_DIRECTORY $<TARGET_FILE_DIR:runUnitTests>)
+        set_tests_properties(core_module_failure PROPERTIES PROCESSORS 2 TIMEOUT 60)
+    endif()
+
     foreach(ranks RANGE 1 3)
         if(NOT MPIEXEC_MAX_NUMPROCS OR ranks LESS_EQUAL MPIEXEC_MAX_NUMPROCS)
             add_test(NAME snowslide_pde_mpi_${ranks}

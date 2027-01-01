@@ -7,14 +7,15 @@
 
 #include <limits>
 #include <optional>
+#include <span>
 
 /** \ingroup modules snow
  * Once per CHM timestep each eligible face releases the portion of its excess SWE
  * exposed by downhill relief on the intact snow surface.
- * run() advances a dimensionless event clock until the remaining mobile mass meets the stopping
- * criterion. At a fixed event interval, advance() solves for the mobile SWE at the end of transport,
- * then exchanges it with this event's fresh deposits at unit relaxation rate. The next substep
- * uses both updated masses in the head. The snow column receives the initial release and final
+ * run() advances a dimensionless event clock until both the local SWE and remaining mass
+ * limits are satisfied. CVODE integrates mobile SWE, total event SWE and export together, updating
+ * the surface head as fresh deposits settle or return to flow at unit relaxation rate.
+ * The snow column receives the initial release and final
  * deposit once the event is complete. Initially sheltered snow stays in the original column.
  *
  * With mobile SWE m and stationary surface elevation B, the flux is -m K grad(B + m/rho).
@@ -35,23 +36,30 @@ class snowslide_pde : public module_base
     void load_checkpoint(mesh& domain, netcdf& file) override;
 
   private:
-    // CHM allocates these four halo fields on each owned and ghost face before module init.
+    // Contiguous owned faces followed by the nearest ghosts. Keep the three
+    // gradients simultaneously so that they can share a single exchange.
     struct Surface
     {
         size_t global_id;
-        // Land with zero mobile SWE can still have a stationary snowpack and can receive a slide.
-        // A negative mobile value identifies a water face to every rank sharing this stencil.
-        double& mobile;
-        double& head;
-        // These paired halo fields first carry the limited SWE gradient for the edge reconstruction.
-        // Anisotropic runs reuse them for the stationary gradient. Each residual then
-        // fills them with the current head gradient before evaluating fluxes.
-        double& gx;
-        double& gy;
-        // Local copies of the previous head fit let each rank check its owned and ghost faces for reuse.
-        double last_gx{}, last_gy{};
-        bool was_dry{}, unchanged_dry{};
+        double mobile{}, head{}; // mobile < 0 identifies a water face on every rank
+        double gx{}, gy{};       // total head
+        double mx{}, my{};       // limited mobile SWE
+        double bx{}, by{};       // stationary surface (anisotropic runs)
+        double active{};         // one-hop flag
+        double scratch{};        // stencil seed, then the Newton increment
     };
+#ifdef USE_MPI
+    static constexpr size_t max_fields = 7; // three gradient pairs and the one-hop flag
+    struct HaloPeer
+    {
+        int rank, tag;
+        size_t first_ghost, ghost_count;
+        std::vector<int> owned;
+        std::vector<double> send, receive;
+    };
+    std::vector<HaloPeer> halo_peers;
+    std::vector<MPI_Request> halo_requests;
+#endif
     static constexpr size_t exterior = std::numeric_limits<size_t>::max();
     // neighbour indexes surfaces, which includes ghost faces. The exterior sentinel marks a domain edge.
     struct Edge
@@ -62,12 +70,13 @@ class snowslide_pde : public module_base
         double nx{}, ny{}, peer_weight{};     // outward unit normal and neighbour's gradient interpolation weight
         double bed_skew{};                    // terrain correction along the edge, in metres
         double mid_x{}, mid_y{};              // centre-to-edge-midpoint vector (m)
-        double own_scale{1.}, peer_scale{1.}; // bounded donor reconstructions for this substep
+        double own_scale{1.}, peer_scale{1.}; // bounded donor reconstructions at the current state
     };
     struct Cell
     {
         std::array<Edge, 3> edges;
         double bed{}, area{}, slope{}, cosine{}, vegetation{}, deposit_density{};
+        double roundoff_mm{}; // per-component projection limit for this event
         bool outlet{}, water{};
         snowslide::Release source{};
     };
@@ -83,66 +92,71 @@ class snowslide_pde : public module_base
     {
         double mobile{}, deposited{}, exported{}; // kg/m2
     };
-    // swe is the transport imbalance per unit plan area (kg/m²). The matrix stores approximate
-    // derivatives of the area-integrated imbalance. export_rate is outward SWE per unit event time.
-    struct ResidualRow
+    // One transport row per owned face. Flux derivatives are area integrated.
+    // Export and exchange rates are per unit area and per unit of event time.
+    struct CvodeRow
     {
-        double swe{}, export_rate{}, diagonal{};
+        double export_rate{}, export_speed{}, downhill_grade{}, max_remobilization{};
+        double diagonal{};
         std::array<double, 3> off_diagonal{};
-        double downhill_grade{};     // accessible downhill head gradient, m/m
-        double max_remobilization{}; // kg/m² of fresh deposit that can return to flow this interval
+        // Freeze gradients in the approximate Newton matrix. If the deposit
+        // limits entrainment, only its thickness changes the exit aperture.
+        double exposure_slope{}, lift_slope{};
+        bool deposit_only{};
+        snowslide::ExchangeRate exchange{};
+        // Keep one sample for the next Newton iteration at the same trial time.
+        double mobile{}, deposited{};
+        double total_rate{}, base_mobile_slope{}; // before a trial-specific secant
+        double shifted_diagonal{}, shifted_rhs{};
+        bool sweep{};
     };
     struct EventTiming
     {
-        size_t residuals{}, linear_solves{}, diagonal_sweeps{}, local_sweeps{};
+        size_t residuals{}, linear_solves{}, local_sweeps{}, drying_refinements{}, exchange_secants{}, halo_rounds{};
         size_t gmres_iterations{};
-        // Count tail implicit advances entering GMRES once, classified by the local sweep exit.
-        size_t tail_gmres_stalled{}, tail_gmres_slow{}, tail_gmres_limit{};
+        size_t inventory_faces{}, residual_faces{}, sweep_visits{}, solve_attempts{};
+        size_t gmres_samples{}, gmres_faces{}, gmres_active_calls{}, buffer_faces{}, graph_builds{}, buffered_count{};
+        double sweeps_seconds{}, probe_seconds{};
+        std::vector<unsigned char> buffered;
         int gmres_max_iterations{};
-        double residual_seconds{}, defect_reduce_seconds{}, halo_seconds{}, linear_seconds{}, ilut_seconds{},
+        double residual_seconds{}, halo_seconds{}, linear_halo_seconds{}, linear_seconds{}, ilut_seconds{},
             gmres_seconds{};
     };
     using Field = std::vector<State>;
-    // new_substep reconstructs the donor profiles. shared_start is the first half step taken from
-    // the same state as the full step, so it reuses those profiles. Both starts rebuild the rows
-    // because the time interval enters the Jacobian. iterate evaluates another SWE trial at fixed step.
-    enum class ResidualStage
-    {
-        iterate,
-        new_substep,
-        shared_start
-    };
-    // Returns the maximum transport defect (mm SWE) over all ranks and leaves the
-    // flux diagnostics and approximate Jacobian rows valid at the supplied trial state.
-    double residual(mesh& domain, const Field& initial, const std::vector<double>& trial, double step,
-                    double undershoot_weight, ResidualStage stage = ResidualStage::iterate);
-    void reconstruct_mobile(mesh& domain);
-    void update_lateral_mobility(mesh& domain);
-    void fit_head_gradients(mesh& domain);
+    // Indices always refer to the full, fixed CHM partition. Only work lists change.
+    std::vector<size_t> rate_faces, sweep_faces;
+    bool first_rates{};
+    void reconstruct_mobile();
+    void prepare_edges();
+    void expand_sweeps(size_t expanded);
+    void sample_graph(mesh& domain);
+    std::string work_status(mesh& domain) const;
+    void update_lateral_mobility();
+    void fit_gradients(bool transport);
     // Both passes set row.downhill_grade. Only transport needs the net interior
     // outflow, export rate and derivatives, so omit them when screening releases.
-    template <bool transport>
-    double evaluate_edges(size_t i, double step, double relaxed_scale, ResidualRow& row) const;
+    template <bool transport> double evaluate_edges(size_t i, CvodeRow& row) const;
     double initialize_release(mesh& domain, Field& state);
-    void assemble_jacobian();
-    void exchange_halo(mesh& domain, std::initializer_list<uint64_t> fields);
-    // Advance transport and then reversible exchange. Only a converged solve updates state.
-    bool advance(mesh& domain, Field& state, double step, double balance_tol, bool tail,
-                 ResidualStage start = ResidualStage::new_substep);
+    using SurfaceField = double Surface::*;
+    template <size_t N> void exchange_halo(mesh& domain, const SurfaceField (&fields)[N]);
+    double cvode_abs_tol{}, cvode_rel_tol{}, cvode_tail_mobile_abs_tol{};
+    int cvode_max_order{};
+    std::vector<CvodeRow> cvode_rows;
+    void cvode_rates(mesh& domain, std::span<const double> y, std::span<double> rates, bool same_trial);
+    struct ProjectionStats;
+    bool cvode_project(std::span<const double> y, std::span<double> correction, ProjectionStats& stats) const;
+    bool cvode_solve(mesh& domain, double gamma, std::span<const double> y, std::span<const double> rhs,
+                     std::span<double> correction);
     std::vector<Cell> cells;
     std::vector<std::array<LateralEdge, 3>> lateral_edges;
     std::vector<Surface> surfaces;
-    std::vector<double> trial, candidate;
-    // Allocated on demand for a mass-weighted tail solve. Empty selects a uniform balance tolerance.
-    std::vector<double> tail_weights;
-    std::vector<ResidualRow> residual_rows;
     std::optional<EventTiming> timing;
     std::unique_ptr<math::LinearAlgebra::NearestNeighborProblem> problem;
     snowslide::Profile profile;
     double mobility, lateral_mobility, shelter_length, mobile_density, deposit_density, dry_density, wet_density;
     double multiplier, exponent;
-    double max_step, min_step, abs_tol, rel_tol, active_transport_tol, tail_transport_tol;
+    double max_step;
     std::optional<double> tail_max_step;
-    double tail_abs_tol, tail_rel_tol{0.}, min_land_area{};
-    bool adaptive, batch_tail_sweeps, reserve_drift_erosion, wet_dry;
+    double tail_abs_tol, tail_rel_tol{0.};
+    bool reserve_drift_erosion, wet_dry;
 };
