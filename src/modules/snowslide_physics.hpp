@@ -30,10 +30,9 @@ inline double tail_step_ceiling(double current, bool capped, std::optional<doubl
     return current;
 }
 
-// A saturated pair can drain slowly as the driving head vanishes. Only
-// grant more work if the global mass test already passes and the worst
-// remaining local violation is shrinking. The peak may move between
-// faces or ranks. No face gets an exemption from the final SWE limit.
+// A saturated pair can retain a local peak after the mass test passes.
+// Conversely, a widespread thin layer can pass the local test first.
+// More work never exempts an event from either settlement requirement.
 struct SettlementBudget
 {
     static constexpr long initial = 100000;
@@ -41,21 +40,29 @@ struct SettlementBudget
     static constexpr long maximum = 200000;
     long limit = initial;
     double previous_peak{};
+    double previous_remaining{};
 
     // Called on an unsettled event at multiples of interval. The first
     // sample is a reference, taken before the initial budget expires.
-    bool review(long steps, double peak, double local_limit, bool mass_settled)
+    bool review(long steps, double peak, double local_limit, double remaining, double target_mass)
     {
         if (steps >= limit)
         {
-            // Require at least a 10% reduction in the excess over the
-            // preceding 50,000 steps. A plateau must still fail promptly.
-            if (steps >= maximum || !mass_settled || local_limit <= 0. || peak <= local_limit ||
-                peak - local_limit > .9 * (previous_peak - local_limit))
+            // Grant a block only if exactly one limit is still exceeded
+            // and its excess has fallen by at least 10% over this block.
+            // A newly exceeded limit cannot qualify on a rebound.
+            const bool local_pending = local_limit > 0. && peak > local_limit;
+            const bool mass_pending = remaining > target_mass;
+            if (steps >= maximum || local_pending == mass_pending)
+                return false;
+            const bool draining = local_pending ? peak - local_limit <= .9 * (previous_peak - local_limit)
+                                                : remaining - target_mass <= .9 * (previous_remaining - target_mass);
+            if (!draining)
                 return false;
             limit += interval;
         }
         previous_peak = peak;
+        previous_remaining = remaining;
         return true;
     }
 };

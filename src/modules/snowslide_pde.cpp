@@ -1620,8 +1620,9 @@ void snowslide_pde::run(mesh& domain)
                 {
                     const double peak = peak_swe();
                     const double previous_peak = step_budget.previous_peak;
+                    const double previous_review_mass = step_budget.previous_remaining;
                     const bool proceed =
-                        !review || step_budget.review(stats.steps, peak, tail_abs_tol, remaining <= target_mass);
+                        !review || step_budget.review(stats.steps, peak, tail_abs_tol, remaining, target_mass);
                     if (timing || !proceed)
                     {
                         // Evaluate the accepted state even on budget failure.
@@ -1651,9 +1652,10 @@ void snowslide_pde::run(mesh& domain)
                             details += sample;
                         }
                         if (domain->_comm_world.rank() == 0)
-                            SPDLOG_INFO("[snowslide_pde] {} accepted={} rejected={} {} {} previous_peak_mm={:.9g}",
+                            SPDLOG_INFO("[snowslide_pde] {} accepted={} rejected={} {} {} previous_peak_mm={:.9g} "
+                                        "previous_review_kg={:.9g}",
                                         proceed ? "in progress" : "step budget exhausted", stats.steps, failures(),
-                                        event_status(), details, previous_peak);
+                                        event_status(), details, previous_peak, previous_review_mass);
                     }
                     if (!proceed)
                         throw std::runtime_error("event did not settle");

@@ -586,28 +586,57 @@ TEST(SnowSlideEvent, AccurateTailIntervalsCanOutgrowTheAutomaticCeiling)
     EXPECT_EQ(snowslide::tail_step_ceiling(8., true, 8.), 8.);
 }
 
-TEST(SnowSlideEvent, StepBudgetRequiresGlobalSettlementAndDecliningPeakExcess)
+TEST(SnowSlideEvent, StepBudgetRequiresDecliningPeakExcessWhenMassPasses)
 {
     snowslide::SettlementBudget budget;
     EXPECT_EQ(budget.limit, 100000);
-    ASSERT_TRUE(budget.review(50000, 2., 1., false));
+    ASSERT_TRUE(budget.review(50000, 2., 1., 30., 10.));
     EXPECT_EQ(budget.limit, 100000);
 
-    // A falling total is insufficient. A flat or rebounding peak can
-    // hide behind it, even when only one face remains above the limit.
-    EXPECT_FALSE(budget.review(100000, 1.43, 1., false));
-    EXPECT_FALSE(budget.review(100000, 2., 1., true));
-    EXPECT_FALSE(budget.review(100000, 2.1, 1., true));
-    EXPECT_FALSE(budget.review(100000, 1.95, 1., true));
+    // Both tests still failing, or a flat, rebounding or slow peak.
+    EXPECT_FALSE(budget.review(100000, 1.43, 1., 15., 10.));
+    EXPECT_FALSE(budget.review(100000, 2., 1., 10., 10.));
+    EXPECT_FALSE(budget.review(100000, 2.1, 1., 10., 10.));
+    EXPECT_FALSE(budget.review(100000, 1.95, 1., 10., 10.));
     EXPECT_EQ(budget.limit, 100000);
 
-    ASSERT_TRUE(budget.review(100000, 1.43, 1., true));
+    ASSERT_TRUE(budget.review(100000, 1.43, 1., 10., 10.));
     EXPECT_EQ(budget.limit, 150000);
-    EXPECT_FALSE(budget.review(150000, 1.42, 1., true));
-    EXPECT_FALSE(budget.review(150000, 1.1, 1., false));
-    ASSERT_TRUE(budget.review(150000, 1.1, 1., true));
+    EXPECT_FALSE(budget.review(150000, 1.42, 1., 8., 10.));
+    EXPECT_FALSE(budget.review(150000, 1.1, 1., 11., 10.));
+    EXPECT_FALSE(budget.review(150000, .9, 1., 11., 10.));
+    ASSERT_TRUE(budget.review(150000, 1.1, 1., 8., 10.));
     EXPECT_EQ(budget.limit, 200000);
-    EXPECT_FALSE(budget.review(200000, 1.01, 1., true));
+    EXPECT_FALSE(budget.review(200000, 1.01, 1., 8., 10.));
+}
+
+TEST(SnowSlideEvent, StepBudgetExtendsForDrainingMassBelowTheLocalLimit)
+{
+    // May 26, 2018. Every face passed the 1 mm test. The remaining
+    // mass above the 1% target fell by 65.6% between the two samples.
+    snowslide::SettlementBudget budget;
+    constexpr double target = 8155.41676;
+    ASSERT_TRUE(budget.review(50000, .390, 1., 25081., target));
+    ASSERT_TRUE(budget.review(100000, .29543141, 1., 13970.1462, target));
+    EXPECT_EQ(budget.limit, 150000);
+
+    // Synthetic continuation. Compare against the most recent sample,
+    // even when the peak continues to fall faster than the mass.
+    EXPECT_FALSE(budget.review(150000, .1, 1., 13970.1462, target));
+    EXPECT_FALSE(budget.review(150000, .1, 1., 14500., target));
+    EXPECT_FALSE(budget.review(150000, .1, 1., 13500., target));
+    ASSERT_TRUE(budget.review(150000, .1, 1., 10000., target));
+    EXPECT_EQ(budget.limit, 200000);
+    EXPECT_FALSE(budget.review(200000, .05, 1., 8200., target));
+}
+
+TEST(SnowSlideEvent, StepBudgetChecksMassExcessEvenWithTheLocalTestDisabled)
+{
+    snowslide::SettlementBudget budget;
+    ASSERT_TRUE(budget.review(50000, 2., 0., 110., 100.));
+    EXPECT_FALSE(budget.review(100000, 1., 0., 109.01, 100.));
+    ASSERT_TRUE(budget.review(100000, 2., 0., 109., 100.));
+    EXPECT_EQ(budget.limit, 150000);
 }
 
 TEST(SnowSlideEvent, TailStoppingTolerancesRequireAPositiveMassBound)
@@ -770,6 +799,21 @@ TEST(SnowSlideEvent, DrainingContourPassesTheLocalLimitAfterTheInitialStepBudget
     cfg.put("cvode_abs_tol", .001);
     cfg.put("lateral_mobility_length_m", 300.);
     check_saturated_contour(cfg, 48., 1500., 0.);
+}
+
+TEST(SnowSlideEvent, DrainingContourPassesTheMassLimitAfterTheInitialStepBudget)
+{
+    // Limit the interval on a small release to reproduce the May 26
+    // review conditions. At 100,000 steps the peak is about 0.295 mm
+    // but 1.7% is still mobile. Both extensions are needed to reach
+    // the default 1% mass target without using relaxed mobile weights.
+    config_file cfg;
+    cfg.put("event_step", .0049);
+    cfg.put("event_tail_max_step", .0049);
+    cfg.put("cvode_abs_tol", .001);
+    cfg.put("cvode_tail_mobile_abs_tol", .05);
+    cfg.put("lateral_mobility_length_m", 300.);
+    check_saturated_contour(cfg, 48., 17.25, 0.);
 }
 
 TEST(SnowSlideEvent, SteepDepositDrainsWithALargeStepCeiling)

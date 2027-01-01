@@ -499,19 +499,20 @@ settlement requirement (remaining fraction :math:`10^{-4}`). To disable
 only the local test, set ``event_tail_abs_tol`` to zero and supply an
 explicit ``event_tail_rel_tol`` greater than zero and less than one.
 
-The initial work budget is 100,000 accepted intervals. Near a level
-runout, the driving head and the mobile snow available to carry a flux
-can both fall as the face drains. To distinguish this from a stalled
-event, SnowSlide samples the domain maximum mobile SWE every 50,000
-accepted intervals. At 100,000 and 150,000 intervals an unfinished
-event may continue for another 50,000 only if both conditions hold.
+The initial work budget is 100,000 accepted intervals. SnowSlide samples
+the domain maximum mobile SWE and the total mobile mass every 50,000
+accepted intervals. At 100,000 and 150,000 intervals an unfinished event
+can earn another 50,000 if exactly one limit is still exceeded and the
+excess above that limit has fallen by at least 10% since the last sample.
 
-* The global remaining mass already satisfies its limit.
-* The peak excess above the local limit has fallen by at least 10%
-  since the previous sample. The peak may move between faces or ranks.
+* If the mass test passes, track the peak SWE above the local limit.
+  With a 1 mm limit, a peak of 2 mm must fall to 1.9 mm or less.
+  The peak may move between faces or ranks.
+* If every face passes the local test, or that test is disabled, track
+  the remaining mass above the global target. With a 10,000 kg target,
+  15,000 kg must fall to 14,500 kg or less. A thin layer spread over
+  many faces can still exceed this target.
 
-For example, with the default local limit of 1 mm, a peak of 2 mm at
-50,000 intervals must fall to 1.9 mm or less at 100,000 to qualify.
 The extension preserves the CVODE history and the same error controls.
 SnowSlide still checks both settlement limits after every interval. If
 the event cannot continue or remains unsettled at 200,000 intervals,
@@ -592,8 +593,9 @@ with ``remaining_kg`` to see whether one face dominates the event.
 and two accepted steps earlier, so a short cycle is easier to spot.
 ``step_budget`` gives the current maximum number of accepted steps. It
 differs from ``step_limit``, which caps the length of one interval.
-At a budget review, ``previous_peak_mm`` is the previous 50,000-step
-sample (zero before the first sample). A failed review logs the
+At a budget review, ``previous_peak_mm`` and ``previous_review_kg`` give
+the peak mobile SWE and total mobile mass sampled 50,000 accepted steps
+earlier (both zero before the first sample). A failed review logs the
 accepted-state rates at the peak even with timing disabled.
 
 ``step_mass_target`` and ``seconds_mass_target`` record the first accepted
