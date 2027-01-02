@@ -9,14 +9,18 @@
 #include <optional>
 #include <span>
 
+namespace snowslide
+{
+struct Region;
+}
+
 /** \ingroup modules snow
  * Once per CHM timestep each eligible face releases the portion of its excess SWE
  * exposed by downhill relief on the intact snow surface.
- * run() advances a dimensionless event clock until both the local SWE and remaining mass
- * limits are satisfied. CVODE integrates mobile SWE, total event SWE and export together, updating
- * the surface head as fresh deposits settle or return to flow at unit relaxation rate.
- * The snow column receives the initial release and final
- * deposit once the event is complete. Initially sheltered snow stays in the original column.
+ * run() advances an independent dimensionless event clock per buffered region until both the local SWE and remaining
+ * mass limits are satisfied. CVODE integrates mobile SWE, total event SWE and export together, updating the surface
+ * head as fresh deposits settle or return to flow at unit relaxation rate. The snow column receives the initial release
+ * and final deposit once the event is complete. Initially sheltered snow stays in the original column.
  *
  * With mobile SWE m and stationary surface elevation B, the flux is -m K grad(B + m/rho).
  * K has mobility_length_m (ell) along grad(B) and lateral_mobility_length_m across it.
@@ -57,8 +61,7 @@ class snowslide_pde : public module_base
         std::vector<int> owned;
         std::vector<double> send, receive;
     };
-    std::vector<HaloPeer> halo_peers;
-    std::vector<MPI_Request> halo_requests;
+
 #endif
     static constexpr size_t exterior = std::numeric_limits<size_t>::max();
     // neighbour indexes surfaces, which includes ghost faces. The exterior sentinel marks a domain edge.
@@ -123,33 +126,59 @@ class snowslide_pde : public module_base
             gmres_seconds{};
     };
     using Field = std::vector<State>;
-    // Indices always refer to the full, fixed CHM partition. Only work lists change.
+    using Comm = boost::mpi::communicator;
+    struct Stencil
+    {
+        std::vector<Cell> cells;
+        std::vector<std::array<LateralEdge, 3>> lateral_edges;
+        std::vector<Surface> surfaces;
+#ifdef USE_MPI
+        std::vector<HaloPeer> halo_peers;
+        std::vector<MPI_Request> halo_requests;
+#endif
+    };
+    // The release pass and graph discovery always use the original METIS
+    // partition. A region has its own owned-first numbering and halo plan.
+    Stencil grid, work;
+    std::vector<std::array<size_t, 3>> neighbours;
+    std::vector<size_t> gids, guard;
+    int buffer_rings;
+    bool escaped{};
+    struct Summary;
+    void exchange_labels(const Comm& world, std::vector<size_t>& values);
+    void route(const Comm& world, Field& state, Summary& summary);
+    void prepare_region(const snowslide::Region& region, const std::vector<size_t>& labels,
+                        const std::vector<size_t>& boundary, std::vector<size_t>& index);
+    bool integrate(const Comm& comm, size_t id, Field& state, Summary& summary);
+    void report(const Comm& world, Summary& summary, const Field& state, double eligible, double released,
+                double seconds);
+    // Scratch vectors keep their capacity across regions and replays.
+    Field regional_state;
+    std::vector<double> initial;
+
     std::vector<size_t> rate_faces, sweep_faces;
     bool first_rates{};
     void reconstruct_mobile();
     void prepare_edges();
     void expand_sweeps(size_t expanded);
-    void sample_graph(mesh& domain);
-    std::string work_status(mesh& domain) const;
+    void sample_graph(const Comm& comm);
+
     void update_lateral_mobility();
-    void fit_gradients(bool transport);
+    void fit_gradients(Stencil& stencil, bool transport);
     // Both passes set row.downhill_grade. Only transport needs the net interior
     // outflow, export rate and derivatives, so omit them when screening releases.
-    template <bool transport> double evaluate_edges(size_t i, CvodeRow& row) const;
-    double initialize_release(mesh& domain, Field& state);
+    template <bool transport> double evaluate_edges(const Stencil& stencil, size_t i, CvodeRow& row) const;
+    double initialize_release(mesh& domain);
     using SurfaceField = double Surface::*;
-    template <size_t N> void exchange_halo(mesh& domain, const SurfaceField (&fields)[N]);
+    template <size_t N> void exchange_halo(const Comm& comm, Stencil& stencil, const SurfaceField (&fields)[N]);
     double cvode_abs_tol{}, cvode_rel_tol{}, cvode_tail_mobile_abs_tol{};
     int cvode_max_order{};
     std::vector<CvodeRow> cvode_rows;
-    void cvode_rates(mesh& domain, std::span<const double> y, std::span<double> rates, bool same_trial);
+    void cvode_rates(const Comm& comm, std::span<const double> y, std::span<double> rates, bool same_trial);
     struct ProjectionStats;
     bool cvode_project(std::span<const double> y, std::span<double> correction, ProjectionStats& stats) const;
-    bool cvode_solve(mesh& domain, double gamma, std::span<const double> y, std::span<const double> rhs,
+    bool cvode_solve(const Comm& comm, double gamma, std::span<const double> y, std::span<const double> rhs,
                      std::span<double> correction);
-    std::vector<Cell> cells;
-    std::vector<std::array<LateralEdge, 3>> lateral_edges;
-    std::vector<Surface> surfaces;
     std::optional<EventTiming> timing;
     std::unique_ptr<math::LinearAlgebra::NearestNeighborProblem> problem;
     snowslide::Profile profile;
