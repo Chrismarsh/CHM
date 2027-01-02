@@ -31,9 +31,8 @@ void check(int code, const char* operation)
 
 std::span<double> local(N_Vector v) { return {NV_DATA_P(v), static_cast<size_t>(NV_LOCLENGTH_P(v))}; }
 
-// CVODE supplies the same weights as for its usual RMS norm. Keep the
-// reduction on the vector communicator, including ranks with no unknowns.
-double weighted_max(N_Vector x, N_Vector weight)
+// CVODE supplies the same weights as for its usual RMS norm.
+double local_weighted_max(N_Vector x, N_Vector weight)
 {
     const auto values = local(x), weights = local(weight);
     double peak = 0.;
@@ -48,6 +47,13 @@ double weighted_max(N_Vector x, N_Vector weight)
         }
         peak = std::max(peak, error);
     }
+    return peak;
+}
+
+double weighted_max(N_Vector x, N_Vector weight)
+{
+    // All ranks in a distributed region participate, even those with no unknowns.
+    double peak = local_weighted_max(x, weight);
     MPI_Allreduce(MPI_IN_PLACE, &peak, 1, MPI_DOUBLE, MPI_MAX, NV_COMM_P(x));
     return peak;
 }
@@ -56,6 +62,7 @@ double weighted_max(N_Vector x, N_Vector weight)
 struct CvodeIntegrator::Impl
 {
     MPI_Comm comm;
+    bool distributed{};
     SUNContext context{};
     N_Vector state{};
     SUNLinearSolver linear{};
@@ -110,7 +117,8 @@ struct CvodeIntegrator::Impl
             exception = std::current_exception();
             status = failed;
         }
-        MPI_Allreduce(MPI_IN_PLACE, &status, 1, MPI_INT, MPI_MAX, comm);
+        if (distributed)
+            MPI_Allreduce(MPI_IN_PLACE, &status, 1, MPI_INT, MPI_MAX, comm);
         // Agree on refinement in the same reduction as solve success.
         // A failed solve or an exception on any rank takes precedence.
         if (refine_requested)
@@ -238,6 +246,11 @@ CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options,
 
     auto& s = *impl;
     s.comm = comm;
+    // A one-rank region already has the global result. Check the communicator
+    // once, rather than querying its size in every norm and callback.
+    int ranks;
+    MPI_Comm_size(comm, &ranks);
+    s.distributed = ranks > 1;
     s.rates = std::move(rates);
     s.solve = std::move(solve);
     s.project = std::move(project);
@@ -253,8 +266,9 @@ CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options,
     if (s.project && options.nonnegative)
         throw std::invalid_argument("Choose either CVODE constraints or a custom projection");
     const auto count = static_cast<unsigned long long>(initial.size());
-    unsigned long long global_count = 0;
-    MPI_Allreduce(&count, &global_count, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm);
+    auto global_count = count;
+    if (s.distributed)
+        MPI_Allreduce(&count, &global_count, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm);
     if (!global_count || !std::in_range<sunindextype>(global_count))
         throw std::invalid_argument("Invalid CVODE global vector length");
 
@@ -266,7 +280,7 @@ CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options,
     // Set this per vector before CVodeInit clones it for the initial step
     // estimate, Newton corrections, error tests and BDF order selection.
     if (options.componentwise_control)
-        s.state->ops->nvwrmsnorm = weighted_max;
+        s.state->ops->nvwrmsnorm = s.distributed ? weighted_max : local_weighted_max;
     std::copy(initial.begin(), initial.end(), local(s.state).begin());
     s.memory = CVodeCreate(CV_BDF, s.context);
     if (!s.memory)
@@ -278,7 +292,8 @@ CvodeIntegrator::CvodeIntegrator(MPI_Comm comm, Values initial, Options options,
     else
     {
         int invalid = !options.tolerance_blocks || initial.size() % options.tolerance_blocks != 0;
-        MPI_Allreduce(MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, comm);
+        if (s.distributed)
+            MPI_Allreduce(MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, comm);
         if (invalid)
             throw std::invalid_argument("CVODE tolerance blocks must divide each local vector");
         s.relative_tolerance = options.relative_tolerance;

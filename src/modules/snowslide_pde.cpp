@@ -33,6 +33,8 @@ constexpr auto gy_key = field_key("snowslide_pde_gradient_y");
 double global_max(const boost::mpi::communicator& comm, double value)
 {
 #ifdef USE_MPI
+    if (comm.size() == 1)
+        return value;
     return boost::mpi::all_reduce(comm, value, boost::mpi::maximum<double>());
 #else
     return value;
@@ -42,6 +44,8 @@ double global_max(const boost::mpi::communicator& comm, double value)
 double global_sum(const boost::mpi::communicator& comm, double value)
 {
 #ifdef USE_MPI
+    if (comm.size() == 1)
+        return value;
     return boost::mpi::all_reduce(comm, value, std::plus<double>());
 #else
     return value;
@@ -96,15 +100,15 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
     multiplier = cfg.get("avalache_mult", 3178.4);
     exponent = cfg.get("avalache_pow", -1.998);
     // CVODE chooses the first interval. event_step caps it during active transport.
-    max_step = cfg.get("event_step", 8.);
-    // A fixed ceiling is the default. "auto" lets long tails grow beyond it.
+    step_limits.active = cfg.get("event_step", 8.);
+    // Numeric caps are hard limits. By default only trace films use automatic growth.
     if (const auto cap = cfg.get_child_optional("event_tail_max_step"))
     {
-        if (cap->get_value<std::string>() != "auto")
-            tail_max_step = cap->get_value<double>(std::numeric_limits<double>::quiet_NaN());
+        if (cap->get_value<std::string>() == "auto")
+            step_limits.automatic = true;
+        else
+            step_limits.tail = cap->get_value<double>(std::numeric_limits<double>::quiet_NaN());
     }
-    else
-        tail_max_step = std::max(4096., max_step);
     // ptree::get(key, default) also substitutes the default on conversion
     // failure. A malformed solver setting must not silently change a run.
     const auto numeric_option = [&](const char* key, auto fallback)
@@ -135,15 +139,15 @@ snowslide_pde::snowslide_pde(config_file cfg) : module_base("snowslide_pde", par
     tail_rel_tol = numeric_option("event_tail_rel_tol", .01);
     if (cfg.get("log_timing", false))
         timing.emplace();
-    for (double v :
-         {mobility, shelter_length, mobile_density, deposit_density, dry_density, wet_density, multiplier, max_step})
+    for (double v : {mobility, shelter_length, mobile_density, deposit_density, dry_density, wet_density, multiplier,
+                     step_limits.active})
         if (!std::isfinite(v) || v <= 0)
             CHM_THROW_EXCEPTION(module_error, "snowslide_pde requires finite positive transport and step parameters");
     if (!std::isfinite(lateral_mobility / mobility) || lateral_mobility / mobility <= 0.)
         CHM_THROW_EXCEPTION(module_error, "snowslide_pde lateral_mobility_length_m must be finite and positive");
     if (!std::isfinite(exponent))
         CHM_THROW_EXCEPTION(module_error, "Invalid snowslide_pde exponent");
-    if (tail_max_step && (!std::isfinite(*tail_max_step) || *tail_max_step < max_step))
+    if (step_limits.tail && (!std::isfinite(*step_limits.tail) || *step_limits.tail < step_limits.active))
         CHM_THROW_EXCEPTION(module_error, "snowslide_pde event_tail_max_step must be finite and at least event_step");
     if (!std::isfinite(tail_abs_tol) || tail_abs_tol < 0)
         CHM_THROW_EXCEPTION(module_error, "snowslide_pde event_tail_abs_tol must be finite and nonnegative");
@@ -478,6 +482,14 @@ void snowslide_pde::init(mesh& domain)
 template <size_t N>
 void snowslide_pde::exchange_halo(const Comm& comm, Stencil& stencil, const SurfaceField (&fields)[N])
 {
+    // No communication or timing calls for a rank-local region. Keep
+    // counting logical rounds so comparisons across rank counts still work.
+    if (stencil.halo_peers.empty())
+    {
+        if (timing)
+            ++timing->halo_rounds;
+        return;
+    }
     const auto start = timing ? Clock::now() : Clock::time_point{};
 #ifdef USE_MPI
     auto& surfaces = stencil.surfaces;
@@ -1354,8 +1366,8 @@ struct snowslide_pde::Summary
 {
     size_t release_components{}, regions{}, local_regions{}, shared_regions{}, largest_region_faces{}, region_replays{},
         region_merges{}, region_faces{}, region_attempts{}, region_rounds{};
-    size_t accepted{}, rejected{}, max_region_steps{}, at_cap{}, mobile_tail_steps{}, step_mass_target{}, step_99_99{},
-        residuals_99_99{}, linear_solves_99_99{}, gmres_iterations_99_99{}, step_budget{};
+    size_t accepted{}, rejected{}, max_region_steps{}, at_cap{}, film_steps{}, mobile_tail_steps{}, step_mass_target{},
+        step_99_99{}, residuals_99_99{}, linear_solves_99_99{}, gmres_iterations_99_99{}, step_budget{};
     double event_time{}, largest_step{}, step_limit{}, next_step{}, seconds_mass_target{}, seconds_99_99{},
         gmres_seconds_99_99{}, outside_halo_seconds{}, region_work_seconds{};
     math::CvodeIntegrator::Statistics iterations{};
@@ -1369,6 +1381,7 @@ bool snowslide_pde::integrate(const Comm& comm, size_t id, Field& state, Summary
     auto& cells = work.cells;
     const auto& surfaces = work.surfaces;
     const auto start = timing ? Clock::now() : Clock::time_point{};
+    const bool distributed = comm.size() > 1;
     EventTiming before;
     if (timing)
     {
@@ -1400,9 +1413,10 @@ bool snowslide_pde::integrate(const Comm& comm, size_t id, Field& state, Summary
     double remaining = released;
     const auto unsettled = [&] { return remaining > target_mass || above_limit != 0; };
     double previous_mass = released, penultimate_mass = released;
-    double event_time = 0., step_limit = max_step, largest_step = 0.;
+    double event_time = 0., step_limit = step_limits.active, largest_step = 0.;
     double seconds_99_99 = 0., gmres_seconds_99_99 = 0.;
-    size_t steps_at_cap = 0, step_99_99 = 0;
+    size_t steps_at_cap = 0, step_99_99 = 0, film_steps = 0;
+    bool film = false;
     size_t step_mass_target = 0, mobile_tail_steps = 0;
     double seconds_mass_target = 0.;
     const bool use_mobile_tail = cvode_tail_mobile_abs_tol != cvode_abs_tol && tail_abs_tol > 0.;
@@ -1434,14 +1448,15 @@ bool snowslide_pde::integrate(const Comm& comm, size_t id, Field& state, Summary
             "remaining_kg={:.9g} target_kg={:.9g} mobility_length_m={:.6g} lateral_mobility_length_m={:.6g} "
             "region_id={} tail_limit_mm={:.9g} above_limit_faces={} "
             "step_budget={}",
-            max_step, cvode_abs_tol, cvode_rel_tol, stats.last_order, stats.nonlinear_iterations, event_time, step,
-            step_limit, largest_step, stats.steps ? static_cast<double>(steps_at_cap) / stats.steps : 0., step_99_99,
-            stats.error_failures, stats.nonlinear_failures, stats.projection_failures, stats.step_solve_failures,
-            stats.linear_failures, stats.first_order_projection_failures,
+            step_limits.active, cvode_abs_tol, cvode_rel_tol, stats.last_order, stats.nonlinear_iterations, event_time,
+            step, step_limit, largest_step, stats.steps ? static_cast<double>(steps_at_cap) / stats.steps : 0.,
+            step_99_99, stats.error_failures, stats.nonlinear_failures, stats.projection_failures,
+            stats.step_solve_failures, stats.linear_failures, stats.first_order_projection_failures,
             stats.projection_failures - stats.first_order_projection_failures, stats.defect_corrections, released,
             remaining, target_mass, mobility, lateral_mobility, id, tail_abs_tol, above_limit, step_budget.limit);
         status += fmt::format(" cvode_tail_mobile_abs_tol={:.9g} mobile_tail_steps={} step_mass_target={}",
                               cvode_tail_mobile_abs_tol, mobile_tail_steps, step_mass_target);
+        status += fmt::format(" film_steps={}", film_steps);
         if (timing)
             status += fmt::format(" seconds_mass_target={:.6f} drying_refinements={} halo_rounds={}",
                                   seconds_mass_target, timing->drying_refinements - before.drying_refinements,
@@ -1545,7 +1560,7 @@ bool snowslide_pde::integrate(const Comm& comm, size_t id, Field& state, Summary
             // whether the rest of the catchment has two or two million faces.
             const math::CvodeIntegrator::Options options{.absolute_tolerance = cvode_abs_tol,
                                                          .relative_tolerance = cvode_rel_tol,
-                                                         .max_step = max_step,
+                                                         .max_step = step_limits.active,
                                                          .max_order = cvode_max_order,
                                                          .max_nonlinear_iterations = 6,
                                                          .componentwise_control = true,
@@ -1580,7 +1595,8 @@ bool snowslide_pde::integrate(const Comm& comm, size_t id, Field& state, Summary
                 event_time = integrator.time();
                 largest_step = std::max(largest_step, stats.last_step);
                 steps_at_cap += stats.last_step >= step_limit * (1. - 1e-12);
-                bool bad_state = false;
+                film_steps += film;
+                bool bad_state = false, thicker_than_film = false;
                 double local_mass = 0.;
                 size_t local_above = 0;
                 for (size_t i = 0; i < n; ++i)
@@ -1594,6 +1610,7 @@ bool snowslide_pde::integrate(const Comm& comm, size_t id, Field& state, Summary
                                  !std::isfinite(y[i] + y[n + i] + y[2 * n + i]);
                     local_mass += cells[i].area * m;
                     local_above += tail_abs_tol > 0. && m > tail_abs_tol;
+                    thicker_than_film |= total > snowslide::EventStepLimits::film_mm;
                 }
                 penultimate_mass = previous_mass;
                 previous_mass = remaining;
@@ -1601,13 +1618,15 @@ bool snowslide_pde::integrate(const Comm& comm, size_t id, Field& state, Summary
                 // owner must abandon this history at the same step.
                 for (const auto i : guard)
                     escaped |= y[i] != 0. || y[n + i] != 0.;
-                // One collective for both tests. Count violating faces so
-                // the log explains why an event below target_kg continues.
+                // Use the same reduction for settlement, guard contact and the
+                // next ceiling. A single thick face vetoes film mode on all owners.
                 const std::array local = {bad_state ? std::numeric_limits<double>::infinity() : local_mass,
-                                          static_cast<double>(local_above), double(escaped)};
+                                          static_cast<double>(local_above), double(escaped), double(thicker_than_film)};
                 auto sums = local;
 #ifdef USE_MPI
-                boost::mpi::all_reduce(comm, local.data(), 3, sums.data(), std::plus<double>());
+                if (distributed)
+                    boost::mpi::all_reduce(comm, local.data(), static_cast<int>(local.size()), sums.data(),
+                                           std::plus<double>());
 #endif
                 remaining = sums[0];
                 above_limit = static_cast<size_t>(sums[1]);
@@ -1634,9 +1653,8 @@ bool snowslide_pde::integrate(const Comm& comm, size_t id, Field& state, Summary
                 // In auto mode allow a larger ceiling when it stays at the
                 // cap. CVODE still chooses and error-tests the actual step.
                 const bool capped = std::min(stats.last_step, stats.next_step) >= step_limit * (1. - 1e-12);
-                const double limit = remaining <= 0.1 * released
-                                         ? snowslide::tail_step_ceiling(step_limit, capped, tail_max_step)
-                                         : max_step;
+                film = sums[3] == 0.;
+                const double limit = step_limits.next(step_limit, capped, remaining <= 0.1 * released, film);
                 if (limit != step_limit)
                 {
                     step_limit = limit;
@@ -1754,6 +1772,7 @@ bool snowslide_pde::integrate(const Comm& comm, size_t id, Field& state, Summary
             summary.max_region_steps = std::max(summary.max_region_steps, size_t(stats.steps));
             summary.step_budget = std::max(summary.step_budget, size_t(step_budget.limit));
             summary.at_cap += steps_at_cap;
+            summary.film_steps += film_steps;
             summary.mobile_tail_steps += mobile_tail_steps;
             summary.step_mass_target += step_mass_target;
             summary.seconds_mass_target += seconds_mass_target;
@@ -1802,19 +1821,17 @@ bool snowslide_pde::integrate(const Comm& comm, size_t id, Field& state, Summary
     return true;
 }
 
-void snowslide_pde::exchange_labels(const Comm& world, std::vector<size_t>& values)
+void snowslide_pde::exchange_labels(const Comm& world, std::vector<size_t>& values, std::vector<size_t>& send)
 {
     // Use native integer labels (including SIZE_MAX) and the mesh wire
     // order. No physical halo is in flight during the discovery pass.
     const auto type = boost::mpi::get_mpi_datatype<size_t>(exterior);
-    size_t requests = 0, count = 0;
+    size_t requests = 0;
     for (const auto& p : grid.halo_peers)
     {
         MPI_Irecv(values.data() + p.first_ghost, static_cast<int>(p.ghost_count), type, p.rank, p.tag, world,
                   &grid.halo_requests[requests++]);
-        count += p.owned.size();
     }
-    std::vector<size_t> send(count);
     size_t offset = 0;
     for (const auto& p : grid.halo_peers)
     {
@@ -1905,16 +1922,30 @@ void snowslide_pde::route(const Comm& world, Field& state, Summary& summary)
 {
     const size_t n = grid.cells.size();
     const int rank = world.rank();
-    const auto exchange = [&](std::vector<size_t>& values) { exchange_labels(world, values); };
+    // Same wire layout for the flood fill, label propagation and guards.
+    size_t send_count = 0;
+    for (const auto& peer : grid.halo_peers)
+        send_count += peer.owned.size();
+    std::vector<size_t> send(send_count);
+    const auto exchange = [&](std::vector<size_t>& values) { exchange_labels(world, values, send); };
     const auto components = [&](const auto& mask)
     { return snowslide::regions(world, neighbours, gids, mask, exchange); };
     std::vector<unsigned char> included(n), previous_root(n);
     std::vector<size_t> labels(gids.size(), exterior), boundary(gids.size(), exterior);
     std::vector<size_t> completed(n, exterior), index(gids.size());
+    // Visit the new frontier and the partition cut in each layer. A
+    // long narrow chute should not require a whole-partition scan per hop.
+    std::vector<size_t> frontier, next;
+    std::vector<std::pair<size_t, size_t>> cut;
+    for (size_t i = 0; i < n; ++i)
+        for (auto j : neighbours[i])
+            if (j >= n && j != exterior)
+                cut.emplace_back(i, j);
     for (size_t i = 0; i < n; ++i)
         if (grid.cells[i].source.mass > 0.)
         {
             included[i] = 1;
+            frontier.push_back(i);
             boundary[i] = 0;
         }
     if (timing)
@@ -1926,6 +1957,8 @@ void snowslide_pde::route(const Comm& world, Field& state, Summary& summary)
     {
         if (ranks.size() == 1)
             return Comm(MPI_COMM_SELF, boost::mpi::comm_attach);
+        if (ranks.size() == static_cast<size_t>(world.size()))
+            return world;
         auto members = owners.include(ranks.begin(), ranks.end());
         MPI_Comm raw;
         MPI_Comm_create_group(world, members, 0, &raw);
@@ -1940,19 +1973,26 @@ void snowslide_pde::route(const Comm& world, Field& state, Summary& summary)
         for (int depth = 0; depth < width; ++depth)
         {
             exchange(boundary);
-            bool grew = false;
-            for (size_t i = 0; i < n; ++i)
-                if (!included[i])
-                    for (const auto j : neighbours[i])
-                        if (j != exterior && boundary[j] == static_cast<size_t>(depth))
-                        {
-                            included[i] = 1;
-                            grew = true;
-                            boundary[i] = depth + 1;
-                            break;
-                        }
-            // A user can request a buffer wider than the domain.
-            if (depth + 1 < width && global_max(world, grew) == 0.)
+            next.clear();
+            const auto visit = [&](size_t i)
+            {
+                if (i < n && !included[i])
+                {
+                    included[i] = 1;
+                    boundary[i] = depth + 1;
+                    next.push_back(i);
+                }
+            };
+            for (const auto i : frontier)
+                for (const auto j : neighbours[i])
+                    visit(j);
+            for (const auto& [i, ghost] : cut)
+                if (boundary[ghost] == static_cast<size_t>(depth))
+                    visit(i);
+            frontier.swap(next);
+            // Avoid an extra global reduction on ordinary short buffers.
+            // A very wide reference buffer may exhaust all reachable land.
+            if (depth + 1 < width && (depth + 1) % 8 == 0 && global_max(world, !frontier.empty()) == 0.)
                 break;
         }
 
@@ -2058,8 +2098,14 @@ void snowslide_pde::route(const Comm& world, Field& state, Summary& summary)
 
         // The next dilation starts only at failed regions. Touching a
         // completed mask will merge the two before either is solved again.
+        frontier.clear();
+        std::fill(boundary.begin(), boundary.end(), exterior);
         for (size_t i = 0; i < n; ++i)
-            boundary[i] = included[i] && completed[i] == exterior ? 0 : exterior;
+            if (included[i] && completed[i] == exterior)
+            {
+                boundary[i] = 0;
+                frontier.push_back(i);
+            }
         width = width < 32 ? 2 * width : 64;
     }
 }
@@ -2233,11 +2279,12 @@ void snowslide_pde::report(const Comm& world, Summary& s, const Field& state, do
     };
     combine(std::plus<size_t>(), faces, s.release_components, s.regions, s.local_regions, s.shared_regions,
             s.region_faces, s.region_merges, s.region_replays, s.region_attempts, s.accepted, s.rejected, s.at_cap,
-            s.mobile_tail_steps, s.step_mass_target, s.step_99_99, s.residuals_99_99, s.linear_solves_99_99,
-            s.gmres_iterations_99_99, s.residual_slots, s.sweep_slots, s.gmres_slots, s.rank_samples, calls.residuals,
-            calls.linear_solves, calls.local_sweeps, calls.drying_refinements, calls.halo_rounds,
-            calls.gmres_iterations, calls.solve_attempts, calls.gmres_samples, calls.graph_builds, t.inventory_faces,
-            t.residual_faces, t.sweep_visits, t.gmres_faces, t.buffer_faces, t.gmres_active_calls, t.exchange_secants);
+            s.film_steps, s.mobile_tail_steps, s.step_mass_target, s.step_99_99, s.residuals_99_99,
+            s.linear_solves_99_99, s.gmres_iterations_99_99, s.residual_slots, s.sweep_slots, s.gmres_slots,
+            s.rank_samples, calls.residuals, calls.linear_solves, calls.local_sweeps, calls.drying_refinements,
+            calls.halo_rounds, calls.gmres_iterations, calls.solve_attempts, calls.gmres_samples, calls.graph_builds,
+            t.inventory_faces, t.residual_faces, t.sweep_visits, t.gmres_faces, t.buffer_faces, t.gmres_active_calls,
+            t.exchange_secants);
     combine(std::plus<long>(), it.nonlinear_iterations, it.error_failures, it.nonlinear_failures,
             it.projection_failures, it.step_solve_failures, it.linear_failures, it.first_order_projection_failures,
             it.defect_corrections);
@@ -2263,8 +2310,8 @@ void snowslide_pde::report(const Comm& world, Summary& s, const Field& state, do
         "eligible_kg={:.9g} sheltered_kg={:.9g} tail_limit_mm={:.9g} above_limit_faces=0 step_budget={} "
         "cvode_tail_mobile_abs_tol={:.9g} mobile_tail_steps={} step_mass_target={} seconds_mass_target={:.6f} "
         "drying_refinements={} halo_rounds={}",
-        max_step, cvode_abs_tol, cvode_rel_tol, it.last_order, it.nonlinear_iterations, s.event_time, s.next_step,
-        s.step_limit, s.largest_step, ratio(s.at_cap, s.accepted), s.step_99_99, it.error_failures,
+        step_limits.active, cvode_abs_tol, cvode_rel_tol, it.last_order, it.nonlinear_iterations, s.event_time,
+        s.next_step, s.step_limit, s.largest_step, ratio(s.at_cap, s.accepted), s.step_99_99, it.error_failures,
         it.nonlinear_failures, it.projection_failures, it.step_solve_failures, it.linear_failures,
         it.first_order_projection_failures, it.projection_failures - it.first_order_projection_failures,
         it.defect_corrections, released, remaining, target, mobility, lateral_mobility, eligible, eligible - released,
@@ -2283,10 +2330,10 @@ void snowslide_pde::report(const Comm& world, Summary& s, const Field& state, do
     details +=
         fmt::format(" release_components={} regions={} local_regions={} shared_regions={} region_faces={} "
                     "largest_region_faces={} region_attempts={} region_replays={} region_merges={} region_rounds={} "
-                    "max_region_steps={} region_work_s={:.6f} region_buffer_rings={}",
+                    "max_region_steps={} region_work_s={:.6f} region_buffer_rings={} film_steps={}",
                     s.release_components, s.regions, s.local_regions, s.shared_regions, s.region_faces,
                     s.largest_region_faces, s.region_attempts, s.region_replays, s.region_merges, s.region_rounds,
-                    s.max_region_steps, s.region_work_seconds, buffer_rings);
+                    s.max_region_steps, s.region_work_seconds, buffer_rings, s.film_steps);
     details += projections;
     SPDLOG_INFO("[snowslide_pde] accepted={} rejected={} residuals={} linear_solves={} local_sweeps={} "
                 "max_seconds total={:.6f} halo={:.6f} ilut={:.6f} seconds_99_99={:.6f} residuals_99_99={} "

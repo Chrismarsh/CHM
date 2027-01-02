@@ -145,7 +145,7 @@ class snowslide_pde : public module_base
     int buffer_rings;
     bool escaped{};
     struct Summary;
-    void exchange_labels(const Comm& world, std::vector<size_t>& values);
+    void exchange_labels(const Comm& world, std::vector<size_t>& values, std::vector<size_t>& send);
     void route(const Comm& world, Field& state, Summary& summary);
     void prepare_region(const snowslide::Region& region, const std::vector<size_t>& labels,
                         const std::vector<size_t>& boundary, std::vector<size_t>& index);
@@ -184,8 +184,7 @@ class snowslide_pde : public module_base
     snowslide::Profile profile;
     double mobility, lateral_mobility, shelter_length, mobile_density, deposit_density, dry_density, wet_density;
     double multiplier, exponent;
-    double max_step;
-    std::optional<double> tail_max_step;
+    snowslide::EventStepLimits step_limits;
     double tail_abs_tol, tail_rel_tol{0.};
     bool reserve_drift_erosion, wet_dry;
 };

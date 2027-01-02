@@ -16,20 +16,6 @@ enum class Profile
     chm_vionnet
 };
 
-// Once 90% of the release has settled or exited, CVODE may take longer steps.
-// In automatic mode, start at 1024 and only double after both the accepted
-// step and the next proposal reach the ceiling. CVODE tests each larger step.
-inline double tail_step_ceiling(double current, bool capped, std::optional<double> configured)
-{
-    if (configured)
-        return *configured;
-    if (current < 1024.)
-        return 1024.;
-    if (capped)
-        return current + std::min(current, std::numeric_limits<double>::max() - current);
-    return current;
-}
-
 // A saturated pair can retain a local peak after the mass test passes.
 // Conversely, a widespread thin layer can pass the local test first.
 // More work never exempts an event from either settlement requirement.
@@ -64,6 +50,43 @@ struct SettlementBudget
         previous_peak = peak;
         previous_remaining = remaining;
         return true;
+    }
+};
+
+struct EventStepLimits
+{
+    double active = 8.;
+    std::optional<double> tail{}; // An explicit numeric cap applies even to trace films.
+    bool automatic = false;
+
+    // On a level contour the pressure-driven flux scales as m². A trace
+    // release can therefore spend most of its event time *above* 10%
+    // mobile. Limit the exception to regions where even remobilizing all
+    // fresh deposits would leave only a film on every face.
+    static constexpr double film_mm = .01;
+
+    double next(double current, bool capped, bool mass_tail, bool film) const
+    {
+        if (!film && !mass_tail)
+            return active;
+        if (tail)
+            return *tail;
+        if (!film && !automatic)
+            return std::max(4096., active);
+
+        // Start at 1024 and only double after both the accepted step
+        // and CVODE's next proposal reach the ceiling.
+        double limit = current;
+        if (current < 1024.)
+            limit = 1024.;
+        else if (capped)
+            limit += std::min(current, std::numeric_limits<double>::max() - current);
+
+        // A concentrating film may need to return to the active ceiling.
+        // Keep that interval representable on the event clock even after
+        // the maximum number of accepted steps at the largest ceiling.
+        constexpr double margin = 4. * std::numeric_limits<double>::epsilon() * SettlementBudget::maximum;
+        return std::min(limit, active / margin);
     }
 };
 
