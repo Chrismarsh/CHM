@@ -23,16 +23,17 @@
 
 #include "LinearAlgebra.hpp"
 
+#include <Teuchos_DefaultMpiComm.hpp>
 #include <chrono>
+#include <limits>
+#include <utility>
 
 namespace math
 {
     namespace LinearAlgebra
     {
-        NearestNeighborProblem::NearestNeighborProblem(mesh& domain, int nLayer) :
-            m_domain(domain), m_nLayer(nLayer)
+        NearestNeighborProblem::NearestNeighborProblem(mesh& domain, int nLayer)
         {
-            // TODO Accept a communicator on construction
             m_comm = Tpetra::getDefaultComm();
 
             // Sizes of the domain
@@ -152,6 +153,54 @@ namespace math
                                                  &(neighbor_global_idx.at(local_array_idx)[0]));
                 }
             }
+            initializeSolver();
+        }
+
+        NearestNeighborProblem::NearestNeighborProblem(const boost::mpi::communicator& comm,
+                                                       const std::vector<size_t>& gids,
+                                                       const std::vector<std::array<size_t, 3>>& neighbours)
+        {
+            // The region can be a single rank. Keep an independent communicator
+            // for all Tpetra, Ifpack2 and Belos objects, even if comm is temporary.
+            const auto region = static_cast<MPI_Comm>(comm);
+            constexpr auto missing = std::numeric_limits<size_t>::max();
+            const auto valid_gid = [](size_t gid) {
+                // Tpetra forms one-past-the-end indices in the global ordinal type.
+                return std::cmp_less(gid, std::numeric_limits<global_ordinal_type>::max());
+            };
+            int invalid = gids.size() != neighbours.size() || !std::in_range<local_ordinal_type>(gids.size());
+            for (const auto gid : gids)
+                invalid |= gid == missing || !valid_gid(gid);
+            for (const auto& row : neighbours)
+                for (const auto gid : row)
+                    invalid |= gid != missing && !valid_gid(gid);
+
+            // Reject bad input collectively before any rank enters Map construction.
+            MPI_Allreduce(MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, region);
+            if (invalid)
+                CHM_THROW_EXCEPTION(module_error, "Invalid regional nearest-neighbour row count or global ID");
+
+            m_comm = Teuchos::MpiComm<int>(region).duplicate();
+            const std::vector<global_ordinal_type> rows(gids.begin(), gids.end());
+            // Infer the global row count from this communicator, independent of
+            // the numbering of the original domain. Keep the original global IDs.
+            const auto infer_count = Teuchos::OrdinalTraits<Tpetra::global_size_t>::invalid();
+            m_map = rcp(new map_type(infer_count, rows.data(), rows.size(), 0, m_comm));
+            m_graph = rcp(new graph_type(m_map, size_t{4}));
+            for (size_t i = 0; i < rows.size(); ++i)
+            {
+                std::array<global_ordinal_type, 4> columns{rows[i]};
+                size_t count = 1;
+                for (const auto gid : neighbours[i])
+                    if (gid != missing)
+                        columns[count++] = static_cast<global_ordinal_type>(gid);
+                m_graph->insertGlobalIndices(rows[i], count, columns.data());
+            }
+            initializeSolver();
+        }
+
+        void NearestNeighborProblem::initializeSolver()
+        {
             m_graph->fillComplete();
 
             // Create a Tpetra::Matrix using the Map, with a static allocation
@@ -201,7 +250,7 @@ namespace math
             }
             m_problem->setProblem();
             m_solver->setProblem(m_problem);
-        } // end constructor
+        }
 
         void NearestNeighborProblem::zeroSystem()
         {
