@@ -33,6 +33,8 @@ constexpr auto gy_key = field_key("snowslide_pde_gradient_y");
 double global_max(const boost::mpi::communicator& comm, double value)
 {
 #ifdef USE_MPI
+    if (comm.size() == 1)
+        return value;
     return boost::mpi::all_reduce(comm, value, boost::mpi::maximum<double>());
 #else
     return value;
@@ -42,6 +44,8 @@ double global_max(const boost::mpi::communicator& comm, double value)
 double global_sum(const boost::mpi::communicator& comm, double value)
 {
 #ifdef USE_MPI
+    if (comm.size() == 1)
+        return value;
     return boost::mpi::all_reduce(comm, value, std::plus<double>());
 #else
     return value;
@@ -478,6 +482,14 @@ void snowslide_pde::init(mesh& domain)
 template <size_t N>
 void snowslide_pde::exchange_halo(const Comm& comm, Stencil& stencil, const SurfaceField (&fields)[N])
 {
+    // No communication or timing calls for a rank-local region. Keep
+    // counting logical rounds so comparisons across rank counts still work.
+    if (stencil.halo_peers.empty())
+    {
+        if (timing)
+            ++timing->halo_rounds;
+        return;
+    }
     const auto start = timing ? Clock::now() : Clock::time_point{};
 #ifdef USE_MPI
     auto& surfaces = stencil.surfaces;
@@ -1369,6 +1381,7 @@ bool snowslide_pde::integrate(const Comm& comm, size_t id, Field& state, Summary
     auto& cells = work.cells;
     const auto& surfaces = work.surfaces;
     const auto start = timing ? Clock::now() : Clock::time_point{};
+    const bool distributed = comm.size() > 1;
     EventTiming before;
     if (timing)
     {
@@ -1607,7 +1620,8 @@ bool snowslide_pde::integrate(const Comm& comm, size_t id, Field& state, Summary
                                           static_cast<double>(local_above), double(escaped)};
                 auto sums = local;
 #ifdef USE_MPI
-                boost::mpi::all_reduce(comm, local.data(), 3, sums.data(), std::plus<double>());
+                if (distributed)
+                    boost::mpi::all_reduce(comm, local.data(), 3, sums.data(), std::plus<double>());
 #endif
                 remaining = sums[0];
                 above_limit = static_cast<size_t>(sums[1]);
@@ -1802,19 +1816,17 @@ bool snowslide_pde::integrate(const Comm& comm, size_t id, Field& state, Summary
     return true;
 }
 
-void snowslide_pde::exchange_labels(const Comm& world, std::vector<size_t>& values)
+void snowslide_pde::exchange_labels(const Comm& world, std::vector<size_t>& values, std::vector<size_t>& send)
 {
     // Use native integer labels (including SIZE_MAX) and the mesh wire
     // order. No physical halo is in flight during the discovery pass.
     const auto type = boost::mpi::get_mpi_datatype<size_t>(exterior);
-    size_t requests = 0, count = 0;
+    size_t requests = 0;
     for (const auto& p : grid.halo_peers)
     {
         MPI_Irecv(values.data() + p.first_ghost, static_cast<int>(p.ghost_count), type, p.rank, p.tag, world,
                   &grid.halo_requests[requests++]);
-        count += p.owned.size();
     }
-    std::vector<size_t> send(count);
     size_t offset = 0;
     for (const auto& p : grid.halo_peers)
     {
@@ -1905,16 +1917,30 @@ void snowslide_pde::route(const Comm& world, Field& state, Summary& summary)
 {
     const size_t n = grid.cells.size();
     const int rank = world.rank();
-    const auto exchange = [&](std::vector<size_t>& values) { exchange_labels(world, values); };
+    // Same wire layout for the flood fill, label propagation and guards.
+    size_t send_count = 0;
+    for (const auto& peer : grid.halo_peers)
+        send_count += peer.owned.size();
+    std::vector<size_t> send(send_count);
+    const auto exchange = [&](std::vector<size_t>& values) { exchange_labels(world, values, send); };
     const auto components = [&](const auto& mask)
     { return snowslide::regions(world, neighbours, gids, mask, exchange); };
     std::vector<unsigned char> included(n), previous_root(n);
     std::vector<size_t> labels(gids.size(), exterior), boundary(gids.size(), exterior);
     std::vector<size_t> completed(n, exterior), index(gids.size());
+    // Visit the new frontier and the partition cut in each layer. A
+    // long narrow chute should not require a whole-partition scan per hop.
+    std::vector<size_t> frontier, next;
+    std::vector<std::pair<size_t, size_t>> cut;
+    for (size_t i = 0; i < n; ++i)
+        for (auto j : neighbours[i])
+            if (j >= n && j != exterior)
+                cut.emplace_back(i, j);
     for (size_t i = 0; i < n; ++i)
         if (grid.cells[i].source.mass > 0.)
         {
             included[i] = 1;
+            frontier.push_back(i);
             boundary[i] = 0;
         }
     if (timing)
@@ -1926,6 +1952,8 @@ void snowslide_pde::route(const Comm& world, Field& state, Summary& summary)
     {
         if (ranks.size() == 1)
             return Comm(MPI_COMM_SELF, boost::mpi::comm_attach);
+        if (ranks.size() == static_cast<size_t>(world.size()))
+            return world;
         auto members = owners.include(ranks.begin(), ranks.end());
         MPI_Comm raw;
         MPI_Comm_create_group(world, members, 0, &raw);
@@ -1940,19 +1968,26 @@ void snowslide_pde::route(const Comm& world, Field& state, Summary& summary)
         for (int depth = 0; depth < width; ++depth)
         {
             exchange(boundary);
-            bool grew = false;
-            for (size_t i = 0; i < n; ++i)
-                if (!included[i])
-                    for (const auto j : neighbours[i])
-                        if (j != exterior && boundary[j] == static_cast<size_t>(depth))
-                        {
-                            included[i] = 1;
-                            grew = true;
-                            boundary[i] = depth + 1;
-                            break;
-                        }
-            // A user can request a buffer wider than the domain.
-            if (depth + 1 < width && global_max(world, grew) == 0.)
+            next.clear();
+            const auto visit = [&](size_t i)
+            {
+                if (i < n && !included[i])
+                {
+                    included[i] = 1;
+                    boundary[i] = depth + 1;
+                    next.push_back(i);
+                }
+            };
+            for (const auto i : frontier)
+                for (const auto j : neighbours[i])
+                    visit(j);
+            for (const auto& [i, ghost] : cut)
+                if (boundary[ghost] == static_cast<size_t>(depth))
+                    visit(i);
+            frontier.swap(next);
+            // Avoid an extra global reduction on ordinary short buffers.
+            // A very wide reference buffer may exhaust all reachable land.
+            if (depth + 1 < width && (depth + 1) % 8 == 0 && global_max(world, !frontier.empty()) == 0.)
                 break;
         }
 
@@ -2058,8 +2093,14 @@ void snowslide_pde::route(const Comm& world, Field& state, Summary& summary)
 
         // The next dilation starts only at failed regions. Touching a
         // completed mask will merge the two before either is solved again.
+        frontier.clear();
+        std::fill(boundary.begin(), boundary.end(), exterior);
         for (size_t i = 0; i < n; ++i)
-            boundary[i] = included[i] && completed[i] == exterior ? 0 : exterior;
+            if (included[i] && completed[i] == exterior)
+            {
+                boundary[i] = 0;
+                frontier.push_back(i);
+            }
         width = width < 32 ? 2 * width : 64;
     }
 }

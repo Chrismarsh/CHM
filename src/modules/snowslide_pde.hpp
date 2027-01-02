@@ -145,7 +145,7 @@ class snowslide_pde : public module_base
     int buffer_rings;
     bool escaped{};
     struct Summary;
-    void exchange_labels(const Comm& world, std::vector<size_t>& values);
+    void exchange_labels(const Comm& world, std::vector<size_t>& values, std::vector<size_t>& send);
     void route(const Comm& world, Field& state, Summary& summary);
     void prepare_region(const snowslide::Region& region, const std::vector<size_t>& labels,
                         const std::vector<size_t>& boundary, std::vector<size_t>& index);

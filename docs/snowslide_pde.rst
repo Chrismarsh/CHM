@@ -749,6 +749,21 @@ with no Belos calls have no savings in those phases. The production
 solver keeps the graph, CVODE vectors and adaptive interval common to
 the faces in a regional solve.
 
+Testing independent regions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The 4,096-face sparse benchmark compares a single connected solve with
+the default four-ring buffer. It runs a single chute, two equal releases,
+a chute across a partition cut on four ranks, and two unequal releases.
+All use the same tolerances. Check deposit differences and imbalance
+alongside ``total``, ``max_region_steps`` and ``region_replays``.
+The full-width reference includes the cost of expanding the buffer across
+the strip. Use the previous executable for a direct runtime comparison.
+
+.. code-block:: bash
+
+   mpiexec -n 4 build/tests/runUnitTests --gtest_also_run_disabled_tests --gtest_filter=SnowSlideEvent.DISABLED_CvodeSparseRegions
+
 Testing tolerance sensitivity
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

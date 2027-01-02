@@ -1756,6 +1756,52 @@ TEST(SnowSlideEvent, CvodeTolerancesPreserveTheFanDepositAndOutletBudget)
                        .5, {{"cvode_abs_tol", "1e-4"}, {"cvode_rel_tol", "1e-4"}});
 }
 
+// Hold both the terrain and tolerances fixed. For each source pattern
+// compare a single connected solve with the default four-ring regions.
+// At four ranks the middle chute crosses a cut, and the other two are
+// independent. Report times and deposition changes, never assert a speedup.
+TEST(SnowSlideEvent, DISABLED_CvodeSparseRegions)
+{
+    constexpr int nx = 2048;
+    constexpr int first = nx / 8, middle = nx / 2, last = nx * 5 / 8;
+    std::vector<int> xs;
+    for (int i = 0; i <= nx; ++i)
+        xs.push_back(20 * i);
+    auto spec = graded_fan(xs, 1, 20);
+    for (auto& vertex : spec.get_child("mesh.vertex"))
+    {
+        const double x = vertex.second.front().second.get_value<double>();
+        double z = 3300.;
+        for (auto centre : {first, middle, last})
+            z -= 1.5 * std::clamp(x - (centre - 10) * 20., 0., 400.);
+        vertex.second.back().second.put_value(z);
+    }
+    config_file cfg;
+    cfg.put("release_profile", "chm_vionnet_2021");
+    cfg.put("lateral_mobility_length_m", 300.);
+    cfg.put("log_timing", true);
+    cfg.put("cvode_abs_tol", .001);
+    cfg.put("cvode_rel_tol", .0001);
+    cfg.put("cvode_tail_mobile_abs_tol", .05);
+    cfg.put("region_buffer_rings", 2 * nx);
+    for (const auto [chute, second] : {std::pair{first, 0.}, {first, 25.}, {middle, 0.}, {first, 150.}})
+    {
+        const auto snow = [=](mesh_elem f)
+        {
+            if (f->slope() <= .5)
+                return 0.;
+            const auto source = [](size_t centre) { return 2 * (centre - 5) + 1; };
+            const double capacity = 300. * snowslide::chm_depth(f->slope(), 0., 3178.4, -1.998);
+            if (f->cell_global_id == source(chute))
+                return capacity + 25.;
+            if (second > 0. && f->cell_global_id == source(last))
+                return capacity + second;
+            return capacity - 1e-7;
+        };
+        compare_event_runs(spec, cfg, snow, false, .1, {{"region_buffer_rings", "4"}});
+    }
+}
+
 // Opt-in timing case. A connected 672-face valley with a finite hillslope release and a
 // transition from 40 m to 22 m columns exercises the many short steps seen in large bursts.
 TEST(SnowSlideEvent, DISABLED_CvodeConnectedValley)
