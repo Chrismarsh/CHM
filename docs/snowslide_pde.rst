@@ -495,17 +495,27 @@ Event timing and completion
 One CHM call runs every release region to completion. In each region,
 CVODE chooses its first interval and advances a dimensionless event clock
 within that CHM timestep. All fractions below use that region's release.
-``event_step`` (default 8) caps the interval while more than 10% of the
-released mass is mobile. Once the mobile fraction reaches 10% or less,
-``event_tail_max_step`` sets the ceiling. If fresh deposits return to flow
-and the fraction rises above 10%, the next interval again uses ``event_step``
-as its ceiling.
+The first interval uses the ``event_step`` ceiling (default 8). After each
+accepted interval SnowSlide sets the next ceiling from the regional state.
 
-``event_tail_max_step`` defaults to the larger of 4096 and ``event_step``.
-Setting both values equal keeps one cap throughout the event. With
-``"event_tail_max_step": "auto"``, the tail ceiling starts at the larger
-of 1024 and ``event_step``. It doubles when both the accepted interval and
-CVODE's next proposal reach it.
+* Ordinarily ``event_step`` applies while more than 10% of the release is
+  mobile. At 10% or less the default ceiling is the larger of 4096 and
+  ``event_step``. Remobilization can switch the region back to ``event_step``.
+* If **every** face holds at most 0.01 mm of **total event SWE** (mobile
+  snow plus fresh deposits), the default ceiling grows automatically,
+  even above 10% mobile. On a level surface the driving head and the
+  transported layer can both shrink with mobile SWE, making drainage
+  extremely slow for a trace release. If snow concentrates above 0.01 mm
+  on any face, the ordinary rule applies again on the next interval.
+
+A numeric ``event_tail_max_step`` sets a fixed ceiling for both the tail
+and trace films. Setting it equal to ``event_step`` keeps one cap throughout
+the event. Setting it to ``"auto"`` enables automatic growth for both.
+Automatic growth starts at the larger of 1024 and ``event_step`` and
+doubles the ceiling when both the accepted interval and CVODE's next
+proposal reach it. Growth stops before clock precision could prevent a
+return to ``event_step``. CVODE still chooses and error-tests each interval.
+The film rule changes no error weights or settlement criteria.
 
 Each region takes at least one accepted interval. SnowSlide then checks
 both limits together in that region after every accepted interval.
@@ -627,8 +637,10 @@ own elapsed dimensionless time (``event_time``), next proposed interval
 (``largest_step``) and step budget (``step_budget``). The timestep summary
 reports their separate maxima, which can come from different regions.
 ``cap_fraction`` is the fraction of all accepted steps taken at their active
-ceiling. ``peak_mobile_mm`` is the maximum mobile SWE before the final
-in-place deposit.
+ceiling. ``film_steps`` counts accepted intervals taken after every face
+in the region passed the 0.01 mm test, including intervals with a numeric
+tail cap. It can be nonzero before the mass target is met.
+``peak_mobile_mm`` is the maximum mobile SWE before the final in-place deposit.
 
 Within a regional solve, ``step_99_99`` is the first accepted step at which
 99.99% of the release had settled or left the mesh. ``seconds_99_99`` reports

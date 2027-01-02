@@ -578,12 +578,34 @@ TEST(SnowSlideEvent, TailStepCeilingCanMatchOrExceedTheActiveCeiling)
 
 TEST(SnowSlideEvent, AccurateTailIntervalsCanOutgrowTheAutomaticCeiling)
 {
-    EXPECT_EQ(snowslide::tail_step_ceiling(8., true, {}), 1024.);
-    EXPECT_EQ(snowslide::tail_step_ceiling(1024., false, {}), 1024.);
-    EXPECT_EQ(snowslide::tail_step_ceiling(1024., true, {}), 2048.);
-    EXPECT_EQ(snowslide::tail_step_ceiling(2048., true, {}), 4096.);
-    EXPECT_EQ(snowslide::tail_step_ceiling(1024., true, 1024.), 1024.);
-    EXPECT_EQ(snowslide::tail_step_ceiling(8., true, 8.), 8.);
+    const snowslide::EventStepLimits limits{.automatic = true};
+    EXPECT_EQ(limits.next(8., true, true, false), 1024.);
+    EXPECT_EQ(limits.next(1024., false, true, false), 1024.);
+    EXPECT_EQ(limits.next(1024., true, true, false), 2048.);
+    EXPECT_EQ(limits.next(2048., true, true, false), 4096.);
+    EXPECT_EQ(limits.next(4096., true, false, false), 8.);
+}
+
+TEST(SnowSlideEvent, FilmCeilingRespectsConcentrationAndExplicitLimits)
+{
+    // The fraction can stay high on trace releases. If the snow piles
+    // up again, immediately restore the ordinary active or tail ceiling.
+    snowslide::EventStepLimits limits;
+    EXPECT_EQ(limits.next(8., true, false, true), 1024.);
+    EXPECT_EQ(limits.next(4096., true, false, true), 8192.);
+    EXPECT_EQ(limits.next(8192., true, false, false), 8.);
+    EXPECT_EQ(limits.next(8192., true, true, false), 4096.);
+    double ceiling = 8.;
+    for (int i = 0; i < 100; ++i)
+        ceiling = limits.next(ceiling, true, false, true);
+    const double time = ceiling * snowslide::SettlementBudget::maximum;
+    EXPECT_GT(time + limits.active, time);
+
+    limits.tail = 1024.;
+    EXPECT_EQ(limits.next(1024., true, true, false), 1024.);
+    EXPECT_EQ(limits.next(1024., true, false, true), 1024.);
+    limits.tail = 8.;
+    EXPECT_EQ(limits.next(8., true, true, true), 8.);
 }
 
 TEST(SnowSlideEvent, StepBudgetRequiresDecliningPeakExcessWhenMassPasses)
@@ -725,7 +747,7 @@ TEST(SnowSlideEvent, ShelteredExcessStaysInTheColumnUntilWindOpensAnExit)
 }
 
 void check_saturated_contour(config_file cfg, double rise, double release_swe, double sheltered_swe,
-                             double apex_shift = 0.)
+                             double apex_shift = 0., double area = 576.)
 {
     auto fan = std::make_shared<FanMesh>();
     if (fan->_comm_world.size() > 2)
@@ -740,6 +762,20 @@ void check_saturated_contour(config_file cfg, double rise, double release_swe, d
         ++vertex;
         vertex->second.front().second.put_value(x);
         vertex->second.back().second.put_value(1000. + rise * x / 48.);
+    }
+    // Scale horizontal dimensions and relief together to keep the same slope.
+    if (area != 576.)
+    {
+        const double scale = std::sqrt(area / 576.);
+        for (auto& v : spec.get_child("mesh.vertex"))
+        {
+            auto coord = v.second.begin();
+            coord->second.put_value(coord->second.get_value<double>() * scale);
+            ++coord;
+            coord->second.put_value(coord->second.get_value<double>() * scale);
+            ++coord;
+            coord->second.put_value(1000. + (coord->second.get_value<double>() - 1000.) * scale);
+        }
     }
     fan->from_json(spec);
     mesh domain = fan;
@@ -767,16 +803,21 @@ void check_saturated_contour(config_file cfg, double rise, double release_swe, d
     // also retains sheltered snow at 300 kg/m³. Zero grade across the edge
     // requires that much extra depth of 400 kg/m³ debris on the donor.
     const double difference = sheltered_swe * snow_redistribution::default_deposit_density / 300.;
-    double net = 0.;
+    double net = 0., mobile = 0.;
     for (size_t i = 0; i < fan->size_local_faces(); ++i)
     {
         auto f = fan->face(i);
         EXPECT_NEAR((*f)["avalanche_release_swe"_s], f->cell_global_id == 0 ? release_swe : 0., 1e-10);
         const double offset = f->cell_global_id == 0 ? difference : -difference;
-        EXPECT_NEAR((*f)["avalanche_deposit_swe"_s], (release_swe + offset) / 2., .1);
+        // At trace scale a 0.1 mm absolute check would allow no transfer at all.
+        EXPECT_NEAR((*f)["avalanche_deposit_swe"_s], (release_swe + offset) / 2., std::min(.1, .1 * release_swe));
+        EXPECT_NEAR(f->get_area(), area, 1e-8);
+        mobile += f->get_area() * (*f)["snowslide_pde_mobile"_s];
         EXPECT_DOUBLE_EQ((*f)["avalanche_export_volume"_s], 0.);
         net += (*f)["delta_avalanche_mass"_s];
     }
+    EXPECT_LE(boost::mpi::all_reduce(fan->_comm_world, mobile, std::plus<double>()),
+              area * release_swe * cfg.get("event_tail_rel_tol", .01));
     EXPECT_NEAR(boost::mpi::all_reduce(fan->_comm_world, net, std::plus<double>()), 0., 1e-8);
 }
 
@@ -786,6 +827,23 @@ void check_saturated_contour(double rise, double sheltered_swe = 0.)
 }
 
 TEST(SnowSlideEvent, SaturatedFacesSettleAcrossALevelSharedEdge) { check_saturated_contour(110.); }
+
+TEST(SnowSlideEvent, TraceRegionRoutesSnowBeforeMeetingItsMassLimit)
+{
+    // Region 193648 reported 0.338415191 kg released and 0.0547283652 kg
+    // on a face carrying 2.76453743e-5 mm. Reproduce those scales on a
+    // saturated contour. With two ranks the receiver starts on the other
+    // partition with no mobile snow.
+    constexpr double area = .0547283652 / 2.76453743e-5;
+    config_file cfg;
+    cfg.put("cvode_abs_tol", .001);
+    cfg.put("cvode_tail_mobile_abs_tol", .05);
+    cfg.put("lateral_mobility_length_m", 300.);
+    check_saturated_contour(cfg, 48., .338415191 / area, 0., 0., area);
+    // Merely switching from 8 to a fixed ceiling of 4096 still exhausts
+    // the budget for this smaller release.
+    check_saturated_contour(cfg, 48., 1e-5, 0., 0., area);
+}
 
 TEST(SnowSlideEvent, DrainingContourPassesTheLocalLimitAfterTheInitialStepBudget)
 {
@@ -1363,13 +1421,17 @@ std::vector<double> two_source_deposits(bool divide, double upstream, double dow
 TEST(SnowSlideEvent, DistantSlidesSettleIndependently)
 {
     // Face 63 drains across the rank boundary at x=640 m on two and four
-    // ranks. The small release must keep its own error and stopping tests.
-    const auto small = two_source_deposits(true, .2, 0.);
+    // ranks. The large slide must not affect either the ordinary small
+    // release or the trace film in the other chute.
     const auto large = two_source_deposits(true, 0., 125.);
-    const auto both = two_source_deposits(true, .2, 125.);
-    EXPECT_GT(std::accumulate(small.begin() + 64, small.end(), 0.), 39.);
-    for (size_t i = 0; i < both.size(); ++i)
-        EXPECT_NEAR(both[i], small[i] + large[i], 1e-6) << "gid=" << i;
+    for (double swe : {.2, .338415191 / 200.})
+    {
+        const auto small = two_source_deposits(true, swe, 0.);
+        const auto both = two_source_deposits(true, swe, 125.);
+        EXPECT_GT(std::accumulate(small.begin() + 64, small.end(), 0.), 195. * swe);
+        for (size_t i = 0; i < both.size(); ++i)
+            EXPECT_NEAR(both[i], small[i] + large[i], 1e-6) << "gid=" << i;
+    }
 }
 
 TEST(SnowSlideEvent, SkewFanWithWaterAndAnOutletMatchesFullLandStencil)
