@@ -431,6 +431,7 @@ if (BUILD_TESTS)
 	set(TEST_SRCS
 			tests/test_station.cpp
 			tests/test_snowslide_pde.cpp
+			tests/test_snowslide_regions.cpp
 			tests/test_snowpack_transport.cpp
 			tests/test_interpolation.cpp
 			tests/test_timeseries.cpp

@@ -23,6 +23,9 @@
 
 #pragma once
 
+#include <array>
+#include <vector>
+#include <boost/mpi/communicator.hpp>
 #include <BelosSolverFactory.hpp>
 #include <BelosTpetraAdapter.hpp>
 #include <Ifpack2_Factory.hpp>
@@ -74,10 +77,6 @@ namespace math
 
         class NearestNeighborProblem
         {
-            // Unstructured triangular mesh with nLayer extrusion
-            mesh& m_domain;
-            int m_nLayer; // defaults to 1 in constructor
-
             // Trilinos structures for linear system variables
             RCP<const Comm<int>> m_comm;
             RCP<crs_matrix_type> m_matrix;
@@ -93,8 +92,15 @@ namespace math
             RCP<prec_type> m_preconditioner;
             RCP<problem_type> m_problem;
 
+            void initializeSolver();
+
         public:
             NearestNeighborProblem(mesh& domain, int nLayer = 1);
+
+            // Collective only on comm. Supply owned rows in solution order and
+            // global neighbour IDs, with SIZE_MAX for missing edges.
+            NearestNeighborProblem(const boost::mpi::communicator& comm, const std::vector<size_t>& gids,
+                                   const std::vector<std::array<size_t, 3>>& neighbours);
             ~NearestNeighborProblem();
 
             void zeroSystem();
